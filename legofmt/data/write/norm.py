@@ -286,6 +286,12 @@ class DataPrep:
         if not self.out_margin: return denorm_out_energy_log(e, e_in, self.pen.cutoff)   # legacy
         return self._out_scale(e_in.double(), pid_in, pid_out).denorm_log(1 - e.double()).to(e.dtype)
 
+    def out_margin_mev(self, pid_in: Tensor, pid_out: Tensor) -> Tensor:
+        """Returns ``margin(pid_in, pid_out)`` [MeV] of the outgoing energy's cap (``_out_scale``), 0 without
+        ``out_margin`` (legacy: the cap is ``e_in``). Raw pdgids; float64."""
+        if not self.out_margin: return torch.zeros(torch.broadcast_shapes(pid_in.shape, pid_out.shape), dtype=torch.float64)
+        return self._out_scale(torch.zeros((), dtype=torch.float64), pid_in, pid_out).cap
+
     @staticmethod
     def out_excess_max(f: Tensor) -> dict[int, dict[int, float]]:
         """Returns, per pair of incoming and outgoing pdgid, the largest ``e_out - e_in`` [MeV] (>= 0) in a stored file.

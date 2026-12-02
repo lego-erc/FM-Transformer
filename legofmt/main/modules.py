@@ -113,8 +113,17 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         self._init_reflow()   # legacy: the reflow teacher
 
     def _build_model(self, rc) -> nn.Module:
-        """Constructs the field between its two projections (``ProjectModel``); ``LEGOLtngDirect`` overrides this."""
-        return ProjectModel(CFMTrafo_x(**rc.model_args), rc.manifold, energy_border=rc.energy_border)
+        """Constructs the field between its two projections (``ProjectModel``); ``LEGOLtngDirect`` overrides this.
+
+        With ``model_args.energy_feats`` it sets the field's energy scale: ``ln(max_energy / cutoff)``, and per pair of
+        species indices ``margin(pid_in, pid_out) / cutoff`` (index 0, the padding, keeps 0).
+        """
+        vf = CFMTrafo_x(**rc.model_args)
+        if vf.energy is not None:
+            dp, pid = DataPrep(rc.config), rc.pdgids_template.double()
+            vf.energy_lrange.fill_(dp.pen.log_range)
+            vf.energy_margin[1:, 1:] = (dp.out_margin_mev(pid[:, None], pid[None, :]) / dp.pen.cutoff).float()
+        return ProjectModel(vf, rc.manifold, energy_border=rc.energy_border)
 
     # ---- token maps the mixins share ------------------------------------------------------------------------------
 
@@ -218,7 +227,8 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         Returns:
             The zoomed tokens.
         """
-        zoomed   = zoom_polar(_F(x).mom, _F(x).in_p[..., 1:4], self.rc.dir_zoom, inverse, self.rc.dir_zoom_mix)
+        zoomed   = zoom_polar(_F(x).mom, _F(x).in_p[..., 1:4], self.rc.dir_zoom, inverse, self.rc.dir_zoom_mix,
+                              self.rc.dir_zoom_mag)
         outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix)
         if self.rc.dir_zoom_nucleons_max is not None:
             fwd = fwd & (self._n_nucleons(pdgids, outgoing) <= self.rc.dir_zoom_nucleons_max)

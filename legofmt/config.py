@@ -62,6 +62,7 @@ class ResolvedLEGOConfig:
                                                # token's direction and position channels
     dir_zoom: float | None = None              # theta_s of the outgoing directions' polar zoom [rad]; None: off
     dir_zoom_mix: float = 0.0                  # linear share of that zoom; 0 = pure log
+    dir_zoom_mag: float | None = None          # the local zoom instead: magnification m at 0, ~1 beyond a few theta_s
     dir_zoom_nucleons_max: int | None = None   # events with more outgoing nucleons (nuclear interactions) are
                                                # not zoomed
     max_loss_weight: float = -6.0              # the floor of lv: a loss cell's weight exp(-lv) <= exp(-max_loss_weight)
@@ -171,6 +172,12 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     _expand_geom_encoder(model_args.get("geom_encoder"), n_prefix)
     if model_args.get("cond_pool"):
         model_args["cond_pool"] = n_prefix   # the field takes the number of prefix tokens (CFMTrafo_x)
+    if model_args.get("energy_feats") is not None:   # the branch finds the incoming token after the prefix (CFMTrafo_x)
+        if not model_conf.get("max_energy"):
+            raise ValueError("model_args.energy_feats decodes E_in with model_conf.max_energy, which is not set.")
+        if model_args["energy_feats"].get("n_freq", 16) < 2:
+            raise ValueError("model_args.energy_feats.n_freq must be >= 2 (frequencies 1 .. f_max).")
+        model_args["energy_feats"] = {**model_args["energy_feats"], "n_prefix": n_prefix}
     len_buckets = resolve_len_buckets(dl_conf.get("len_buckets"), max_seq_l)
     _check_lego(config, c, cond_scalars, len_buckets, state_dict)
     edep_ae = _edep_ae_spec(model_conf)
@@ -481,6 +488,9 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
         raise ValueError(f"dir_zoom must be > 0 (rad) or absent, got {c['dir_zoom']}.")
     if not 0.0 <= c["dir_zoom_mix"] < 1.0:
         raise ValueError(f"dir_zoom_mix must be in [0, 1), got {c['dir_zoom_mix']}.")
+    if c["dir_zoom_mag"] is not None and not (c["dir_zoom_mag"] > 1 and c["dir_zoom_mix"] == 0.0):
+        raise ValueError(f"dir_zoom_mag (the local zoom) must be > 1 and goes without dir_zoom_mix, got "
+                         f"{c['dir_zoom_mag']} with dir_zoom_mix {c['dir_zoom_mix']}.")
     nuc = c["dir_zoom_nucleons_max"]
     if nuc is not None and not (isinstance(nuc, int) and nuc >= 0):
         raise ValueError(f"dir_zoom_nucleons_max must be an int >= 0 or absent, got {nuc}.")

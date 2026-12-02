@@ -178,7 +178,8 @@ class TrainStep:
         rows      a random share q of the events: they take L_fm, the others the velocity cells
         teacher   their rungs' targets, on those events alone (ladder_targets; self.model, as split mode's pieces
                   are cut from the whole batch)
-        forward   once over every event, in fp32: the velocity rows at (x_t, t, d = 0), the flow-map rows at (s0, t0, d)
+        forward   once over every event, in the run's precision (bf16 under bf16-mixed; the teacher stays fp32): the
+                  velocity rows at (x_t, t, d = 0), the flow-map rows at (s0, t0, d)
         ```
         Arguments as ``_step`` has them: the field, the path sample, x_0, the batch, the species indices, the latent's
         ``(z_0, z_1)``, its ``z_t`` and velocity ``dz`` (None without a latent).
@@ -193,8 +194,7 @@ class TrainStep:
         am    = ds_t.am.full
         field = state_field(model, dict(mask=ds_t.m.full, attn_mask=am, types=self.types_embd[:, :am.shape[1]],
                                         pdgids=pdgid_idx))
-        with torch.autocast(base.device.type, enabled=False):
-            v = field(s_in, path.t.index_put((rows,), t0), d=torch.zeros_like(path.t).index_put((rows,), d))
+        v = field(s_in, path.t.index_put((rows,), t0), d=torch.zeros_like(path.t).index_put((rows,), d))
 
         velocity_rows = DataStruct(ds_t.f.full, ds_t.m.full.index_fill(0, rows, 0), am)
         sq_lat = None if z is None else ((v.z - dz) ** 2)[vel]

@@ -11,6 +11,7 @@ rotated     about x by alpha   z' = sin(theta) sin(phi) sin(alpha) + cos(theta) 
 on_cuboid   x / |x|_inf * d                        onto the surface of the cuboid with half-edges d
 
 zoom        theta' = mix theta + (1 - mix) pi log1p(theta / theta_s) / log1p(pi / theta_s)
+local zoom  theta' = c (theta + (m - 1) theta_s atan(theta / theta_s)),   c = pi / (pi + (m - 1) theta_s atan(pi / theta_s))
 ```
 
 The formulas take one tensor per component. ``GeomTrafos`` applies them to components stacked on the last dimension,
@@ -59,13 +60,22 @@ def on_cuboid(x, d):
     return x / norm * d
 
 
-def zoom_angle(theta, theta_s, mix):
+def zoom_angle(theta, theta_s, mix, mag=None):
     """Zooms the polar angle ``theta``: magnifies the angles below ~``theta_s``, keeps 0 and pi.
 
     ```
     theta' = mix theta + (1 - mix) log1p(theta / theta_s) / k,   k = log1p(pi / theta_s) / pi
     ```
+
+    With ``mag`` = m, the local zoom: magnification c m at 0, falling as 1 / (1 + (theta / theta_s)^2) to c ~ 1.
+
+    ```
+    theta' = c (theta + (m - 1) theta_s atan(theta / theta_s)),   c = pi / (pi + (m - 1) theta_s atan(pi / theta_s))
+    ```
     """
+    if mag is not None:
+        c = torch.pi / (torch.pi + (mag - 1) * theta_s * torch.atan(_float64(torch.pi / theta_s)))
+        return c * (theta + (mag - 1) * theta_s * torch.atan(theta / theta_s))
     k = torch.log1p(_float64(torch.pi / theta_s)) / torch.pi
     return (
         mix * theta
@@ -73,14 +83,24 @@ def zoom_angle(theta, theta_s, mix):
     )
 
 
-def unzoom_angle(theta_z, theta_s, mix):
-    """Inverts ``zoom_angle``: in closed form for mix = 0, otherwise by 40 Newton steps that start from the closed form.
+def unzoom_angle(theta_z, theta_s, mix, mag=None):
+    """Inverts ``zoom_angle``: in closed form for mix = 0, otherwise by 40 Newton steps that start from the closed form
+    (the local zoom: from theta_z / (c m), below the root).
 
     ```
     theta = theta_s expm1(k theta_z)                                                    mix = 0
     theta = theta - (zoom_angle(theta) - theta_z) / (mix + (1 - mix) / (k (theta_s + theta)))    one Newton step
+    theta = theta - (zoom_angle(theta) - theta_z) / (c (1 + (m - 1) / (1 + (theta / theta_s)^2)))   local zoom
     ```
     """
+    if mag is not None:
+        c     = torch.pi / (torch.pi + (mag - 1) * theta_s * torch.atan(_float64(torch.pi / theta_s)))
+        theta = theta_z / (c * mag)
+        # zoom_angle is increasing and concave here too, so the iterates rise monotonically to the root
+        for _ in range(40):
+            f     = zoom_angle(theta, theta_s, mix, mag) - theta_z
+            theta = (theta - f / (c * (1 + (mag - 1) / (1 + (theta / theta_s) ** 2)))).clamp(0.0, torch.pi)
+        return theta
     k     = torch.log1p(_float64(torch.pi / theta_s)) / torch.pi
     theta = theta_s * torch.expm1(theta_z * k)
     # zoom_angle is increasing and concave, so after the first step the iterates rise monotonically to the root
@@ -112,15 +132,15 @@ def from_polar_about(theta, u, perp, sin):
 
 
 def zoom_polar(v: torch.Tensor, u: torch.Tensor, theta_s: float, inverse: bool = False,
-               mix: float = 0.0) -> torch.Tensor:
+               mix: float = 0.0, mag: float | None = None) -> torch.Tensor:
     """Zooms the polar angle of the unit vectors ``v`` about the unit axes ``u`` and keeps the azimuth.
 
     ``zoom_angle`` on the polar angle; ``inverse``: ``unzoom_angle``. A bijection of the sphere that magnifies the
-    deflections below ~``theta_s``; ``mix > 0`` keeps the large angles from being squeezed. A ``v`` on ``+-u`` is
-    returned as it is.
+    deflections below ~``theta_s``; ``mix > 0`` keeps the large angles from being squeezed; ``mag``: the local zoom,
+    which leaves them nearly as they are. A ``v`` on ``+-u`` is returned as it is.
     """
     theta, perp, sin = polar_about(v, u)
-    theta = unzoom_angle(theta, theta_s, mix) if inverse else zoom_angle(theta, theta_s, mix)
+    theta = unzoom_angle(theta, theta_s, mix, mag) if inverse else zoom_angle(theta, theta_s, mix, mag)
     out   = from_polar_about(theta, u, perp, sin)
     return torch.where(sin > 0, out, v)
 

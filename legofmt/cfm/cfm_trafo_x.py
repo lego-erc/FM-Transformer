@@ -5,7 +5,11 @@ tokens     [z | g_1 .. g_K | c | x_1 .. x_L]           x: the event's tokens; op
                                                        g, the geometry tokens, and c, the pooled conditioning scalars
 
 embed      h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])     c_ik: token i's mask value, type and species index (k = 1, 2, 3);
-                                                       W_k and b_k hold one linear map per value
+                                                       W_k and b_k hold one linear map per value; in float64, as the
+                                                       energy branch's map: TF32 matmul noise (~1e-3 of the input) is
+                                                       the size of the field's resolution floor (27.11)
+           h_i = h_i + P [z_i, sin(f z_i), cos(f z_i)]  energy_feats, outgoing tokens: z_i its ln(E / cutoff), scaled;
+                                                       f log-spaced frequencies
            h_z = lat_in z,   h_g = GeomEncoder(),   h_c = CondPool(conditioning scalars)
 
 time       h_i = h_i + emb_i,   emb_i = emb(t, d) on a generated token, emb(1, 0) on a conditioning one
@@ -21,13 +25,17 @@ A generated token (``mask == 1``) is one the flow moves: the outgoing tokens, th
 conditioning token holds data and is not moved, so its time embedding is that of ``t = 1, d = 0``: the conditioning
 scalar tokens, the incoming token, the geometry tokens, ``c``. ``(t, d)`` is one time and one step size per event.
 
-Four parts are optional:
+Five parts are optional:
 
     step_cond      the step size ``d`` of a flow-map step enters the time embedding
     geom_encoder   K summary tokens of a layered stack (``geom_encoder.py``), prepended as conditioning tokens
     lat_dim        the event's latent ``z`` (``model_conf.edep_ae``), prepended as one generated token
     cond_pool      the conditioning scalars as one token ``c`` (``cond_pool.py``); their own tokens leave the sequence.
                    Not together with ``geom_encoder`` (``config._check_lego``)
+    energy_feats   each outgoing token's energy in MeV, as ln(E / cutoff) and its sinusoids (``_energy_embed``): a line
+                   sits at one E but at an E_in-dependent value of the energy channel, which the linearly embedded
+                   inputs would have to resolve to ~1e-3. The map ``P`` starts at zero; ``LEGOLtng`` sets the energy
+                   scale the branch decodes E with
 
 The encoder is an x-transformers ``Encoder``. The options ``time_cond: false``, per-token times, ``dim_in_out`` and
 ``grad_ckpt`` are legacy (:mod:`legofmt.legacy.cfm_trafo_x`).
@@ -75,6 +83,7 @@ class CFMTrafo_x(LegacyField):
         geom_encoder: dict | None = None,
         lat_dim: int = 0,
         cond_pool: int = 0,
+        energy_feats: dict | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -134,6 +143,21 @@ class CFMTrafo_x(LegacyField):
             nn.init.zeros_(self.lat_out.weight)
             nn.init.zeros_(self.lat_out.bias)
 
+        # ``model_args.energy_feats`` (n_freq, f_max; the config adds n_prefix): the energy scale (ln(max_energy / cutoff),
+        # margin(pid_in, pid_out) / cutoff per pair of species indices) is LEGOLtng's to set; the map starts at zero, so a
+        # fresh branch leaves the field as it is
+        self.energy = None
+        if energy_feats is not None:
+            self.energy_prefix = energy_feats["n_prefix"]
+            k = energy_feats.get("n_freq", 16)
+            freqs = 2 * torch.pi * energy_feats.get("f_max", 1024.0) ** (torch.arange(k) / (k - 1))   # 1 .. f_max
+            self.register_buffer("energy_freqs", freqs, persistent=False)
+            self.register_buffer("energy_lrange", torch.ones(()))
+            self.register_buffer("energy_margin", torch.zeros(npdgids, npdgids))
+            self.energy = nn.Linear(1 + 2 * k, h_dim)
+            nn.init.zeros_(self.energy.weight)
+            nn.init.zeros_(self.energy.bias)
+
         # Xavier's std times 3 ** 0.5: the mean of the three maps then has Xavier's std
         w_std = xavier_gain * 3 ** 0.5 * (2.0 / (in_dim + h_dim)) ** 0.5
         for p in (self.cond_w_mask, self.cond_w_types, self.cond_w_pdgids):
@@ -164,7 +188,38 @@ class CFMTrafo_x(LegacyField):
         w  = torch.cat((self.cond_w_mask[:, 0], self.cond_w_types[:, 0], self.cond_w_pdgids[:, 0]))
         b  = torch.cat((self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids))
         xo = (oh.unsqueeze(-1) * x.unsqueeze(-2)).flatten(-2)  # (B, L, (nvtypes + ntypes + npdgids) * in_dim)
-        return (xo @ w.transpose(1, 2).flatten(0, 1) + oh @ b) / 3
+        return ((xo.double() @ w.transpose(1, 2).flatten(0, 1).double() + oh.double() @ b.double()) / 3).to(x.dtype)
+
+    def _ln_energy(self, x: Tensor, pdgids: Tensor) -> Tensor:
+        """Returns each token's ln(E / cutoff), (B, L); meaningful on the outgoing tokens.
+
+        ```
+        ln(E/cut)  = (1 - e) ln(cap / cut)                     e: the energy channel (the margin scale's log form)
+        cap / cut  = exp(e_in lrange) + margin(pid_in, pid_out) / cut          e_in: the incoming token's channel
+        ```
+
+        ``pdgids`` (B, L, 1) are species indices.
+        """
+        P   = self.energy_prefix
+        pid = pdgids[..., 0].long()
+        cap = torch.exp(x[:, P:P + 1, 0] * self.energy_lrange) + self.energy_margin[pid[:, P:P + 1], pid]
+        return (1 - x[..., 0]) * torch.log(cap)
+
+    def _energy_embed(self, x: Tensor, pdgids: Tensor) -> Tensor:
+        """Embeds ``_ln_energy`` of the outgoing tokens, 0 on the others: (B, L, h_dim).
+
+        ```
+        z = ln(E/cut) / lrange                                 ~[0, 1]
+        P [z, sin(f z), cos(f z)]                              f = 2 pi (1 .. f_max), n_freq log-spaced
+        ```
+        """
+        out = (torch.arange(x.shape[1], device=x.device) > self.energy_prefix)[None, :, None]
+        z   = torch.where(out, (self._ln_energy(x, pdgids) / self.energy_lrange).unsqueeze(-1), 0.0)
+        z   = z.nan_to_num(0.0)                                  # padding slots
+        ph  = z * self.energy_freqs
+        feats = torch.cat((z, ph.sin(), ph.cos()), dim=-1).double()
+        emb   = F.linear(feats, self.energy.weight.double(), self.energy.bias.double()).to(x.dtype)
+        return torch.where(out, emb, 0.0)
 
     def _project_out(self, h: Tensor, mask: Tensor, oh: Tensor) -> Tensor:
         """Reads the velocity out of ``h``: ``v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])``, zero on conditioning tokens.
@@ -221,6 +276,7 @@ class CFMTrafo_x(LegacyField):
         oh           = self._one_hot(mask, types, pdgids)
         emb          = torch.where(gen.unsqueeze(-1), c_gen, c_con)
         h            = self._embed(x, oh) + emb
+        if self.energy is not None: h = h + self._energy_embed(x, pdgids)
         h, emb, gen, attn_mask = self._with_extra_tokens(h, emb, gen, attn_mask, c_con, c_gen, z, x)   # [z | g | c | x]
         h            = self._encode(h, emb, gen, attn_mask, c_con, c_gen)
         v            = self._project_out(self._token_states(h, x.shape[1]), mask, oh)

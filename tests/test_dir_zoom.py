@@ -53,6 +53,40 @@ def test_zoom_maps_the_polar_angle_and_keeps_the_azimuth() -> None:
     assert torch.allclose(zoom_polar(u, u, THETA_S), u)                            # the incoming direction is fixed
 
 
+MAG = 20.0
+
+
+def test_local_zoom_round_trips() -> None:
+    u, v = _pairs()
+    back = zoom_polar(zoom_polar(v, u, THETA_S, mag=MAG), u, THETA_S, inverse=True, mag=MAG)
+    assert (back - v).abs().max() < 1e-9
+
+
+def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> None:
+    """theta' = c (theta + (m - 1) theta_s atan(theta / theta_s)): slope c m at 0, c far from the core, pi kept."""
+    u, v = _pairs()
+    z = zoom_polar(v, u, THETA_S, mag=MAG)
+    theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
+    theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
+    c = math.pi / (math.pi + (MAG - 1) * THETA_S * math.atan(math.pi / THETA_S))
+    assert torch.allclose(theta_z, c * (theta + (MAG - 1) * THETA_S * torch.atan(theta / THETA_S)), atol=1e-9)
+    small = theta < 1e-5
+    assert torch.allclose(theta_z[small] / theta[small], torch.tensor(c * MAG, dtype=theta.dtype), rtol=1e-4)
+    wide = theta > 0.3
+    assert ((theta_z[wide] - theta[wide]).abs() < (MAG - 1) * THETA_S * math.pi / 2).all()   # at most the core's shift
+    pole = torch.tensor([[0.0, 0.0, -1.0]], dtype=torch.float64)
+    assert torch.allclose(zoom_polar(pole * -1, pole, THETA_S, mag=MAG), pole * -1)       # theta = pi stays pi
+
+
+def test_config_resolves_the_local_zoom_key() -> None:
+    assert resolve_legoltng_config(_tiny_config()).dir_zoom_mag is None
+    assert resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=MAG)).dir_zoom_mag == MAG
+    with pytest.raises(ValueError, match="dir_zoom_mag"):
+        resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=1.0))
+    with pytest.raises(ValueError, match="dir_zoom_mag"):
+        resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=MAG, dir_zoom_mix=0.5))
+
+
 def _model(**gate) -> LEGOLtng:
     torch.manual_seed(0)
     return LEGOLtng(_tiny_config(dir_zoom=THETA_S, **gate))
