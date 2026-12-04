@@ -69,6 +69,18 @@ def test_select_equals_unpack_of_index(cond) -> None:
 
 
 @pytest.mark.parametrize("cond", CONDS)
+def test_bucketed_unpack_equals_unpack_then_trim(cond) -> None:
+    p = _pack(prepped_padded(cond, layers=True), cond, True)
+    idx = (p.lengths < p.L - 1).nonzero().squeeze(1)
+    assert len(idx) > 1
+    b = int(p.lengths[idx].max()) + 1    # the batch's bucket: one token above its longest event
+    full = p.unpack(idx)
+    p.len_buckets = (b - 2, b, p.L)
+    assert _equal(p.unpack(idx), (*(x[:, :b] for x in full[:3]), full[3]))
+    assert "len_buckets" not in p.to_dict()
+
+
+@pytest.mark.parametrize("cond", CONDS)
 def test_dict_round_trip(cond) -> None:
     t = prepped_padded(cond, layers=True)
     d = _pack(t, cond, True).to_dict()

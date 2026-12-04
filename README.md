@@ -216,7 +216,7 @@ Any key not listed defaults to the value shown in the source.
 
 | Key | Default | Effect |
 |---|---|---|
-| `lds_args.data` | — | Folder with `data_packed.pt` + `meta.json` (fresh training requires the folder; `load_dataset` also loads a bare `.pt` path). |
+| `lds_args.data` | — | Folder with `data_packed.pt` + `meta.json` (fresh training requires the folder; `load_dataset` also loads a bare `.pt` path). A sharded folder (`meta.json` `shards: N`, files `data_packed_00.pt` ...; each shard a random share of the events) trains on shard `epoch % N` in each epoch, one shard in memory; `run.epochs` then counts passes over all shards. |
 | `lds_args.cutoff_mev` | from `meta.json` | Lower bound of the energy normalisation (`log(E/cutoff)/log(max_energy/cutoff)`); the file's value wins. The cut itself is applied at prep time (kinetic energy when `energy_kin`, else `\|p\|`, incoming token included). |
 | `lds_args.min_particles` | `0` | Prep time (raw-dict path): drop events with fewer valid outgoing particles. |
 | `lds_args.frac` | `1.0` | Keep a seeded random fraction of the events. |

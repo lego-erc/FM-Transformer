@@ -75,6 +75,14 @@ else:
         meta = json.loads(mp.read_text())
         ok(f"meta.json: ntokens={meta['ntokens']} species={len(meta['particles'])} "
            f"particles_in={meta.get('particles_in')} max_energy={meta.get('max_energy')}")
+    shards = (meta or {}).get("shards")
+    if shards:   # one file per shard, one shard per epoch: a run holds one shard at a time
+        missing = [k for k in range(shards) if not (dpath / f"data_packed_{k:02d}.pt").is_file()]
+        if missing:
+            bad(f"{len(missing)} of {shards} shard files missing in {dpath}, e.g. data_packed_{missing[0]:02d}.pt")
+        else:
+            ok(f"{shards} shards (data_packed_00.pt ...), one per epoch")
+        pp = dpath / "data_packed_00.pt"
     if not pp.is_file():
         bad(f"neither data_packed.pt nor data_prepped.pt in {dpath}")
     else:

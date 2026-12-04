@@ -7,6 +7,7 @@ learned loss weights.
 """
 
 import argparse
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -67,6 +68,8 @@ if "adamw_betas" in config["opt_conf"]:
 
 dpath_prefix = os.environ.get("LEGO_DATA_DIR", "./data/")
 config["dl_conf"]["lds_args"]["data"] = dpath_prefix + config["dl_conf"]["lds_args"]["data"]
+meta = Path(config["dl_conf"]["lds_args"]["data"], "meta.json")
+shards = json.loads(meta.read_text()).get("shards") if meta.is_file() else None   # one shard per Lightning epoch
 
 if run.get("data_seed") is not None:  # the shuffle order, identical on every DDP rank
     config["dl_conf"]["seed"] = int(run["data_seed"])
@@ -111,7 +114,8 @@ if log_conf["comet"]:
     logger.experiment.log_asset(str(cfg_path), file_name=cfg_path.name)
 
 trainer = ltng.Trainer(
-    max_epochs=epochs,
+    max_epochs=epochs * (shards or 1),   # epochs: passes over the dataset, all of its shards
+    reload_dataloaders_every_n_epochs=1 if shards else 0,
     max_steps=run.get("max_steps") or -1,  # optimizer steps; whichever of the two ends first (and sets the LR schedule)
     accelerator="gpu",
     devices=devices,

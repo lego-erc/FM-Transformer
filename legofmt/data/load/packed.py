@@ -66,6 +66,10 @@ class PackedData:
     edep_layers: Tensor | None = None   # (N, n_layers) the per-layer E_dep, when the dataset carries it
     out_energy_mev: bool = False        # the outgoing energy is in MeV, until norm_e; false: a file from before
     pdgid: Tensor | None = None         # (R,) int32 every token's exact PDG id (float32 rounds a nucleus' 10 digits)
+    # The training's length buckets (``dl_conf.len_buckets``), set by the LightningModule; no field, so no file stores
+    # it. ``unpack`` pads a batch to the shortest of them that holds its longest event, the length the training trims
+    # it to, instead of to L. None: to L.
+    len_buckets = None
 
     def __len__(self) -> int:
         return self.prefix.shape[0]
@@ -147,7 +151,7 @@ class PackedData:
                           out_energy_mev=self.out_energy_mev, pdgid=None if self.pdgid is None else self.pdgid[src])
 
     def unpack(self, idx=slice(None)) -> tuple:
-        """Pads the events ``idx`` to ``L`` tokens.
+        """Pads the events ``idx`` to ``L`` tokens; with ``len_buckets``, to the shortest bucket that holds them all.
 
         ```
         f[i, j]    = [prefix[i, j], *prefix_token[1:]]       j < n_prefix
@@ -167,6 +171,9 @@ class PackedData:
         P, L = self.n_prefix, self.L
         start = self.offsets[:-1][idx]
         lens = self.offsets[1:][idx] - start
+        if self.len_buckets is not None:
+            buckets = torch.as_tensor(self.len_buckets)
+            L = min(L, int(buckets[torch.searchsorted(buckets, (lens + P).max())]))
         f = torch.empty(*lens.shape, L, 8)
         f[..., :P, :] = self.prefix_token                  # the prefix
         f[..., :P, 0] = self.prefix[idx]
@@ -272,7 +279,7 @@ def without(ds, passthrough: bool = False, absorbed: bool = False) -> EventView:
     return EventView(ds, keep.nonzero(as_tuple=True)[0])
 
 
-def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu", **cut_args) -> PackedData:
+def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu", shard=None, **cut_args) -> PackedData:
     """Loads a dataset file, puts its MeV values on the model scale and keeps a fixed fraction of its events.
 
     Args:
@@ -281,6 +288,7 @@ def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu"
         prep:     the ``DataPrep`` whose ``norm_e`` puts the MeV values on the model scale; None: read as stored.
         frac:     the fraction of the events to keep, the same random subset every run; None: all of them.
         device:   of ``frac``'s generator.
+        shard:    of a sharded directory (meta.json ``shards``: files ``data_packed_00.pt`` ...), the shard to load.
         cut_args: ``GetLEGOData``'s arguments, for a legacy raw dict; a packed file ignores them.
 
     Returns:
@@ -291,7 +299,7 @@ def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu"
     """
     from_file = isinstance(data, str)
     if from_file:
-        data = torch.load(_dataset_file(data), map_location="cpu", weights_only=False)
+        data = torch.load(_dataset_file(data, shard), map_location="cpu", weights_only=False)
     if not is_packed(data):   # legacy: padded tensors, raw particles
         return PaddedData.read(data, prep, frac, device, inplace=from_file, **cut_args)
 
@@ -324,8 +332,9 @@ def _check_packed_args(from_file: bool, prep) -> None:
         raise TypeError("a packed dataset takes a prep with norm_e (a DataPrep) or none")
 
 
-def _dataset_file(directory: str) -> str:
-    """Returns the dataset file a path names: a ``.pt`` file as it is, a directory's packed file, else its padded one.
+def _dataset_file(directory: str, shard: int | None = None) -> str:
+    """Returns the dataset file a path names: a ``.pt`` file as it is, a sharded directory's file of ``shard``, a
+    directory's packed file, else its padded one.
 
     Raises:
         ValueError: the packed file is stale: it sits next to a padded one whose meta.json lacks ``"format": "packed"``
@@ -333,6 +342,8 @@ def _dataset_file(directory: str) -> str:
     """
     if directory.endswith(".pt"):
         return directory
+    if shard is not None:
+        return f"{directory}/data_packed_{shard:02d}.pt"
     packed, padded = directory + "/data_packed.pt", directory + "/data_prepped.pt"
     if not os.path.exists(packed):
         return padded

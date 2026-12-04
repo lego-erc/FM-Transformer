@@ -130,7 +130,7 @@ def loader_seed(dl_conf: dict) -> int:
     return int(dl_conf.get("seed", os.environ.get("PL_GLOBAL_SEED", 0)))
 
 
-def make_loader(dataset, *, bs, shuffle, num_workers=4, batched_sampler=True, batch_sampler=None, seed=0):
+def make_loader(dataset, *, bs, shuffle, num_workers=4, batched_sampler=True, batch_sampler=None, seed=0, persistent=True):
     """Constructs a DataLoader that hands the dataset a list of event indices per call.
 
     The workers only move the dataset's indexing off the training loop. The shuffle has its own generator, seeded
@@ -147,8 +147,10 @@ def make_loader(dataset, *, bs, shuffle, num_workers=4, batched_sampler=True, ba
         batch_sampler:   the sampler of index lists, e.g. a ``LengthBucketBatchSampler``, in place of ``bs``,
             ``shuffle`` and ``seed``; None: plain batches of ``bs``.
         seed:            the shuffle's seed.
+        persistent:      keep the workers between epochs; false for a loader made anew every epoch (a sharded dataset:
+            pinned memory with persistent workers is unstable under Lightning's reloads, pytorch#91252).
     """
-    workers = dict(num_workers=num_workers, pin_memory=True, persistent_workers=num_workers > 0,
+    workers = dict(num_workers=num_workers, pin_memory=True, persistent_workers=persistent and num_workers > 0,
                    multiprocessing_context="fork" if num_workers > 0 else None)
     if not batched_sampler: return DataLoader(dataset, batch_size=bs, shuffle=shuffle, **workers)   # legacy
     if batch_sampler is None:

@@ -237,16 +237,25 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
     # ---- Lightning: data --------------------------------------------------------------------------------------------
 
     def setup(self, stage: str | None = None) -> None:
-        """Loads the dataset once, splits off the validation events, and pretrains the base head if it is not frozen."""
-        if getattr(self, "_val_ds", None) is not None:
+        """Loads the dataset once, splits off the validation events, and pretrains the base head if it is not frozen.
+
+        A sharded dataset (meta.json ``shards``) trains on shard ``epoch % shards`` in each epoch: its shard is loaded
+        again when the epoch's shard changes (the loaders call this; scripts/train.py reloads them every epoch).
+        """
+        n = self.rc.config["additional"].get("data_meta", {}).get("shards")
+        shard = (self._trainer.current_epoch if getattr(self, "_trainer", None) else 0) % n if n else None
+        first = getattr(self, "_val_ds", None) is None
+        if not first and shard == self._shard:
             return
-        full = load_dataset(**self.rc.dl_conf["lds_args"], prep=DataPrep(self.rc.config))
+        self._shard, self._train_ds, self._val_ds = shard, None, None   # the previous shard goes before the next is read
+        full = load_dataset(**self.rc.dl_conf["lds_args"], shard=shard, prep=DataPrep(self.rc.config))
+        full.len_buckets = self.rc.len_buckets   # a packed dataset pads each batch only up to its bucket
         if getattr(full, "pdgid", None) is not None:   # exact PDG ids (nuclei too): to vocabulary indices, once
             full.tokens[:, 7] = self.convert_pdgids(full.pdgid.long()).float()
             self.rc = replace(self.rc, pdgid_is_idx=True)   # as GenerateOut's batches
         pool = self.model.vf.cond_pool
-        # a fresh field with ``cond_pool`` standardises its conditioning scalars by this dataset's mean and std
-        if pool is not None and self.rc.state_dict is None:
+        # a fresh field with ``cond_pool`` standardises its conditioning scalars by this dataset's (first shard's) mean and std
+        if pool is not None and self.rc.state_dict is None and first:
             pool.standardise_by(torch.stack([full.cond(name) for name in self.rc.cond_scalars], dim=-1))
         passthrough = self.rc.config.get("model_conf", {}).get("exclude_passthrough", False)
         if passthrough or self.rc.exclude_absorbed:   # events the flow does not train on
@@ -256,11 +265,13 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
 
     def train_dataloader(self) -> DataLoader:
         """Returns the training loader; ``len_mode: group`` batches events of one length bucket together."""
+        self.setup()   # a sharded dataset: this epoch's shard
         if self.rc.len_buckets is None or self.rc.len_mode != "group":
             return self._make_loader(self._train_ds, shuffle=True)
         return self._make_loader(self._train_ds, shuffle=True, batch_sampler=self._bucket_sampler())
 
     def val_dataloader(self) -> DataLoader:
+        self.setup()   # a sharded dataset: this epoch's shard
         return self._make_loader(self._val_ds, shuffle=False)
 
     def on_before_batch_transfer(self, batch, dataloader_idx: int):
@@ -336,7 +347,8 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         )
 
     def _make_loader(self, dataset, *, shuffle: bool, bs: int | None = None, batch_sampler=None) -> DataLoader:
-        """Constructs the DataLoader (``make_loader``) with ``dl_conf``'s batch size, workers and seed."""
+        """Constructs the DataLoader (``make_loader``) with ``dl_conf``'s batch size, workers and seed; a sharded
+        dataset's loaders are made anew every epoch, so their workers do not persist."""
         return make_loader(dataset, bs=bs if bs is not None else self.rc.dl_conf.get("bs", 2**12), shuffle=shuffle,
                            num_workers=self.rc.dl_conf.get("num_workers", 4), batch_sampler=batch_sampler,
-                           seed=loader_seed(self.rc.dl_conf))
+                           seed=loader_seed(self.rc.dl_conf), persistent=getattr(self, "_shard", None) is None)
