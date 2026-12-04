@@ -58,6 +58,44 @@ def absorbed_deposit(e_in: torch.Tensor, pid_in: torch.Tensor) -> torch.Tensor:
     return e_in + rest
 
 
+def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, absorbed: torch.Tensor,
+                dp: DataPrep) -> None:
+    """Applies the output steps (module docstring) to the flow's tokens ``sols``, in place, but the E_dep layers.
+
+    The E_dep token is capped (``_clamp_edep``), an absorbed event deposits ``absorbed_deposit``, and an exit point just
+    across an edge is mirrored onto the face its momentum leaves through. The validation metrics run it too
+    (``val_metrics``, ``val_data``), so that they score the events ``GenerateOut`` makes.
+
+    Args:
+        sols:     (B, L, 8), the generated tokens on the model's scales.
+        e_in:     (B,), the incoming energy [MeV].
+        pid_in:   (B,), the incoming raw pdgid.
+        absorbed: (B,), the absorbed events (no outgoing particle) the flow skipped.
+        dp:       the flow's ``DataPrep``.
+    """
+    out = _F(sols)
+    out.edep.copy_(_clamp_edep(out.edep, e_in, pid_in, dp))
+    e_absorbed = dp.norm_edep_margin(absorbed_deposit(e_in, pid_in), e_in, pid_in).to(out.edep)
+    out.edep.copy_(torch.where(absorbed, e_absorbed, out.edep))   # an absorbed event deposits everything
+    out.out_pos.copy_(dp.ppa.exit_across_edge(out.out_mom, out.out_pos))   # no exit point across an edge
+
+
+def _clamp_edep(edep: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, dp: DataPrep) -> torch.Tensor:
+    """Caps the E_dep token at ``norm_edep_layer(E_in + excess(species))``, out of place.
+
+    Only a token on the layer scale is capped; a margin token is capped by its scale. The excess is the training data's
+    largest ``edep - e_in`` per incoming species (``model_conf.edep_excess_mev``); a checkpoint from before that key
+    takes the hand-set ``legacy.norm.HAND_SET_EXCESS_MEV``. A species without an excess stays uncapped. Out of place, so
+    that the density design can differentiate through it.
+
+    ``edep`` is (B,), the generated E_dep token; ``e_in`` [MeV] and ``pid_in`` are (B,), the incoming energy and pdgid.
+    """
+    excess, known = species_values(dp.edep_excess_mev or HAND_SET_EXCESS_MEV, pid_in, e_in)   # legacy
+    capped = known & ~dp.edep_margin_mask(pid_in)
+    cap    = dp.norm_edep_layer(e_in + excess).to(edep)
+    return torch.where(capped, torch.minimum(edep, cap), edep)
+
+
 def fit_counts(counts: torch.Tensor, max_particles: int, refill) -> torch.Tensor:
     """Fits each event's per-species counts into ``max_particles`` slots (module docstring, ``slots``).
 
@@ -222,11 +260,7 @@ class GenerateOut(torch.nn.Module):
         absorbed = self.model.rc.exclude_absorbed & ~_M(attn_mask).out_p.any(-1) & ~pt_mask   # no outgoing particle
         sols, mask, attn_mask = self._flow(cond_fm, mask, attn_mask, pt_mask | absorbed, rng)
 
-        out = _F(sols)
-        out.edep.copy_(self._clamp_edep(out.edep, e_in, pid_in))
-        e_absorbed = self.dp.norm_edep_margin(absorbed_deposit(e_in, pid_in), e_in, pid_in).to(out.edep)
-        out.edep.copy_(torch.where(absorbed, e_absorbed, out.edep))   # an absorbed event deposits everything
-        out.out_pos.copy_(self.proj_ray.exit_across_edge(out.out_mom, out.out_pos))   # no exit point across an edge
+        finish_flow(sols, e_in, pid_in, absorbed, self.dp)
         close_balance(self, sols, e_in, pid_in)   # legacy: energy_balance, exit_consistency
         self.edep_layers = self._edep_layers(sols, pt_mask, e_in, pid_in, rng)
         return sols, mask, attn_mask
@@ -239,21 +273,6 @@ class GenerateOut(torch.nn.Module):
         pos     = self._on_cube(mom, pos)
         dir_, e = self.pen.to_scalar(mom)
         return torch.cat((scalars, e, dir_, pos, pid), dim=-1)
-
-    def _clamp_edep(self, edep: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor) -> torch.Tensor:
-        """Caps the E_dep token at ``norm_edep_layer(E_in + excess(species))``, out of place.
-
-        Only a token on the layer scale is capped; a margin token is capped by its scale. The excess is the training
-        data's largest ``edep - e_in`` per incoming species (``model_conf.edep_excess_mev``); a checkpoint from before
-        that key takes the hand-set ``legacy.norm.HAND_SET_EXCESS_MEV``. A species without an excess stays uncapped.
-        Out of place, so that the density design can differentiate through it.
-
-        ``edep`` is (B,), the generated E_dep token; ``e_in`` [MeV] and ``pid_in`` are (B,), the incoming energy and
-        pdgid.
-        """
-        excess, capped = self._edep_excess(pid_in, e_in)
-        cap = self.dp.norm_edep_layer(e_in + excess).to(edep)
-        return torch.where(capped, torch.minimum(edep, cap), edep)
 
     def _edep_layers(self, sols, pt_mask, e_in, pid_in, rng):
         """Returns the E_dep layers [MeV], (B, n_layers); None without an edep_ae.
@@ -481,14 +500,6 @@ class GenerateOut(torch.nn.Module):
     def pdgids_of(self, idx: torch.Tensor) -> torch.Tensor:
         """Returns the PDG ids (int64, exact: nuclei too) of the species indices ``idx``, 0 for none."""
         return F.pad(self.pdgids, (1, 0))[idx.long()]
-
-    def _edep_excess(self, pid_in: torch.Tensor, e_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns each event's E_dep excess [MeV] by its incoming species, and whether its E_dep token is capped.
-
-        Capped: the species has an excess, and its token is on the layer scale (not the margin scale).
-        """
-        excess, known = species_values(self.dp.edep_excess_mev or HAND_SET_EXCESS_MEV, pid_in, e_in)   # legacy
-        return excess, known & ~self.dp.edep_margin_mask(pid_in)
 
     def _tokens(self, cond: torch.Tensor, n_slots: int) -> torch.Tensor:
         """Returns the tokens before the slots get their species, (B, n_prefix + 1 + n_slots, 8).

@@ -21,6 +21,8 @@ _enter_frame, _leave_frame     into and out of the frame the flow works in: the 
 The config is checked where it is resolved (``legofmt/config.py``).
 """
 
+import json
+import os
 from dataclasses import replace
 
 import torch
@@ -87,6 +89,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         self.gen_base    = GenerateBase(rc.config)
         self.sym         = CubeSymmetry() if rc.canon_sym else None
         self.val_metrics = ShowerValMetrics()
+        self._val_batches, self._val_cursor = None, 0   # val_conf.val_data: its batches, rotated after every check
         self.ps          = ProductPathSampler(rc.manifold)
         # the frozen per-layer E_dep autoencoder: its K latents are one token of the field (model_args.lat_dim);
         # solve leaves the generated latents in _edep_latents
@@ -241,6 +244,8 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
 
         A sharded dataset (meta.json ``shards``) trains on shard ``epoch % shards`` in each epoch: its shard is loaded
         again when the epoch's shard changes (the loaders call this; scripts/train.py reloads them every epoch).
+        With ``val_conf.val_data`` the run validates on that test set's scored events instead (``val_metrics``), loaded
+        once; the split still leaves training.
         """
         n = self.rc.config["additional"].get("data_meta", {}).get("shards")
         shard = (self._trainer.current_epoch if getattr(self, "_trainer", None) else 0) % n if n else None
@@ -248,7 +253,8 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         if not first and shard == self._shard:
             return
         self._shard, self._train_ds, self._val_ds = shard, None, None   # the previous shard goes before the next is read
-        full = load_dataset(**self.rc.dl_conf["lds_args"], shard=shard, prep=DataPrep(self.rc.config))
+        prep = DataPrep(self.rc.config)
+        full = load_dataset(**self.rc.dl_conf["lds_args"], shard=shard, prep=prep)
         full.len_buckets = self.rc.len_buckets   # a packed dataset pads each batch only up to its bucket
         if getattr(full, "pdgid", None) is not None:   # exact PDG ids (nuclei too): to vocabulary indices, once
             full.tokens[:, 7] = self.convert_pdgids(full.pdgid.long()).float()
@@ -261,6 +267,18 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         if passthrough or self.rc.exclude_absorbed:   # events the flow does not train on
             full = without(full, passthrough=passthrough, absorbed=self.rc.exclude_absorbed)
         self._train_ds, self._val_ds = split_val(full, self.rc.val_conf)
+        val_data = self.rc.val_conf.get("val_data")
+        if val_data and first:   # validate on this test set instead, its scored events (val_metrics, ``val_data``)
+            test = load_dataset(val_data, prep=prep)
+            test.len_buckets = self.rc.len_buckets
+            if self.rc.pdgid_is_idx:
+                test.tokens[:, 7] = self.convert_pdgids(test.pdgid.long()).float()
+            self._val_test    = without(test, passthrough=True)
+            self._val_batches = list(torch.arange(len(self._val_test)).split(self.rc.dl_conf.get("bs", 2**12)))
+            self.val_metrics  = ShowerValMetrics(json.load(open(os.path.join(val_data, "meta.json"))), prep,
+                                                 load_dataset(val_data).edep)   # E_dep [MeV]: the token is capped
+        if val_data:
+            self._val_ds = self._val_test
         self._pretrain_base_if_needed()
 
     def train_dataloader(self) -> DataLoader:
@@ -272,7 +290,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
 
     def val_dataloader(self) -> DataLoader:
         self.setup()   # a sharded dataset: this epoch's shard
-        return self._make_loader(self._val_ds, shuffle=False)
+        return self._make_loader(self._val_ds, shuffle=False, batch_sampler=self._val_batches)
 
     def on_before_batch_transfer(self, batch, dataloader_idx: int):
         """Cuts the batch to its length bucket before it is moved to the device.

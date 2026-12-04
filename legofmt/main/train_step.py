@@ -145,10 +145,36 @@ class TrainStep:
 
     @torch.no_grad()
     def validation_step(self, batch: DataStruct, _batch_idx: int | Tensor) -> Tensor:
-        loss = self._step(batch, _batch_idx)
+        """Computes the validation loss and the metrics (``val_metrics``).
+
+        With ``val_conf.val_data`` the batch's place in the test set seeds the loss's draws and keys the metrics' pool,
+        so that a batch gets the same draws on every check and validation leaves the training noise untouched.
+        """
+        if self._val_batches is None:
+            loss = self._step(batch, _batch_idx)
+            self._log_validation(loss, len(batch))
+            self._log_val_metrics(self.val_metrics(self, batch), len(batch))
+            return loss
+        at  = int(_batch_idx) * self.trainer.world_size + self.global_rank   # in this check's order of the batches
+        key = (self._val_cursor + at) % len(self._val_batches)
+        with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+            torch.manual_seed(key)
+            loss = self._step(batch, _batch_idx)
+            self.val_metrics.add(self, batch, key, self._val_ds.idx[self._val_batches[at % len(self._val_batches)]])
         self._log_validation(loss, len(batch))
-        self._log_val_metrics(self.val_metrics(self, batch), len(batch))
         return loss
+
+    def on_validation_epoch_end(self) -> None:
+        """Logs the metrics' pool and rotates the batches, so that the next check reads the next ``limit_val_batches``
+        of them; only with ``val_conf.val_data``."""
+        if self._val_batches is None:
+            return
+        n = len(self._val_batches)
+        self.log_dict(self.val_metrics.pooled(n, self.device), sync_dist=False)   # every rank holds the same pool
+        if not self.trainer.sanity_checking:
+            k = self.trainer.num_val_batches[0] * self.trainer.world_size % n
+            self._val_batches[:] = self._val_batches[k:] + self._val_batches[:k]
+            self._val_cursor = (self._val_cursor + k) % n
 
     # ---- the loss -----------------------------------------------------------------------------------------------
 

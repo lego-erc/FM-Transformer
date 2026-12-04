@@ -235,6 +235,7 @@ Any key not listed defaults to the value shown in the source.
 | `val_frac` | `0.01` | Fraction of the dataset held out for validation (at least 1 event). |
 | `seed` | `0` | Seed of the split's permutation — reproducible train/val partition. |
 | `count_floor` | `0.005` | `MultModel` only: species with a lower mean count are left out of `val/count_mae`. |
+| `val_data` | `None` | `LEGOLtng` only: a test-set directory (`data_packed.pt`, `meta.json`; the scaling study's). The flow validates on its scored events instead (the split still leaves training): each check reads the next `limit_val_batches` batches, every `val/*` metric is over the latest pass of each batch, the events are made as `GenerateOut` makes them with the draws keyed on the event and the batch, the MMD is the paired, signed `val/mmd2_*`, and once every batch has been read `val/wass/final` and `val/wass/joint` (all events and per incoming species) are the study's Wasserstein yardstick (`val_metrics.py`). Its value depends on the number of events scored, so it is the study's only on the whole study test set. |
 
 ### `base_conf` — flow base distribution
 

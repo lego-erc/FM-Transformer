@@ -121,7 +121,16 @@ class Solvers:
             ``(sols, mask, attn_mask)``: the generated events (B, L, 8), the pdgid in the last channel and NaN on
             padding, and the batch's two masks. With ``odeint_conf.return_timesteps`` ``sols`` is (T, B, L, 8).
         """
-        cfg  = self._ready_to_generate()
+        self._ready_to_generate()
+        return self._generate_batch(batch, rng)
+
+    def _generate_batch(self, batch: DataStruct | tuple, rng=None) -> tuple:
+        """Generates a batch as ``_forward`` does, without its one-time ``fwd_compile``.
+
+        The validation metrics generate with it during training (``val_metrics``, ``val_data``), where a compile would
+        swap the field being trained for a compiled one.
+        """
+        cfg  = self.rc.odeint_conf
         ds   = DataStruct(*batch) if isinstance(batch, tuple) else batch
         ds_t, frame = self._enter_frame(ds, aug=self.rc.sym_aug or cfg.get("sym_rand"), rng=rng)   # canon_sym
         x0   = self.gen_base_wrapper(ds_t, rng=rng)
@@ -272,12 +281,10 @@ class Solvers:
         self._to_eval()
         return ds_t, self.species_idx(ds_t.f.pdgids)
 
-    def _ready_to_generate(self) -> dict:
-        """Puts the field in eval mode and compiles it once; returns ``odeint_conf``."""
+    def _ready_to_generate(self) -> None:
+        """Puts the field in eval mode and compiles it once."""
         self._to_eval()
-        cfg = self.rc.odeint_conf
-        self._compile_once(cfg)
-        return cfg
+        self._compile_once(self.rc.odeint_conf)
 
     def _compile_once(self, cfg: dict) -> None:
         """Compiles the field for generation on the first call (``odeint_conf.fwd_compile``).

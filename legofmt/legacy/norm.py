@@ -4,7 +4,7 @@ still run.
     linear             ``u = E / max_energy``: a model without ``model_conf.edep_log_min``
     hand-set margins   the margin token's cap ``E_in + margin(species)`` for a checkpoint without
                        ``model_conf.edep_excess_mev`` (the training data's own largest excess)
-    hand-set excess    the layer-scale token's cap at ``E_in + excess(species)`` (``GenerateOut._clamp_edep``) for
+    hand-set excess    the layer-scale token's cap at ``E_in + excess(species)`` (``generate._clamp_edep``) for
                        such a checkpoint
     log outgoing       ``e = 1 - log(e_out / cutoff) / log(e_in / cutoff)``: the outgoing energy of a model without
                        ``model_conf.out_margin``, and what every dataset from before stores
