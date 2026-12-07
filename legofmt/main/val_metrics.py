@@ -318,7 +318,9 @@ class ShowerValMetrics:
             rows: (B,), its events' rows in the test set: they key the base draws (``EventRNG(rows, 0)``).
         """
         from legofmt.main.generate import finish_flow   # generate imports modules, which imports this module
-        with torch.autocast(ds_t.f.full.device.type, enabled=False):   # as GenerateOut: outside the trainer's autocast
+        # as GenerateOut: outside the trainer's autocast; eager, since the solver's row chunks vary from batch to batch
+        # and each new shape would cost the training compile (``run.compile``) a CUDA-graph build
+        with torch.autocast(ds_t.f.full.device.type, enabled=False), torch.compiler.set_stance("force_eager"):
             sols = lego._generate_batch(ds_t, rng=EventRNG(rows.to(ds_t.f.full.device), 0))[0]
         e_in   = self.dp.pen.from_scalar(ds_t.f.in_mom, ds_t.f.in_energy).norm(dim=-1)
         pid_in = _pdgids(lego, ds_t.f.in_pid.long())
