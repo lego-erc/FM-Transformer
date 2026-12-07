@@ -37,7 +37,7 @@ from legofmt.base.edep_whiten import whiten_edep
 from legofmt.base.nn import BaseHead
 from legofmt.base.nn_fit import fit_head, head_nll
 from legofmt.base.ot_coupling import ot_couple
-from legofmt.data.struct import DataStruct, cond_dim
+from legofmt.data.struct import DataStruct, cond_dim, cond_scalars
 from legofmt.geometry.geom_trafos import cuboid_chord
 from legofmt.geometry.material import x0_gcm2
 from legofmt.legacy.base_nn import build_legacy_base_head
@@ -157,7 +157,8 @@ class BaseDist:
         Returns:
             cont:    (B, 3), ``(E, chord, log t)``: the incoming energy scalar, the chord of the incoming particle's
                 line through the cuboid (``cuboid_chord``), and ``t = Size * Density / X0``. A cuboid's three-edge
-                ``Size``: its own edge ratios for the chord, its longest edge in ``t``.
+                ``Size``: its own edge ratios for the chord, its longest edge in ``t``. ``X0``: the conditioning scalar
+                (a material's own, e.g. a compound's), else Dahl's fit of ``Z`` and ``A``.
             species: (B, n_cls), the incoming species' one-hot.
             out_set: (B, 1 + n_cls), log1p of (the number of outgoing particles, their count per species).
         """
@@ -167,7 +168,8 @@ class BaseDist:
         cube    = cond_dim("Size") == 1
         edge    = size if cube else size.amax(-1)              # the longest edge
         unit    = self.cuboid_unit if cube else size / edge.unsqueeze(-1)
-        t       = edge * f.cond("Density") / x0_gcm2(f.cond("Z"), f.cond("A"))
+        x0      = f.cond("X0") if "X0" in cond_scalars() else x0_gcm2(f.cond("Z"), f.cond("A"))   # g/cm2
+        t       = edge * f.cond("Density") / x0
         chord   = cuboid_chord(f.in_mom.nan_to_num(1.0), f.in_pos.nan_to_num(1.0), unit)
         count   = _count_per_class(self._species_idx(f.out_pid, n_cls), valid, n_cls)
         n_out   = valid.sum(-1, keepdim=True).float()

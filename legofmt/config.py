@@ -444,10 +444,8 @@ def _edep_ae_spec(model_conf: dict) -> dict | None:
 
 
 # The base_conf flags a ``base_head_lik`` config must set: ``tanh_theta`` is the angular distribution its likelihood
-# assumes, the others name what that head always does. Below them, the conditioning scalars the head's inputs are
-# built from.
+# assumes, the others name what that head always does.
 _LIK_FLAGS = ("tanh_theta", "base_head_nout", "ang_shape", "ang_nout", "ang_species")
-_BASE_HEAD_SCALARS = ("Z", "A", "Size")
 
 
 def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_dict: dict | None) -> None:
@@ -525,8 +523,8 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
                              f"scale_dist {base_conf.get('scale_dist')!r}, missing {missing}.")
         if base_conf.get("base_head") is None and c["base_pretrain_batches"] <= 0:
             raise ValueError("base_head_lik needs base_pretrain_batches > 0 or a saved base_conf.base_head.")
-        if not all(s in cond_scalars for s in _BASE_HEAD_SCALARS):
-            raise ValueError(f"base_head needs the {_BASE_HEAD_SCALARS} conditioning scalars; "
+        if not ("Size" in cond_scalars and ("X0" in cond_scalars or {"Z", "A"} <= set(cond_scalars))):
+            raise ValueError(f"base_head needs the Size and X0 (or Z and A) conditioning scalars; "
                              f"got cond_scalars={cond_scalars}.")
         hidden = base_conf.get("base_head_hidden")
         if hidden is not None and len(hidden) != 2:

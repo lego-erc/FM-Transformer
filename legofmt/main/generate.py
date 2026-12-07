@@ -405,7 +405,7 @@ class GenerateOut(torch.nn.Module):
     # ---- Geant4-shaped arguments ------------------------------------------------------------------------------------
 
     def gen_model_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, passthrough=True,
-                            rng=None, gt_mult=None):
+                            rng=None, gt_mult=None, **scalars):
         """Generates events from Geant4-shaped arguments.
 
         Each argument has 1 or B rows. Row b is generated ``n`` times: ``B * n`` events, ordered by row
@@ -426,6 +426,8 @@ class GenerateOut(torch.nn.Module):
             passthrough: as in ``__call__``.
             rng:         as in ``__call__``, with ``B * n`` keys in the events' order.
             gt_mult:     as in ``__call__``, with ``B * n`` rows in the events' order.
+            scalars:     (1 or B,) each, any other conditioning scalar by name, e.g. the material descriptors
+                ``ZoverA``, ``X0``, ``LambdaI``, ``wH`` of pyg4lego's NIST materials.
 
         Returns:
             ``{per_event, per_particle, per_voxel}`` on the model's scales:
@@ -442,7 +444,7 @@ class GenerateOut(torch.nn.Module):
             the E_dep layers are on the same scale. The outgoing energy decodes to MeV with ``dp.denorm_out_energy``
             and the event's incoming energy and pdgid.
         """
-        cond = self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A)
+        cond = self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, scalars)
         sols, _, _ = self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult)
         s = _F(sols)
         out = {
@@ -454,9 +456,9 @@ class GenerateOut(torch.nn.Module):
             out["per_slab"] = {"E_dep": self.dp.norm_edep_layer(self.edep_layers)}
         return out
 
-    def passthrough_prob_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None):
+    def passthrough_prob_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, **scalars):
         """Returns ``passthrough_prob`` for the arguments of ``gen_model_w_g4_args``."""
-        return self.passthrough_prob(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A))
+        return self.passthrough_prob(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, scalars))
 
     # ---- plumbing ---------------------------------------------------------------------------------------------------
 
@@ -555,12 +557,15 @@ class GenerateOut(torch.nn.Module):
         edep = self.dp.denorm_edep_margin(s.edep.double(), e_in.double(), self.pdgids_of(s.in_pid))
         return self.dp.norm_edep_layer(edep).to(s.edep.dtype)
 
-    def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A):
-        """Builds ``cond``, (B * n, n_cond + 7), from Geant4-shaped arguments of 1 or B rows, each row ``n`` times."""
+    def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A, extra):
+        """Builds ``cond``, (B * n, n_cond + 7), from Geant4-shaped arguments of 1 or B rows, each row ``n`` times.
+
+        ``extra``: any other conditioning scalars, by name (``gen_model_w_g4_args``' ``scalars``).
+        """
         device = next(self.model.parameters()).device
         pos, mom, energy, density, size, pdgids, Z, A = (
             None if t is None else t.to(device) for t in (pos, mom, energy, density, size, pdgids, Z, A))
-        scalars = {"Density": density, "Z": Z, "A": A, "Size": size}
+        scalars = {"Density": density, "Z": Z, "A": A, "Size": size, **{k: v.to(device) for k, v in extra.items()}}
         scalars = self.dp.sized(scalars)   # Size as the model holds it: a cube's edge or a cuboid's three
         B = self._g4_batch_size(pos, mom, energy, pdgids, size, scalars)
 

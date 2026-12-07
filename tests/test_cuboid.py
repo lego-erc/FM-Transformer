@@ -419,3 +419,21 @@ def test_a_training_step_and_the_count_model_run_on_the_token_layout() -> None:
 def test_a_cuboids_size_and_cuboid_dim_conflict() -> None:
     with pytest.raises(ValueError, match="cuboid_dim"):
         LEGOLtng({"state_dict": {}, "config": _token_config(True, cuboid_dim=SLAB)})
+
+
+# ---- problem 4: a material token of pyg4lego's descriptors, the base head's X0 its own ---------------------------
+
+MATERIAL = ["Density", ["ZoverA", "X0", "LambdaI", "wH"], "Size"]   # tokens [Density, E_dep, material, Size, ...]
+WATER = [0.5551, 36.08, 75.4, 0.112]                                 # Z/A, X0 and lambda_I [g/cm2], w_H
+
+
+def test_base_head_takes_a_materials_own_x0() -> None:
+    """With an X0 conditioning scalar, t = Size * Density / X0 takes it, not Dahl's fit of Z and A."""
+    _, log_t = _head_chord_log_t(MATERIAL, Density=1.0, Size=SLAB_SORTED, **dict(zip(MATERIAL[1], WATER)))
+    assert torch.allclose(log_t, torch.log(torch.tensor(100.0 * 1.0 / 36.08)).expand(2), atol=1e-5)
+
+
+def test_generate_takes_the_material_descriptors_by_name(tmp_path) -> None:
+    gen = _gen(tmp_path, cond_scalars=MATERIAL)
+    out = _g4(gen, torch.tensor([SLAB]), **dict(zip(MATERIAL[1], torch.tensor(WATER).reshape(4, 1))))
+    assert all(torch.equal(out["per_event"][k], torch.full((2,), v)) for k, v in zip(MATERIAL[1], WATER))
