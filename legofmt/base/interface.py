@@ -204,6 +204,8 @@ class BaseDist:
             if self.rc.dir_zoom:
                 ds_t = DataStruct(self._zoom_dirs(ds_t.f.full, ds_t.am.full, fwd, pdgids=ds_t.f.pdgids),
                                   ds_t.m.full, ds_t.am.full)
+            if self.rc.energy_zoom:   # the prior is drawn in the flow's frame: fit it on the zoomed energies
+                ds_t = DataStruct(self._zoom_energy(ds_t.f.full, ds_t.am.full, fwd), ds_t.m.full, ds_t.am.full)
             return head_nll(ds_t, fwd, self._slot_prior(ds_t), self.gen_base.e_dep_max).sum().float()
 
         return fit_head(self.base_head, nll, batches, steps, lr)

@@ -65,6 +65,8 @@ class ResolvedLEGOConfig:
     dir_zoom_mag: float | None = None          # the local zoom instead: magnification m at 0, ~1 beyond a few theta_s
     dir_zoom_nucleons_max: int | None = None   # events with more outgoing nucleons (nuclear interactions) are
                                                # not zoomed
+    energy_zoom: float | None = None           # u_s of the outgoing energy channel's local zoom at its E_in end (u = 0)
+    energy_zoom_mag: float | None = None       # its magnification m at u = 0: dir_zoom_mag's zoom applied to pi u
     max_loss_weight: float = -6.0              # the floor of lv: a loss cell's weight exp(-lv) <= exp(-max_loss_weight)
     overflow_delta: float = 0.0                # legacy: the exact zeros of a target moved to -overflow_delta
     exclude_absorbed: bool = False             # absorbed events (no outgoing particle) are left out of training, and
@@ -494,6 +496,9 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
     nuc = c["dir_zoom_nucleons_max"]
     if nuc is not None and not (isinstance(nuc, int) and nuc >= 0):
         raise ValueError(f"dir_zoom_nucleons_max must be an int >= 0 or absent, got {nuc}.")
+    ez, ezm = c["energy_zoom"], c["energy_zoom_mag"]
+    if (ez, ezm) != (None, None) and not ((ez or 0) > 0 and (ezm or 0) > 1):
+        raise ValueError(f"energy_zoom (> 0) and energy_zoom_mag (> 1) go together, got {ez} and {ezm}.")
     if c["overflow_delta"] < 0:
         raise ValueError(f"overflow_delta must be >= 0, got {c['overflow_delta']}.")
     cutoff = dl_conf["lds_args"].get("cutoff_mev") or 0.0

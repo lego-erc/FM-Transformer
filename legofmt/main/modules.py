@@ -54,7 +54,7 @@ from legofmt.data.struct import DataStruct, _F, vocab_index, with_dirs
 from legofmt.data.write.norm import DataPrep
 
 from legofmt.cfm.path_sampler import ProductPathSampler
-from legofmt.geometry.geom_trafos import zoom_polar
+from legofmt.geometry.geom_trafos import unzoom_angle, zoom_angle, zoom_polar
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.geometry.symmetry_projections import CubeSymmetry
 
@@ -119,13 +119,15 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         """Constructs the field between its two projections (``ProjectModel``); ``LEGOLtngDirect`` overrides this.
 
         With ``model_args.energy_feats`` it sets the field's energy scale: ``ln(max_energy / cutoff)``, and per pair of
-        species indices ``margin(pid_in, pid_out) / cutoff`` (index 0, the padding, keeps 0).
+        species indices ``margin(pid_in, pid_out) / cutoff`` (index 0, the padding, keeps 0), and the energy zoom the
+        field undoes before it reads the energy (``energy_zoom``).
         """
         vf = CFMTrafo_x(**rc.model_args)
         if vf.energy is not None:
             dp, pid = DataPrep(rc.config), rc.pdgids_template.double()
             vf.energy_lrange.fill_(dp.pen.log_range)
             vf.energy_margin[1:, 1:] = (dp.out_margin_mev(pid[:, None], pid[None, :]) / dp.pen.cutoff).float()
+            vf.energy_zoom = (rc.energy_zoom, rc.energy_zoom_mag) if rc.energy_zoom else None
         return ProjectModel(vf, rc.manifold, energy_border=rc.energy_border)
 
     # ---- token maps the mixins share ------------------------------------------------------------------------------
@@ -153,15 +155,16 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         """Returns the batch in the frame the flow works in, and the frame, for ``_leave_frame``.
 
         ```
-        canon_sym   every forward event rotated onto the canonical cube face; aug: a random symmetry g of that face
-                    on top
-        dir_zoom    the outgoing polar angles zoomed about the incoming direction (only with zoom)
+        canon_sym     every forward event rotated onto the canonical cube face; aug: a random symmetry g of that face
+                      on top
+        dir_zoom      the outgoing polar angles zoomed about the incoming direction (only with zoom)
+        energy_zoom   the outgoing energies zoomed at their E_in end (only with zoom)
         ```
 
         Args:
             ds_t:   the batch.
-            zoom:   zoom the outgoing directions too. Training zooms its targets; generation does not, because the
-                flow generates them zoomed.
+            zoom:   zoom the outgoing directions and energies too. Training zooms its targets; generation does not,
+                because the flow generates them zoomed.
             aug:    sample ``g`` (``sym_aug``).
             rng:    keys ``g`` on the event (``legofmt.rng.EventRNG``), or None.
             stream: the draw site's id (``legofmt.rng``), which a keyed ``g`` uses.
@@ -180,14 +183,19 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         if zoom and self.rc.dir_zoom:
             ds_t = DataStruct(self._zoom_dirs(ds_t.f.full, ds_t.am.full, ds_t.m.fwd, pdgids=ds_t.f.pdgids),
                               ds_t.m.full, ds_t.am.full)
+        if zoom and self.rc.energy_zoom:
+            ds_t = DataStruct(self._zoom_energy(ds_t.f.full, ds_t.am.full, ds_t.m.fwd), ds_t.m.full, ds_t.am.full)
         return ds_t, (face, g, fwd)
 
     def _leave_frame(self, x: Tensor, ds_t: DataStruct, frame: tuple) -> Tensor:
-        """Returns the tokens ``x`` (B, L, 7 or 8) out of the flow's frame: ``dir_zoom`` undone, then ``canon_sym``.
+        """Returns the tokens ``x`` (B, L, 7 or 8) out of the flow's frame: ``energy_zoom`` and ``dir_zoom`` undone,
+        then ``canon_sym``.
 
         ``ds_t`` and ``frame`` as ``_enter_frame`` returned them.
         """
         face, g, fwd = frame
+        if self.rc.energy_zoom:
+            x = self._zoom_energy(x, ds_t.am.full, fwd, inverse=True)
         if self.rc.dir_zoom:
             x = self._zoom_dirs(x, ds_t.am.full, fwd, inverse=True, pdgids=ds_t.f.pdgids)
         return x if face is None else self._canon_dirs(x, face, fwd, inverse=True, g=g)
@@ -212,6 +220,17 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         mom, pos = rot(torch.stack((_F(x).mom, _F(x).pos), dim=-2), face, g).unbind(-2)
         particles = torch.arange(x.shape[-2], device=x.device) >= self.rc.n_prefix
         return with_dirs(x, particles & fwd.unsqueeze(1), mom, pos)
+
+    def _zoom_energy(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False) -> Tensor:
+        """Zooms each outgoing energy ``u`` at its E_in end, ``u = 0`` (``energy_zoom``), or back.
+
+        ``u' = zoom_angle(pi u) / pi``, the local zoom with ``theta_s = pi energy_zoom`` and ``m = energy_zoom_mag``.
+        Only the real outgoing tokens of forward events change; the arguments are ``_zoom_dirs``'s.
+        """
+        zoom     = unzoom_angle if inverse else zoom_angle
+        u        = zoom(torch.pi * x[..., :1], torch.pi * self.rc.energy_zoom, 0.0, self.rc.energy_zoom_mag) / torch.pi
+        outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix) & fwd.unsqueeze(1)
+        return torch.where(outgoing.unsqueeze(-1), torch.cat((u, x[..., 1:]), dim=-1), x)
 
     def _zoom_dirs(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False,
                    pdgids: Tensor | None = None) -> Tensor:

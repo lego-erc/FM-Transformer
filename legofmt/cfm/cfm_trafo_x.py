@@ -52,6 +52,7 @@ from legofmt.cfm.cond_pool import CondPool
 from legofmt.cfm.geom_encoder import GeomEncoder
 from legofmt.cfm.event_cond import per_event_condition, per_event_gammas
 from legofmt.compat import fp32_attention, legacy_param_rename, needs_fp32_attention
+from legofmt.geometry.geom_trafos import unzoom_angle
 from legofmt.legacy.cfm_trafo_x import LegacyField
 
 
@@ -154,6 +155,7 @@ class CFMTrafo_x(LegacyField):
             self.register_buffer("energy_freqs", freqs, persistent=False)
             self.register_buffer("energy_lrange", torch.ones(()))
             self.register_buffer("energy_margin", torch.zeros(npdgids, npdgids))
+            self.energy_zoom = None   # (u_s, m) of model_conf.energy_zoom, set by LEGOLtng._build_model; None: off
             self.energy = nn.Linear(1 + 2 * k, h_dim)
             nn.init.zeros_(self.energy.weight)
             nn.init.zeros_(self.energy.bias)
@@ -205,15 +207,22 @@ class CFMTrafo_x(LegacyField):
         cap = torch.exp(x[:, P:P + 1, 0] * self.energy_lrange) + self.energy_margin[pid[:, P:P + 1], pid]
         return (1 - x[..., 0]) * torch.log(cap)
 
-    def _energy_embed(self, x: Tensor, pdgids: Tensor) -> Tensor:
+    def _energy_embed(self, x: Tensor, pdgids: Tensor, gen: Tensor) -> Tensor:
         """Embeds ``_ln_energy`` of the outgoing tokens, 0 on the others: (B, L, h_dim).
 
         ```
         z = ln(E/cut) / lrange                                 ~[0, 1]
         P [z, sin(f z), cos(f z)]                              f = 2 pi (1 .. f_max), n_freq log-spaced
         ```
+
+        With ``energy_zoom`` the generated (``gen``) outgoing tokens carry the zoomed energy ``u'``
+        (``LEGOLtng._zoom_energy``), so ``z`` is read from ``u = unzoom(u')``, the token's energy.
         """
         out = (torch.arange(x.shape[1], device=x.device) > self.energy_prefix)[None, :, None]
+        if self.energy_zoom is not None:
+            u_s, m = self.energy_zoom
+            u = unzoom_angle(torch.pi * x[..., :1], torch.pi * u_s, 0.0, m) / torch.pi
+            x = torch.where(out & gen.unsqueeze(-1), torch.cat((u, x[..., 1:]), dim=-1), x)
         z   = torch.where(out, (self._ln_energy(x, pdgids) / self.energy_lrange).unsqueeze(-1), 0.0)
         z   = z.nan_to_num(0.0)                                  # padding slots
         ph  = z * self.energy_freqs
@@ -276,7 +285,7 @@ class CFMTrafo_x(LegacyField):
         oh           = self._one_hot(mask, types, pdgids)
         emb          = torch.where(gen.unsqueeze(-1), c_gen, c_con)
         h            = self._embed(x, oh) + emb
-        if self.energy is not None: h = h + self._energy_embed(x, pdgids)
+        if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen)
         h, emb, gen, attn_mask = self._with_extra_tokens(h, emb, gen, attn_mask, c_con, c_gen, z, x)   # [z | g | c | x]
         h            = self._encode(h, emb, gen, attn_mask, c_con, c_gen)
         v            = self._project_out(self._token_states(h, x.shape[1]), mask, oh)

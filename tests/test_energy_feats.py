@@ -76,7 +76,7 @@ def test_only_outgoing_tokens_get_the_branch() -> None:
     vf = m.model.vf
     torch.nn.init.normal_(vf.energy.weight)
     ds = _fake_batch(B=2, L=5, edep_generated=True)
-    emb = vf._energy_embed(ds.f.model_in, m.convert_pdgids(ds.f.pdgids))
+    emb = vf._energy_embed(ds.f.model_in, m.convert_pdgids(ds.f.pdgids), ds.m.full == 1)
     n = m.rc.n_prefix
     assert emb[:, :n + 1].abs().sum() == 0 and (emb[:, n + 1:].abs().sum(-1) > 0).all()
 
