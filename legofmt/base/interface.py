@@ -40,7 +40,7 @@ from legofmt.base.ot_coupling import ot_couple
 from legofmt.data.struct import DataStruct, cond_dim, cond_scalars
 from legofmt.geometry.geom_trafos import cuboid_chord
 from legofmt.geometry.material import x0_gcm2
-from legofmt.legacy.base_nn import build_legacy_base_head
+from legofmt.legacy.base_nn import OneHotBaseHead, build_legacy_base_head
 from legofmt.legacy.gen_base import x0_inverse_mask
 
 
@@ -62,9 +62,10 @@ def build_base_head(rc, gen_base) -> nn.Module | None:
     """
     base_conf = rc.config.get("base_conf") or {}
     if not base_conf.get("base_head_lik", False): return build_legacy_base_head(rc, gen_base)
-    head  = BaseHead(len(rc.pdgids_template) + 1, base_conf.get("base_head_hidden", [256, 256]),
-                     float(gen_base.sm_scale), float(gen_base.kappa))
     saved = base_conf.get("base_head")
+    Head  = BaseHead if saved is None or "emb" in saved else OneHotBaseHead   # legacy: saved with one-hot species
+    head  = Head(len(rc.pdgids_template) + 1, base_conf.get("base_head_hidden", [256, 256]),
+                 float(gen_base.sm_scale), float(gen_base.kappa))
     if saved is None:
         return head
     try:   # a saved head that does not load raises: it is never silently replaced by a fresh one

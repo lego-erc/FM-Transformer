@@ -1,9 +1,10 @@
 """Base-distribution paths superseded by ``base_conf.base_head_lik`` (:mod:`legofmt.base.interface`), kept so older
-configs and checkpoints still run unchanged: the moment-matched MLP head and no learned head at all.
+configs and checkpoints still run unchanged: the moment-matched MLP head and no learned head at all; and a
+``base_head_lik`` head saved with one-hot species (``OneHotBaseHead``), from before the head embedded them.
 
-``build_legacy_base_head`` is reached from ``interface.build_base_head`` for every config without ``base_head_lik``.
-``LegacyBaseDist`` precedes ``BaseDist`` in ``LEGOLtng``'s bases; on a ``base_head_lik`` model each override defers
-to ``BaseDist``.
+``interface.build_base_head`` reaches ``build_legacy_base_head`` for every config without ``base_head_lik``, and
+``OneHotBaseHead`` for a saved one-hot head. ``LegacyBaseDist`` precedes ``BaseDist`` in ``LEGOLtng``'s bases; on a
+``base_head_lik`` model each override defers to ``BaseDist``.
 """
 
 from dataclasses import replace
@@ -12,10 +13,37 @@ from itertools import chain, repeat
 import torch
 from torch import Tensor, nn
 
+from legofmt.base.nn import BaseHead
 from legofmt.data.struct import DataStruct
 
-# the conditioning scalars the head's inputs need (``BaseDist._head_inputs``): no moment head without them
-_BASE_HEAD_SCALARS = ("Z", "A", "Size")
+
+class OneHotBaseHead(BaseHead):
+    """The base head with one-hot species, as saved before the head embedded them: ``BaseHead.forward`` on these
+    layers, with a fixed ``emb``.
+
+    ```
+    emb      = the identity (n_cls, n_cls)    e_s = s,   o = [n, m]: every species its own channel
+    be, ba   = 0                              the offsets are the biases of re and ra
+    ```
+
+    k0 grows with the square of the number of species (42M parameters at problem 4's 405), which is why the
+    production head embeds them. Such a head is only loaded, and frozen (``interface.build_base_head``): it takes
+    no start values, and its layers are built as they were, so a seed gives the same noise after it.
+    """
+
+    def __init__(self, n_cls: int, hidden, *_):
+        nn.Module.__init__(self)
+        trunk, group = hidden
+        n_in = 3 + 1 + n_cls   # cont + out_set
+        self.l0 = nn.Linear(n_in + n_cls, trunk)
+        self.k0 = nn.Linear(n_cls * n_in, trunk, bias=False)
+        nn.init.uniform_(self.k0.weight, -n_in**-0.5, n_in**-0.5)
+        self.ge, self.gd, self.ga = (nn.Sequential(nn.Linear(trunk, group), nn.Mish()) for _ in range(3))
+        self.re, self.rd, self.ra = nn.Linear(group, 2 * n_cls), nn.Linear(group, 2), nn.Linear(group, 2 * n_cls)
+        self.be = self.ba = 0.0
+        self.register_buffer("emb", torch.eye(n_cls), persistent=False)
+        self.register_buffer("mean", torch.zeros(3))
+        self.register_buffer("std", torch.ones(3))
 
 
 def _lik(rc) -> bool:
@@ -54,14 +82,15 @@ def _moment_head(rc, gen_base) -> nn.Module | None:
     hs = bc.get("base_head")
     if hs is not None and "k0.weight" in hs:
         raise ValueError("base_conf.base_head holds a base_head_lik head; set base_conf.base_head_lik: true.")
-    # The head's inputs need Z, A and Size. Without them a saved head is an error (it would vanish silently);
+    # The head's inputs (BaseDist._head_inputs) need Size and X0, or Z and A. Without them a saved head is an error
+    # (it would vanish silently);
     # the base_pretrain_batches default alone gives no head.
     asked = hs is not None
     if not ((asked or rc.base_pretrain_batches > 0) and gen_base.scale_dist == "sm_norm"):
         return None
-    if not all(s in rc.cond_scalars for s in _BASE_HEAD_SCALARS):
+    if not ("Size" in rc.cond_scalars and ("X0" in rc.cond_scalars or {"Z", "A"} <= set(rc.cond_scalars))):
         if asked:
-            raise ValueError(f"base_head needs the {_BASE_HEAD_SCALARS} conditioning scalars; "
+            raise ValueError(f"base_head needs the Size and X0 (or Z and A) conditioning scalars; "
                              f"got cond_scalars={rc.cond_scalars}.")
         return None
 

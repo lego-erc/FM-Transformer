@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from legofmt.base.base_dists import Angles, Energy
 from legofmt.base.nn import BaseHead
@@ -137,6 +138,37 @@ def test_saved_lik_head_reloads_frozen_and_equal() -> None:
     got = model.base_head.state_dict()
     assert got.keys() == sd.keys() and all(torch.equal(got[k], sd[k]) for k in sd)
     assert not any(p.requires_grad for p in model.base_head.parameters())
+
+
+def test_lik_head_grows_linearly_with_the_species() -> None:
+    size = lambda n: sum(p.numel() for p in BaseHead(n, [256, 256], 0.5, 8.0).parameters())   # noqa: E731
+    assert size(300) - size(200) == size(200) - size(100)
+    assert size(405) < 1_000_000   # P4's species: the one-hot head had 42M in k0 alone
+
+
+def test_a_saved_one_hot_head_still_loads_and_predicts_as_it_did() -> None:
+    """Against the one-hot head written out: the species enter as one-hots, a readout's bias is its offset."""
+    from legofmt.legacy.base_nn import OneHotBaseHead
+    n = len(LEGOLtng(_config()).pdgids_template) + 1
+    sd = {k: v + 0.3 * torch.randn(v.shape, generator=torch.Generator().manual_seed(1))
+          for k, v in OneHotBaseHead(n, [8, 8], 0.5, 8.0).state_dict().items()}
+    model = LEGOLtng(_config(base_head=sd))
+    assert isinstance(model.base_head, OneHotBaseHead) and model.base_head.state_dict().keys() == sd.keys()
+    assert not any(p.requires_grad for p in model.base_head.parameters())
+
+    ds = _batch(torch.tensor([1, 2, 2]))
+    c, s, o = model._head_inputs(ds)
+    c = (c - sd["mean"]) / sd["std"]
+    lin = lambda k, x: F.linear(x, sd[f"{k}.weight"], sd.get(f"{k}.bias"))                    # noqa: E731
+    h = lambda o: F.mish(lin("l0", torch.cat((c, s, o), -1))                                  # noqa: E731
+                         + lin("k0", (s[:, :, None] * torch.cat((c, o), -1)[:, None]).flatten(1)))
+    read = lambda r, g, o: lin(r, F.mish(lin(f"{g}.0", h(o))))                                # noqa: E731
+    log_sm, log_q = read("re", "ge", 0 * o).split(n, dim=-1)   # the energy group does not see the outgoing set
+    mu, log_sig = read("rd", "gd", o).unbind(-1)
+    log_kappa, log_pw = read("ra", "ga", o).split(n, dim=-1)
+    ref = (log_sm.exp(), mu, log_sig.exp(), log_kappa.exp(), log_pw.exp().clamp(0.1, 10.0), log_q.exp().clamp(0.25, 4))
+    for got, want in zip(model.base_head_params(ds), ref):
+        assert torch.allclose(got, want, rtol=1e-5, atol=1e-6)
 
 
 def test_a_lik_head_that_does_not_load_raises() -> None:
@@ -323,10 +355,10 @@ def test_lik_head_starts_at_the_priors_with_the_k0_fan_in_bound() -> None:
     for r in (h.re, h.rd, h.ra):
         assert torch.equal(r.weight, torch.zeros_like(r.weight))
     full = lambda v: torch.full((n,), v)
-    assert torch.allclose(h.re.bias, torch.cat((full(torch.tensor(0.5).log().item()), full(0.0))))
+    assert torch.allclose(h.be, torch.stack((full(torch.tensor(0.5).log().item()), full(0.0))))
     assert torch.equal(h.rd.bias, torch.zeros(2))
-    assert torch.allclose(h.ra.bias, torch.cat((full(torch.tensor(8.0).log().item()), full(0.0))))
-    bound = (4 + n) ** -0.5                                 # fan-in of k0's nonzero block: one incoming species' inputs
+    assert torch.allclose(h.ba, torch.stack((full(torch.tensor(8.0).log().item()), full(0.0))))
+    bound = (4 + h.emb.shape[1]) ** -0.5                    # fan-in of k0: the inputs, as the embedding has norm ~1
     assert 0.9 * bound < h.k0.weight.abs().max() <= bound
 
 
@@ -336,9 +368,9 @@ def test_params_read_the_head_columns_in_their_documented_order() -> None:
     h, n = model.base_head, len(model.pdgids_template) + 1
     b = torch.linspace(-1, 1, 4 * n + 2)
     with torch.no_grad():
-        h.re.bias.copy_(b[:2 * n])
+        h.be.copy_(b[:2 * n].view(2, n))
         h.rd.bias.copy_(b[2 * n:2 * n + 2])
-        h.ra.bias.copy_(b[2 * n + 2:])
+        h.ba.copy_(b[2 * n + 2:].view(2, n))
     sm, mu, sig, kap, pw, q = model.base_head_params(_batch(torch.tensor([1, 2])))
     got = torch.cat((sm.log(), q.log(), mu[:, None], sig.log()[:, None], kap.log(), pw.log()), -1)
     assert torch.allclose(got, b.expand_as(got), atol=1e-6)
@@ -350,8 +382,8 @@ def test_energy_and_angle_shapes_are_clamped() -> None:
     ds = _batch(torch.tensor([1, 2]))
     with torch.no_grad():
         for v, sm_lim, q_lim, pw_lim in ((20.0, 8.0, 4.0, 10.0), (-20.0, -8.0, 0.25, 0.1)):
-            model.base_head.re.bias.fill_(v)
-            model.base_head.ra.bias[n:].fill_(v)
+            model.base_head.be.fill_(v)
+            model.base_head.ba[1].fill_(v)
             sm, _, _, _, pw, q = model.base_head_params(ds)
             assert torch.allclose(sm, torch.tensor(sm_lim).exp().expand_as(sm))
             assert torch.equal(q, torch.full_like(q, q_lim)) and torch.equal(pw, torch.full_like(pw, pw_lim))
