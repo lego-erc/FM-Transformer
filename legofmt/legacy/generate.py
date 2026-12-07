@@ -125,7 +125,7 @@ def generate_in(gen, batch):
     m = torch.zeros_like(ds.m.full)
     m[:, gen.n_prefix] = 1  # only the incoming token is generated
     ds = DataStruct(f, m, ds.am.full)
-    conds = torch.cat([ds.f.cond(n).view(-1, 1, 1) for n in gen.cond_names], dim=-1)
+    conds = torch.column_stack([ds.f.cond(n) for n in gen.cond_names]).unsqueeze(1)
     out_tok = torch.cat((conds.expand(-1, ds.f.out_cc.shape[1], -1), ds.f.out_cc), dim=-1)
     out_pid = torch.searchsorted(gen.ptypes, ds.f.out_p[..., -1].long()).clamp(max=len(gen.ptypes) - 1)
     pid_in_idx = gen.gen_mult((out_tok, out_pid, ds.am.out_p.bool(), ds.f.edep))

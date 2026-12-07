@@ -1,10 +1,10 @@
 """The padded ``(B, L, 8)`` token layout, and the accessors that hide it.
 
 ```
-tokens    [cond_scalars[0], E_dep, *cond_scalars[1:], incoming, outgoing_1, ..., outgoing_n, padding]
-           `------------- prefix: n_prefix() -------'
+tokens    [cond_0, E_dep, cond_1, ..., incoming, outgoing_1, ..., outgoing_n, padding]
+           `------- prefix: n_prefix() ----'          cond_k: the conditioning tokens (set_layout)
 
-channels  prefix token   [value, 1, 1, 1, 1, 1, 1, 0]
+channels  prefix token   [value_1, ..., value_w, 1, ..., 1, 0]   its w values, 1 up to channel 6, 0 in the pdgid's
           particle       [energy, momentum direction (3), position direction (3), pdgid]
 
 m         (B, L)   1 on the tokens the flow generates (E_dep, the outgoing particles), 0 on the others
@@ -14,8 +14,8 @@ am        (B, L)   True on a real token, False on padding
 Where a token sits depends on ``cond_scalars``, so never index the sequence directly: use ``_F`` (the features),
 ``_M`` (a mask) and ``DataStruct`` (a batch). The layout is process-global module state set by ``set_layout``, so
 constructing a model or a loader mutates it. ``loss_mask`` builds ``m`` from ``am``, ``with_dirs`` replaces the
-directions of some tokens, ``vocab_index`` looks pdgids up in a sorted vocabulary, ``species_values`` reads a
-per-species table.
+directions of some tokens, ``keep_wide_cond`` keeps a conditioning token of several values out of the manifold's
+maps, ``vocab_index`` looks pdgids up in a sorted vocabulary, ``species_values`` reads a per-species table.
 """
 
 import torch
@@ -23,46 +23,87 @@ from torch import Tensor
 from torch.utils.data._utils.collate import default_collate_fn_map
 
 
-# The conditioning scalars, by their ``per_event`` names in the dataset; the default gives the prefix [Density, E_dep].
-_COND_SCALARS: tuple[str, ...] = ("Density",)
+# The conditioning tokens, each the ``per_event`` names whose values it holds side by side in channels 0, 1, ...; the
+# default gives the prefix [Density, E_dep]. Where each name's values sit: (token, first channel, number of values).
+_COND_TOKENS: tuple[tuple[str, ...], ...] = (("Density",),)
+_COND_AT: dict[str, tuple[int, int, int]] = {"Density": (0, 0, 1)}
 
 # Where a token's channels split: energy | momentum direction (3) | position direction (3) | pdgid (absent from
 # ``model_in``): ``energy, mom, pos, pid = x.tensor_split(CHANNELS, dim=-1)``.
 CHANNELS = (1, 4, 7)
 
 
-def set_layout(cond_scalars) -> None:
-    """Sets the process-global token layout: the names of the conditioning scalars, in their order.
+def set_layout(cond_scalars, cond_dims: dict | None = None) -> None:
+    """Sets the process-global token layout.
 
     Resolving a config and constructing a ``DataPrep`` or a ``GenerateOut`` call it, so each of them re-points every
     ``_F`` accessor.
+
+    Args:
+        cond_scalars: one entry per conditioning token, in order: a ``per_event`` name, or a list of names whose
+            values the token holds side by side, e.g. ``["Density", ["Z", "A"], "Size"]``.
+        cond_dims:    ``{name: number of values}`` of a name with more than one, e.g. ``{"Size": 3}``: a cuboid's
+            edges. None: every name has one.
+
+    Raises:
+        ValueError: a token holds more than 7 values (the channels before the pdgid's).
     """
-    global _COND_SCALARS
-    _COND_SCALARS = tuple(cond_scalars)
+    global _COND_TOKENS, _COND_AT
+    tokens, at = tuple((e,) if isinstance(e, str) else tuple(e) for e in cond_scalars), {}
+    for i, token in enumerate(tokens):
+        c = 0
+        for n in token:
+            w = (cond_dims or {}).get(n, 1)
+            at[n], c = (0 if i == 0 else i + 1, c, w), c + w   # token 1 is E_dep
+        if c > 7:
+            raise ValueError(f"a conditioning token holds at most 7 values; got {token} with cond_dims {cond_dims}")
+    _COND_TOKENS, _COND_AT = tokens, at
 
 
 def cond_scalars() -> tuple[str, ...]:
-    """Returns the names of the conditioning scalars, in layout order."""
-    return _COND_SCALARS
+    """Returns the names of the conditioning values, token by token."""
+    return tuple(_COND_AT)
+
+
+def cond_dim(name: str) -> int:
+    """Returns the number of values of ``name``: 1 for a name outside the layout."""
+    return _COND_AT[name][2] if name in _COND_AT else 1
 
 
 def n_prefix() -> int:
-    """Returns the number of prefix tokens: the conditioning scalars and E_dep."""
-    return len(_COND_SCALARS) + 1
+    """Returns the number of prefix tokens: the conditioning tokens and E_dep."""
+    return len(_COND_TOKENS) + 1
 
 
 def cond_slot(name: str) -> int:
-    """Returns the token index of the conditioning scalar ``name``.
+    """Returns the index of the token that holds ``name``.
 
-    ``cond_scalars[0]`` is token 0; the others are shifted by one, because token 1 is E_dep.
+    The first conditioning token is token 0; the others are shifted by one, because token 1 is E_dep.
 
     Raises:
-        ValueError: ``name`` is not a conditioning scalar.
+        ValueError: ``name`` is not a conditioning value.
     """
-    if name not in _COND_SCALARS:
-        raise ValueError(f"{name!r} not in cond_scalars {_COND_SCALARS}")
-    i = _COND_SCALARS.index(name)
-    return 0 if i == 0 else i + 1
+    if name not in _COND_AT:
+        raise ValueError(f"{name!r} not in cond_scalars {cond_scalars()}")
+    return _COND_AT[name][0]
+
+
+def cond_channels(name: str) -> int | slice:
+    """Returns the channel of ``name`` in its token, or the slice of its channels when it has several values."""
+    _, c, w = _COND_AT[name]
+    return c if w == 1 else slice(c, c + w)
+
+
+def prefix_widths() -> tuple[int, ...]:
+    """Returns the number of values each prefix token holds, in token order (E_dep, token 1, holds one)."""
+    w = [sum(cond_dim(n) for n in t) for t in _COND_TOKENS]
+    return tuple(w[:1] + [1] + w[1:])
+
+
+def cond_positions() -> tuple[list[int], list[int]]:
+    """Returns the token and the channel of every conditioning value, in the order of ``cond_scalars``."""
+    at = [(s, c + k) for s, c, w in _COND_AT.values() for k in range(w)]
+    return [s for s, _ in at], [c for _, c in at]
 
 
 class _F:
@@ -72,7 +113,7 @@ class _F:
     view                  tokens                         channels                     shape
     d                     cond_scalars[0] (token 0)      value                        (...)
     edep                  E_dep (token 1)                value                        (...)
-    cond(name)            that conditioning scalar       value                        (...)
+    cond(name)            the token that holds name      its value(s)                 (...), or (..., cond_dim)
     non_p / non_cc        prefix                         all 8 / the manifold's 7     (..., n_prefix, 8 / 7)
     in_p / in_cc          incoming                       all 8 / the manifold's 7     (..., 1, 8 / 7)
     out_p / out_cc        outgoing                       all 8 / the manifold's 7     (..., n_out, 8 / 7)
@@ -92,12 +133,12 @@ class _F:
     def __init__(self, f: Tensor) -> None:
         self.full = f
 
-    # The prefix scalars (...): the first conditioning scalar, E_dep, any conditioning scalar by name
+    # The prefix values: the first conditioning token's first, E_dep, any conditioning value by name
     @property
     def d(self) -> Tensor: return self.full[..., 0, 0]
     @property
     def edep(self) -> Tensor: return self.full[..., 1, 0]
-    def cond(self, name: str) -> Tensor: return self.full[..., cond_slot(name), 0]
+    def cond(self, name: str) -> Tensor: return self.full[..., cond_slot(name), cond_channels(name)]
 
     # Token groups: prefix (..., n_prefix, .), incoming (..., 1, .), outgoing (..., n_out, .); *_p with the pdgid
     # channel, *_cc the 7 channels the manifold holds
@@ -181,6 +222,23 @@ def with_dirs(x: Tensor, tokens: Tensor, mom: Tensor | None = None, pos: Tensor 
     energy, mom_x, pos_x, pid = x.tensor_split(CHANNELS, dim=-1)
     new = torch.cat((energy, mom_x if mom is None else mom, pos_x if pos is None else pos, pid), dim=-1)
     return torch.where(tokens.unsqueeze(-1), new, x)
+
+
+def keep_wide_cond(x: Tensor, stored: Tensor) -> Tensor:
+    """Returns ``x`` with every conditioning token that holds several values as it is in ``stored``; writes ``x``.
+
+    A map of the product manifold (the projection, a step, the training path) puts a token's channels past 0 on a
+    sphere factor. That is right for a (1, 1, 1) filler and wrong for a value, so whatever such a map returns passes
+    through here.
+
+    Args:
+        x:      (..., L, C), the tokens the map returned.
+        stored: (..., L, C), the tokens it was given.
+    """
+    wide = [i for i, w in enumerate(prefix_widths()) if w > 1]
+    if wide:
+        x[..., wide, :] = stored[..., wide, :]
+    return x
 
 
 def vocab_index(vocab: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:

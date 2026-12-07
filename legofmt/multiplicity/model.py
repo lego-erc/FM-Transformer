@@ -92,7 +92,7 @@ class MultLoader(torch.utils.data.Dataset):
         ptypes    = mm_conf.get("ptypes", torch.tensor([11, 22]))
         ptypes_in = mm_conf.get("ptypes_in", torch.tensor([11, 22]))
         lds = load_dataset(**lds_conf, prep=DataPrep(_prep_config(mm_conf, lds_conf)))
-        conds, incoming = torch.stack([lds.cond(n) for n in cond_scalars()], dim=-1), lds.incoming
+        conds, incoming = torch.column_stack([lds.cond(n) for n in cond_scalars()]), lds.incoming
 
         self.in_tok       = torch.cat((conds, incoming[:, :7]), dim=-1)
         self.counts       = lds.species_counts(ptypes).clamp(max=mm_conf.get("max_out_particles") - 1)
@@ -471,6 +471,7 @@ def _prep_config(mm_conf: dict, lds_conf: dict) -> dict:
         "max_energy": mm_conf["max_energy"],
         "cutoff_mev": lds_conf.get("cutoff_mev"),
         "cond_scalars": mm_conf.get("cond_scalars", cond_scalars()),
+        "cond_dims": mm_conf.get("cond_dims") or {},
         "edep_log_min": mm_conf.get("edep_log_min"),
     }
 

@@ -42,12 +42,13 @@ class CubeTrace:
     """A callable: ``(mom, pos)`` 6-vectors -> the same with the position advanced to the cuboid's surface.
 
     Args:
-        cuboid_dim: the cuboid's edge lengths; only their ratios are used. None: a cube.
+        cuboid_dim: the cuboid's edge lengths; only their ratios are used. None: a cube. (B, 3): each event's own
+            cuboid, for 6-vectors (B, 6).
     """
 
     def __init__(self, cuboid_dim=None):
-        d = torch.tensor(cuboid_dim or [1.0, 1.0, 1.0])
-        self.cuboid_dim = d / d.max()   # the edge ratios: the longest edge is 1
+        d = torch.as_tensor([1.0, 1.0, 1.0] if cuboid_dim is None else cuboid_dim)
+        self.cuboid_dim = d / d.amax(-1, keepdim=True)   # the edge ratios: the longest edge is 1
 
     def __call__(self, *args, **kwargs):
         return self.project_particles_cc(*args, **kwargs)

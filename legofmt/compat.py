@@ -280,6 +280,6 @@ def edep_excess_from_data(config: dict) -> None:
     model_conf = config["model_conf"]
     if edep_margin_keys(model_conf)[0] and "edep_excess_mev" not in model_conf:
         from legofmt.data.write.norm import DataPrep
-        set_layout(model_conf["cond_scalars"])
+        set_layout(model_conf["cond_scalars"], model_conf.get("cond_dims"))
         f = torch.load(config["dl_conf"]["data_path"], map_location="cpu", mmap=True)[0]
         model_conf["edep_excess_mev"] = DataPrep.edep_excess_max(f)

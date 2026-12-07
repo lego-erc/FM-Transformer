@@ -42,7 +42,7 @@ from torch import Tensor
 from flow_matching.solver import ODESolver
 
 from legofmt.rng import LATENT, normal_like, rng_sub
-from legofmt.data.struct import DataStruct, _F
+from legofmt.data.struct import DataStruct, _F, keep_wide_cond
 
 from legofmt.cfm.project_model import is_compiled, uncompiled
 from legofmt.cfm.state import LatentManifold, State, moved, no_latent, state_field
@@ -74,6 +74,7 @@ def _midpoint(field, man, s, t_a, t_b):
     dt  = t_b - t_a
     h   = dt / 2
     s_m = man.expmap(s, h * field(s, t_a, d=h))
+    keep_wide_cond(s_m.x, s.x)   # exp_s maps every token, and the field is evaluated at s_m
     return man.expmap(s, dt * man.proju(s, field(s_m, t_a + h, d=torch.zeros_like(dt))))
 
 

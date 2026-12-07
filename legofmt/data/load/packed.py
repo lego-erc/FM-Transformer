@@ -11,7 +11,8 @@ Everything in a padded ``(f, m, am)`` but its particle tokens follows from a few
 tokens:
 
 ```
-prefix tokens    [prefix[i, j], *prefix_token[1:]]
+prefix tokens    [prefix[i, j], *prefix_token[1:]]           a token holds one value each
+                 [*prefix[i, j, :W], *prefix_token[W:]]      a conditioning token holds several: W the most
 am               True on the first n_prefix + 1 + n_out tokens
 m                am, with its first n_prefix + 1 entries [0, 1, 0, ...]
 padding tokens   [pad_e0[i], *pad_token[1:]]
@@ -33,7 +34,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from legofmt.data.struct import DataStruct, cond_slot, loss_mask
+from legofmt.data.struct import DataStruct, cond_channels, cond_slot, loss_mask
 from legofmt.legacy.dataset import PaddedData, token_names
 
 PACKED_FORMAT = "lego-packed"
@@ -55,12 +56,13 @@ class PackedData:
     the outgoing energy on the legacy log scale already (``out_energy_mev`` false).
     """
 
-    prefix: Tensor         # (N, n_prefix) channel 0 of the prefix tokens
+    prefix: Tensor         # (N, n_prefix) channel 0 of the prefix tokens; (N, n_prefix, W) their first W channels,
+                           # when a conditioning token holds W > 1 values
     tokens: Tensor         # (R, 8) the incoming and outgoing tokens of all events, back to back
     offsets: Tensor        # (N + 1,) event i's tokens are tokens[offsets[i]:offsets[i + 1]]
     pad_e0: Tensor         # (N,) channel 0 of the event's padding tokens (NaN: the event has none)
     pad_token: Tensor      # (8,) channels 1: of every padding token (channel 0: ``pad_e0``)
-    prefix_token: Tensor   # (8,) channels 1: of every prefix token (channel 0: ``prefix``)
+    prefix_token: Tensor   # (8,) channels 1: (W:) of every prefix token (channel 0, 0:W: ``prefix``)
     n_prefix: int          # the number of prefix tokens
     L: int                 # the tokens per event in the padded layout
     edep_layers: Tensor | None = None   # (N, n_layers) the per-layer E_dep, when the dataset carries it
@@ -98,13 +100,18 @@ class PackedData:
         return self.offsets.diff() - 1
 
     @property
+    def prefix_values(self) -> Tensor:
+        """The prefix tokens' values of every event, (N, n_prefix, W): ``prefix`` as a view, W = 1 for a 2-D one."""
+        return torch.atleast_3d(self.prefix)
+
+    @property
     def edep(self) -> Tensor:
         """The E_dep token's value of every event, (N,)."""
-        return self.prefix[:, 1]
+        return self.prefix_values[:, 1, 0]
 
     def cond(self, name: str) -> Tensor:
-        """Returns the conditioning scalar ``name`` of every event, (N,)."""
-        return self.prefix[:, cond_slot(name)]
+        """Returns the conditioning value(s) ``name`` of every event, (N,) or (N, cond_dim)."""
+        return self.prefix_values[:, cond_slot(name), cond_channels(name)]
 
     @property
     def incoming(self) -> Tensor:
@@ -168,7 +175,7 @@ class PackedData:
             ``(f, m, am)``: (..., L, 8) float32, (..., L) int64 and (..., L) bool; the events' ``edep_layers`` as a
             4th tensor when the dataset carries it.
         """
-        P, L = self.n_prefix, self.L
+        P, L, W = self.n_prefix, self.L, self.prefix_values.shape[-1]
         start = self.offsets[:-1][idx]
         lens = self.offsets[1:][idx] - start
         if self.len_buckets is not None:
@@ -176,7 +183,7 @@ class PackedData:
             L = min(L, int(buckets[torch.searchsorted(buckets, (lens + P).max())]))
         f = torch.empty(*lens.shape, L, 8)
         f[..., :P, :] = self.prefix_token                  # the prefix
-        f[..., :P, 0] = self.prefix[idx]
+        f[..., :P, :W] = self.prefix_values[idx]
         f[..., P:, :] = self.pad_token                     # the rest as padding ...
         f[..., P:, 0] = self.pad_e0[idx].unsqueeze(-1)
         am = torch.arange(L) < (lens + P).unsqueeze(-1)
@@ -192,11 +199,11 @@ class PackedData:
         ``edep_layers`` are written back. The outgoing energy, in MeV, takes ``prep.norm_out_energy`` here, before the
         incoming energy is written back: it reads it in MeV.
         """
-        P = self.n_prefix
+        P, W = self.n_prefix, self.prefix_values.shape[-1]
         f, _, _, *edep_layers = prep.norm_e(self._prefix_and_incoming(), inplace=True, out_mev=self.out_energy_mev)
         if self.out_energy_mev:
             self._norm_out_energy(prep)
-        self.prefix = f[:, :P, 0].clone()
+        self.prefix = f[:, :P, :W].reshape(self.prefix.shape).clone()
         self.tokens[self.offsets[:-1], 0] = f[:, P, 0]   # the incoming energy
         if edep_layers:
             self.edep_layers = edep_layers[0]
@@ -242,10 +249,10 @@ class PackedData:
         ``f`` is (N, n_prefix + 1, 8). The masks are None: ``norm_e`` does not read them, and for 20M events they
         take a GiB.
         """
-        N, P = len(self), self.n_prefix
+        N, P, W = len(self), self.n_prefix, self.prefix_values.shape[-1]
         v = torch.empty(N, P + 1, 8)
         v[:, :P] = self.prefix_token
-        v[:, :P, 0] = self.prefix
+        v[:, :P, :W] = self.prefix_values
         v[:, P] = self.incoming
         return (v, None, None) + (() if self.edep_layers is None else (self.edep_layers,))
 

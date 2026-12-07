@@ -28,7 +28,7 @@ from legofmt.compat import (
     build_manifold_from_string, edep_excess_from_data, migrate_legacy_mult_heads,
     migrate_loss_weight_keys, qk_norm_scale_compat, rename_ntokens,
 )
-from legofmt.data.struct import set_layout
+from legofmt.data.struct import cond_positions, cond_scalars, prefix_widths, set_layout
 from legofmt.geometry.product_manifold import ProductManifold
 
 
@@ -84,8 +84,9 @@ class ResolvedLEGOConfig:
     pdgids_template: torch.Tensor      # model_conf.pdgids; fresh: meta.json particles, sorted
     manifold: ProductManifold          # build_manifold(model_conf.manifold)
     model_args: dict[str, Any]         # model_conf.model_args, completed by the resolvers
-    cond_scalars: tuple[str, ...]      # model_conf.cond_scalars (default ("Density",)); fresh: else meta.json
-    n_prefix: int                      # len(cond_scalars) + 1 (the E_dep token): the number of prefix tokens
+    cond_scalars: tuple[str, ...]      # the names in model_conf.cond_scalars (default ("Density",)), token by token
+                                       # (an entry is a name or a list of names); fresh: else meta.json
+    n_prefix: int                      # the conditioning tokens + 1 (the E_dep token): the number of prefix tokens
     max_loss_weight_flow: float        # model_conf key, default max_loss_weight: the floor of the flow-map term's lv
     max_loss_weight_edep: float        # model_conf key, default max_loss_weight: the floor of the E_dep cell's lv
     edep_whiten_global: tuple[float, float] | None  # model_conf key; legacy.edep_token: (c, s), one map
@@ -131,6 +132,7 @@ def _resolve_fresh(config: dict) -> ResolvedLEGOConfig:
     model_args["npdgids"] = pdgids.shape[0] + 1                                       # + 1: index 0 is padding
     model_args.setdefault("max_seq_l", meta["ntokens"])
     model_conf.setdefault("cond_scalars", tuple(meta.get("cond_scalars", ("Density",))))
+    model_conf.setdefault("cond_dims", meta.get("cond_dims", {}))   # Size 3: a cuboid's edges (DataPrep.sized)
     if "energy_kin" in meta:
         model_conf.setdefault("energy_kin", bool(meta["energy_kin"]))
     if "cuboid_dim" in meta:
@@ -167,10 +169,11 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     model_conf, dl_conf = config["model_conf"], config["dl_conf"]
     model_args = model_conf["model_args"]
     migrate_loss_weight_keys(model_conf)
+    _cube_symmetry_off(model_conf, model_conf.get("cuboid_dim"))
     c = {f.name: model_conf.get(f.name, f.default) for f in fields(ResolvedLEGOConfig) if f.default is not MISSING}
-    cond_scalars = tuple(model_conf.get("cond_scalars", ("Density",)))
-    n_prefix = len(cond_scalars) + 1  # + the E_dep token
-    set_layout(cond_scalars)
+    cond_spec = model_conf.get("cond_scalars", ("Density",))   # one entry per token: a name or a list of them
+    n_prefix  = len(cond_spec) + 1  # + the E_dep token
+    set_layout(cond_spec, model_conf.get("cond_dims"))
     _expand_geom_encoder(model_args.get("geom_encoder"), n_prefix)
     if model_args.get("cond_pool"):
         model_args["cond_pool"] = n_prefix   # the field takes the number of prefix tokens (CFMTrafo_x)
@@ -181,7 +184,7 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
             raise ValueError("model_args.energy_feats.n_freq must be >= 2 (frequencies 1 .. f_max).")
         model_args["energy_feats"] = {**model_args["energy_feats"], "n_prefix": n_prefix}
     len_buckets = resolve_len_buckets(dl_conf.get("len_buckets"), max_seq_l)
-    _check_lego(config, c, cond_scalars, len_buckets, state_dict)
+    _check_lego(config, c, cond_scalars(), len_buckets, state_dict)
     edep_ae = _edep_ae_spec(model_conf)
     if edep_ae is not None:
         model_args.setdefault("lat_dim", edep_ae["config"]["K"])   # the width of the field's latent token (CFMTrafo_x)
@@ -193,7 +196,7 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
         pdgids_template=pdgids.contiguous(),
         manifold=build_manifold(model_conf["manifold"]),
         model_args=model_args,
-        cond_scalars=cond_scalars,
+        cond_scalars=cond_scalars(),
         n_prefix=n_prefix,
         max_loss_weight_flow=model_conf.get("max_loss_weight_flow", c["max_loss_weight"]),
         max_loss_weight_edep=model_conf.get("max_loss_weight_edep", c["max_loss_weight"]),
@@ -243,8 +246,8 @@ class ResolvedMultConfig:
     n_ptypes_in: int                   # len(ptypes_in)
     ptypes: torch.Tensor               # mm_conf.ptypes; fresh: else meta.json particles, sorted
     ptypes_in: torch.Tensor            # mm_conf.ptypes_in; fresh: else meta.json particles_in, sorted
-    in_dim: int                        # len(cond_scalars) + 7: the incoming particle's energy, momentum (3) and
-                                       # position (3)
+    in_dim: int                        # the number of conditioning values + 7: the incoming particle's energy,
+                                       # momentum (3) and position (3)
     pos_scale: torch.Tensor            # mm_conf.pos_scale (default 50.0) as float32: half-width(s) d of
                                        # GeomTrafos.to_cuboid, 0-dim (a cube) or per axis (3,)
     model_args: dict[str, Any]         # mm_conf key, default {}
@@ -284,8 +287,9 @@ def _resolve_fresh_mult(config: dict) -> ResolvedMultConfig:
         mm_conf.setdefault("max_energy", meta["max_energy"])
     lds_conf["cutoff_mev"] = meta.get("cutoff_mev", lds_conf.get("cutoff_mev"))  # as the flow: the file's cutoff wins
     mm_conf.setdefault("cond_scalars", tuple(meta.get("cond_scalars", ("Density",))))
+    mm_conf.setdefault("cond_dims", meta.get("cond_dims", {}))
     _check_mult(mm_conf, dl_conf, meta)
-    set_layout(tuple(mm_conf["cond_scalars"]))  # before MultLoader, which reads layout-dependent accessors
+    set_layout(tuple(mm_conf["cond_scalars"]), mm_conf["cond_dims"])   # before MultLoader: layout-dependent accessors
     n_prefix = len(mm_conf["cond_scalars"]) + 1
     mm_conf.setdefault("max_out_particles", meta["ntokens"] - (n_prefix + 1))
     mm_conf.setdefault("ptypes", torch.tensor(meta["particles"]).sort().values)
@@ -319,10 +323,10 @@ def _resolve_from_checkpoint_mult(config: dict, state_dict: dict) -> ResolvedMul
 
 def _build_resolved_mult(config: dict, state_dict: dict | None, data=None) -> ResolvedMultConfig:
     mm_conf = config["mm_conf"]
+    _cube_symmetry_off(mm_conf)
     c = {f.name: mm_conf.get(f.name, f.default) for f in fields(ResolvedMultConfig) if f.default is not MISSING}
     ptypes, ptypes_in = torch.as_tensor(mm_conf["ptypes"]), torch.as_tensor(mm_conf["ptypes_in"])
-    cond_scalars = tuple(mm_conf.get("cond_scalars", ("Density",)))
-    set_layout(cond_scalars)
+    set_layout(tuple(mm_conf.get("cond_scalars", ("Density",))), mm_conf.get("cond_dims"))
 
     return ResolvedMultConfig(
         **c,
@@ -331,7 +335,7 @@ def _build_resolved_mult(config: dict, state_dict: dict | None, data=None) -> Re
         n_ptypes_in=ptypes_in.shape[0],
         ptypes=ptypes.contiguous(),
         ptypes_in=ptypes_in.contiguous(),
-        in_dim=len(cond_scalars) + 7,
+        in_dim=len(cond_positions()[0]) + 7,
         pos_scale=torch.as_tensor(mm_conf.get("pos_scale", 50.0), dtype=torch.float32),
         model_args=mm_conf.get("model_args", {}),
         dl_conf=config["dl_conf"],
@@ -509,10 +513,9 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
     if c["energy_border"] and c["overflow_delta"] > 0:
         raise ValueError(f"energy_border holds the outgoing energy in [0, 1], but overflow_delta puts targets at "
                          f"{-c['overflow_delta']}, outside it: set overflow_delta to 0.")
-    cuboid_dim = model_conf.get("cuboid_dim")
-    if c["canon_sym"] and cuboid_dim and len(set(cuboid_dim)) > 1:
-        raise ValueError(f"canon_sym rotates every face onto +x, which is a symmetry of a cube only; "
-                         f"got cuboid_dim={cuboid_dim}.")
+    if (model_conf.get("cond_dims") or {}).get("Size") == 3 and model_conf.get("cuboid_dim"):
+        raise ValueError(f"a cuboid's Size (cond_dims) and cuboid_dim={model_conf['cuboid_dim']} both give the shape: "
+                         "drop cuboid_dim (legacy).")
 
     base_conf = config.get("base_conf") or {}
     if base_conf.get("base_head_lik", False):
@@ -538,6 +541,9 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
             raise ValueError(f"dl_conf.len_split={len_split} must divide dl_conf.bs={dl_conf['bs']}.")
 
     model_args = model_conf.get("model_args", {})
+    if model_args.get("cond_pool") and max(prefix_widths()) > 1:
+        raise ValueError("model_args.cond_pool pools one value per conditioning token; a token holds several here "
+                         f"(cond_scalars {model_conf.get('cond_scalars')}, cond_dims {model_conf.get('cond_dims')}).")
     if model_args.get("cond_pool") and (model_args.get("geom_encoder") is not None
                                         or not model_args.get("time_cond", True)
                                         or c["reflow_path"] or c["reflow_start_epoch"] > 0):
@@ -559,6 +565,19 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
                              "prototype (feat/edep-latents) is not supported.")
 
 
+def _cube_symmetry_off(conf: dict, cuboid_dim=None) -> None:
+    """Turns ``canon_sym`` off in ``conf`` (a model_conf or mm_conf), with a warning, for a cuboid: a cuboid's Size
+    (cond_dims) or a non-cube cuboid_dim.
+
+    ``canon_sym`` rotates every face onto +x, a symmetry of a cube only.
+    """
+    cuboid = (conf.get("cond_dims") or {}).get("Size") == 3 or bool(cuboid_dim and len(set(cuboid_dim)) > 1)
+    if conf.get("canon_sym") and cuboid:
+        warnings.warn("canon_sym is a cube symmetry and this is a cuboid (a three-edge Size or a non-cube cuboid_dim): "
+                      "canon_sym turned off", UserWarning, stacklevel=3)
+        conf["canon_sym"] = False
+
+
 def _check_mult(mm_conf: dict, dl_conf: dict, meta: dict) -> None:
     """Raises at the first rule a fresh multiplicity config breaks.
 
@@ -570,3 +589,5 @@ def _check_mult(mm_conf: dict, dl_conf: dict, meta: dict) -> None:
     if meta.get("cond_scalars") and tuple(meta["cond_scalars"]) != tuple(mm_conf["cond_scalars"]):
         raise ValueError(f"mm_conf.cond_scalars={tuple(mm_conf['cond_scalars'])} != dataset layout "
                          f"{tuple(meta['cond_scalars'])}")
+    if (meta.get("cond_dims") or {}) != (mm_conf.get("cond_dims") or {}):
+        raise ValueError(f"mm_conf.cond_dims={mm_conf.get('cond_dims')} != the dataset's {meta.get('cond_dims')}")

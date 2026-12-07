@@ -9,6 +9,7 @@ rotated     about x by alpha   z' = sin(theta) sin(phi) sin(alpha) + cos(theta) 
             then about z by beta                                                             phi' = atan2(y', x') + beta
 
 on_cuboid   x / |x|_inf * d                        onto the surface of the cuboid with half-edges d
+permute     v'_i = v_order[i]                      each event's axes relabelled, e.g. a cuboid's longest edge first
 
 zoom        theta' = mix theta + (1 - mix) pi log1p(theta / theta_s) / log1p(pi / theta_s)
 local zoom  theta' = c (theta + (m - 1) theta_s atan(theta / theta_s)),   c = pi / (pi + (m - 1) theta_s atan(pi / theta_s))
@@ -58,6 +59,16 @@ def on_cuboid(x, d):
     """Scales the directions ``x`` onto the surface of the cuboid with half-edges ``d``: ``x / |x|_inf * d``."""
     norm = torch.abs(x).amax(-1, keepdim=True).clamp(min=1e-8)   # |x|_inf, held at 1e-8 or above
     return x / norm * d
+
+
+def permute_axes(v: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    """Returns ``v`` (B, ..., 3k), 3-vectors side by side, with each event's axes in its ``order`` (B, 3):
+    ``v'_i = v_order[i]``.
+
+    ``order.argsort(dim=-1)`` relabels them back.
+    """
+    triples = v.reshape(len(v), -1, 3)   # each event's 3-vectors
+    return torch.take_along_dim(triples, order.unsqueeze(1), dim=-1).reshape(v.shape)
 
 
 def zoom_angle(theta, theta_s, mix, mag=None):
@@ -148,8 +159,9 @@ def zoom_polar(v: torch.Tensor, u: torch.Tensor, theta_s: float, inverse: bool =
 def cuboid_chord(u: torch.Tensor, pos: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
     """Computes the length of the line along ``u`` through a cuboid, in units of its longest edge.
 
-    ``u`` (..., 3) is the line's unit direction. ``d`` (3,) are the half-edges, the longest one 1. ``pos`` (..., 3) is
-    the direction the tokens store for a point ``x`` on the surface, ``normalize(x / d)``. Returns ``(..., 1)``.
+    ``u`` (..., 3) is the line's unit direction. ``d`` (3,), or (..., 3) per event, are the half-edges, the longest
+    one 1. ``pos`` (..., 3) is the direction the tokens store for a point ``x`` on the surface, ``normalize(x / d)``.
+    Returns ``(..., 1)``.
 
     ```
     line       x(s) = p + s u

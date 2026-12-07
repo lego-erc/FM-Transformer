@@ -3,9 +3,11 @@
 One call, in the order it runs:
 
 ```
-cond      [*cond_scalars, mom * E_MeV (3), pos (3), pdgid] per incoming particle, as given;
+cond      [*cond_scalars, mom * E_MeV (3), pos (3), pdgid] per incoming particle, as given, a name with several
+          values (a cuboid's Size: its 3 edges) in as many columns;
           [*cond_scalars, e, dir (3), pos (3), pdgid] on the model's scales: the position ray-traced onto the cube,
-          the energy split off the momentum (_model_cond); after the scalars it is the incoming token
+          the energy split off the momentum (_model_cond); after the scalars it is the incoming token. A cuboid's
+          axes are relabelled first, its edges longest first, as DataPrep stores it; the output is relabelled back
 counts    the multiplicity model samples the pass-through flag and the counts per species (sample_counts); a
           given gt_mult takes the counts' place, and then no event is a pass-through (gen_batch)
 slots     n_s = floor(c_s min(1, max_particles / C)),  C = sum_s c_s;  the slots the rounding frees take species
@@ -38,7 +40,10 @@ import torch.nn.functional as F
 from legofmt.cfm.project_model import is_compiled
 from legofmt.compat import dynamic_shape_attention
 from legofmt.data.write.norm import DataPrep
-from legofmt.data.struct import _F, _M, cond_slot, loss_mask, set_layout, species_values, vocab_index
+from legofmt.data.struct import (_F, _M, cond_dim, cond_positions, loss_mask, set_layout, species_values,
+                                 vocab_index)
+from legofmt.geometry.geom_trafos import permute_axes
+from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
 from legofmt.legacy.norm import HAND_SET_EXCESS_MEV
 from legofmt.main.modules import LEGOLtng
@@ -158,7 +163,7 @@ def mult_energy_scale(mult_conf: dict, rc) -> float:
         ValueError: the multiplicity model's ``cond_scalars`` are not the first of the flow's, in order.
     """
     mm = mult_conf["config"]["mm_conf"]
-    mm_cond = mm.get("cond_scalars")
+    mm_cond = [n for e in mm.get("cond_scalars") or () for n in ([e] if isinstance(e, str) else e)]   # the names
     if mm_cond and tuple(mm_cond) != tuple(rc.cond_scalars)[:len(mm_cond)]:
         raise ValueError(f"mult cond_scalars {tuple(mm_cond)} is not a prefix of the flow's "
                          f"{tuple(rc.cond_scalars)}; cond carries only the flow's scalars.")
@@ -193,8 +198,11 @@ class GenerateOut(torch.nn.Module):
         self.model = self.flow_cls(flow_conf).to(device)
         self.model.rc = rc = replace(self.model.rc, pdgid_is_idx=True)
         mc = flow_conf["config"]["model_conf"]
-        self.cond_names = tuple(rc.cond_scalars)
-        self.n_cond     = len(self.cond_names)   # = n_prefix - 1: every prefix token but E_dep
+        self.cond_names = tuple(rc.cond_scalars)   # the names of the conditioning values, token by token
+        cols            = [n for n in self.cond_names for _ in range(cond_dim(n))]   # each column's name in cond
+        self.n_cond     = len(cols)                 # a cuboid's Size has 3
+        # a cuboid's Size: the columns of its 3 edges; None for a cube
+        self.size_cols  = [i for i, n in enumerate(cols) if n == "Size"] if cond_dim("Size") == 3 else None
         self.n_prefix   = rc.n_prefix
         self.max_seq_l  = mc["model_args"]["max_seq_l"]
         self.pdgids     = mc["pdgids"].to(device)
@@ -208,11 +216,10 @@ class GenerateOut(torch.nn.Module):
         self.ptypes       = mm["ptypes"].to(device)
         # per species of the flow: its column in the sampled counts, and whether the multiplicity model counts it
         self.ptype_idx, self.ptype_in_mask = vocab_index(self.ptypes, self.pdgids)
-        self.n_mult_cond  = (len(mm["cond_scalars"]) if mm.get("cond_scalars")
-                             else self.gen_mult.proj_in_.in_features - 7)
+        self.n_mult_cond  = self.gen_mult.proj_in_.in_features - 7   # its conditioning values, the flow's first
         self.mult_e_scale = mult_energy_scale(mult_conf, rc)
 
-        set_layout(self.cond_names)   # back to the flow's layout: resolving the multiplicity config set its own
+        set_layout(mc.get("cond_scalars", ("Density",)), mc.get("cond_dims"))   # the flow's again: the mult set its own
         if couple_in_out_pdgids:
             rc.odeint_conf["filter_pdgid"] = self.pdgid_in
 
@@ -250,8 +257,8 @@ class GenerateOut(torch.nn.Module):
         Raises:
             ValueError: ``rng`` does not hold one key per event, or ``gt_mult`` is not (B, S).
         """
-        rng  = rng_on(rng, cond)
-        cond = self._model_cond(cond, prepped)
+        rng       = rng_on(rng, cond)
+        raw, cond = cond, self._model_cond(cond, prepped)
         cond_fm, mask, attn_mask = self.gen_batch(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult)
         e_in, pid_in = self._incoming_energy_pid(cond)
 
@@ -263,14 +270,28 @@ class GenerateOut(torch.nn.Module):
         finish_flow(sols, e_in, pid_in, absorbed, self.dp)
         close_balance(self, sols, e_in, pid_in)   # legacy: energy_balance, exit_consistency
         self.edep_layers = self._edep_layers(sols, pt_mask, e_in, pid_in, rng)
+        if self.size_cols is not None and not prepped:   # a cuboid: back on the caller's axes (_model_cond's order)
+            back = raw[:, self.size_cols].argsort(dim=-1, descending=True, stable=True).argsort(dim=-1)
+            size, dirs = _F(sols).cond("Size"), sols[:, self.n_prefix:, 1:7]   # its edges, its particles' directions
+            size.copy_(permute_axes(size, back))
+            dirs.copy_(permute_axes(dirs, back))
         return sols, mask, attn_mask
 
     def _model_cond(self, cond: torch.Tensor, prepped: bool) -> torch.Tensor:
-        """Returns ``cond`` on the model's scales (module docstring); a ``prepped`` one is only copied."""
+        """Returns ``cond`` on the model's scales (module docstring); a ``prepped`` one is only copied.
+
+        A cuboid's axes are relabelled first, so that its edges run longest first: the frame ``DataPrep`` stores
+        every cuboid in, and a ``prepped`` cond is in already. ``__call__`` relabels the output back.
+        """
         if prepped:
             return cond.clone()
+        if self.size_cols is not None:
+            order = cond[:, self.size_cols].argsort(dim=-1, descending=True, stable=True)
+            cond  = cond.clone()
+            cond[:, self.size_cols] = permute_axes(cond[:, self.size_cols], order)
+            cond[:, self.n_cond:-1] = permute_axes(cond[:, self.n_cond:-1], order)   # the momentum and the position
         scalars, mom, pos, pid = cond.split((self.n_cond, 3, 3, 1), dim=-1)
-        pos     = self._on_cube(mom, pos)
+        pos     = self._on_cube(mom, pos, scalars)
         dir_, e = self.pen.to_scalar(mom)
         return torch.cat((scalars, e, dir_, pos, pid), dim=-1)
 
@@ -396,7 +417,9 @@ class GenerateOut(torch.nn.Module):
             mom:         (1 or B, 3), the incoming direction; its length is ignored.
             energy:      (1 or B,), the incoming energy [MeV].
             density:     (1 or B,), the conditioning scalar ``Density``.
-            size:        (1 or B,), the conditioning scalar ``Size``.
+            size:        (1 or B,), the conditioning scalar ``Size``, a cube's edge; (1 or B, 3) a cuboid's edges.
+                A cuboid model takes a cube's edge as three equal ones; a cube model takes three edges only when
+                they are equal.
             pdgids:      (1 or B,), the incoming species.
             Z, A:        (1 or B,), the conditioning scalars ``Z`` and ``A``; None unless the checkpoint's
                 ``cond_scalars`` name them.
@@ -452,10 +475,17 @@ class GenerateOut(torch.nn.Module):
         _, e, dir_, _, pid = cond.split((self.n_cond, 1, 3, 3, 1), dim=-1)
         return self.pen.from_scalar(dir_, e).norm(dim=-1), pid[:, 0].long()
 
-    def _on_cube(self, mom: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        """Returns the incoming position ray-traced onto the cube along ``mom``, as the direction of x / cuboid_dim."""
-        traced = self.proj_ray(torch.cat((mom, pos), dim=-1))[..., 3:]
-        return F.normalize(traced / self.cuboid_dim.to(pos), dim=-1)
+    def _on_cube(self, mom: torch.Tensor, pos: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
+        """Returns the incoming position ray-traced onto the cuboid along ``mom``, as the direction of x / d.
+
+        ``d``: ``cuboid_dim``'s edge ratios, or those of each event's own cuboid, its Size among the ``scalars``
+        (B, n_cond).
+        """
+        cc = torch.cat((mom, pos), dim=-1)
+        if self.size_cols is None:
+            return F.normalize(self.proj_ray(cc)[..., 3:] / self.cuboid_dim.to(pos), dim=-1)
+        cuboid = CubeTrace(scalars[:, self.size_cols])
+        return F.normalize(cuboid(cc)[..., 3:] / cuboid.cuboid_dim, dim=-1)
 
     def _mult_species(self, pdgid_in: torch.Tensor) -> torch.Tensor:
         """Returns the incoming species' index into the multiplicity model's ``ptypes_in``.
@@ -504,15 +534,17 @@ class GenerateOut(torch.nn.Module):
     def _tokens(self, cond: torch.Tensor, n_slots: int) -> torch.Tensor:
         """Returns the tokens before the slots get their species, (B, n_prefix + 1 + n_slots, 8).
 
-        The prefix: each conditioning scalar in channel 0 of its token, the E_dep token's channel 0 still 0, and the
-        directions of every prefix token the (1, 1, 1) filler. Then the incoming token, its pdgid a vocabulary index,
-        and a copy of it in every slot.
+        The prefix: the (1, 1, 1) filler in the directions of every prefix token, then each conditioning value in its
+        token's channel (``struct.cond_positions``: channel 0, a token that holds several from there on), the E_dep
+        token's channel 0 still 0. Then the incoming token, its pdgid a vocabulary index, and a copy of it in every
+        slot.
         """
         scalars, incoming = cond[:, :self.n_cond], cond[:, self.n_cond:].clone()
         incoming[:, -1] = self.model.convert_pdgids(incoming[:, -1])
         tok = F.pad(incoming.unsqueeze(1).expand(-1, 1 + n_slots, -1), (0, 0, self.n_prefix, 0))
-        tok[:, [cond_slot(n) for n in self.cond_names], 0] = scalars
         _F(tok).non_p[..., 1:-1] = 1
+        slots, chans = cond_positions()
+        tok[:, slots, chans] = scalars
         return tok
 
     def _edep_on_layer_scale(self, s: _F) -> torch.Tensor:
@@ -529,12 +561,14 @@ class GenerateOut(torch.nn.Module):
         pos, mom, energy, density, size, pdgids, Z, A = (
             None if t is None else t.to(device) for t in (pos, mom, energy, density, size, pdgids, Z, A))
         scalars = {"Density": density, "Z": Z, "A": A, "Size": size}
+        scalars = self.dp.sized(scalars)   # Size as the model holds it: a cube's edge or a cuboid's three
         B = self._g4_batch_size(pos, mom, energy, pdgids, size, scalars)
 
-        col = lambda x: x.reshape(-1, 1).expand(B, 1).repeat_interleave(n, dim=0)
+        col = lambda x, w=1: x.reshape(-1, w).expand(B, w).repeat_interleave(n, dim=0)
         mom = F.normalize(mom, dim=-1).reshape(-1, 3).expand(B, 3) * energy.reshape(-1, 1).expand(B, 1)
         cc  = torch.cat((mom, pos.reshape(-1, 3).expand(B, 3)), dim=-1).repeat_interleave(n, dim=0)
-        return torch.cat((torch.cat([col(scalars[k]) for k in self.cond_names], dim=-1), cc, col(pdgids).to(cc.dtype)),
+        return torch.cat((torch.cat([col(scalars[k], cond_dim(k)) for k in self.cond_names], dim=-1), cc,
+                          col(pdgids).to(cc.dtype)),
                          dim=-1)
 
     def _g4_batch_size(self, pos, mom, energy, pdgids, size, scalars) -> int:
@@ -550,7 +584,8 @@ class GenerateOut(torch.nn.Module):
         if "Size" not in self.cond_names and size.shape[0] != 1:
             raise ValueError("Multiple sizes not yet supported (size is not a conditioning variable).")
         shapes = {"pos": pos.reshape(-1, 3).shape[0], "mom": mom.reshape(-1, 3).shape[0], "energy": energy.shape[0],
-                  "pdgids": pdgids.shape[0], **{k: scalars[k].flatten().shape[0] for k in self.cond_names}}
+                  "pdgids": pdgids.shape[0],
+                  **{k: scalars[k].reshape(-1, cond_dim(k)).shape[0] for k in self.cond_names}}
         B = max(shapes.values())
         wrong = {k: v for k, v in shapes.items() if v not in (1, B)}
         if wrong:

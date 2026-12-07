@@ -5,9 +5,11 @@ x_p = proj_M(x)                  the state, onto the manifold
 v   = proj_T(x_p, field(x_p))    the field's output, onto the tangent space at x_p
 ```
 
-Both act on every attended token; padding passes through both as it is. The field sees ``x_p`` detached unless
-``no_detach`` is set. In training the path's ``x_t`` carries no graph anyway; a solve, which may be differentiated
-(density design), and ``log_likelihood`` set the flag (``solvers._field_sees_graph``).
+Both act on every attended token; padding passes through both as it is. A conditioning token that holds several
+values reaches the field as it is too (``struct.keep_wide_cond``): proj_M would put the values past channel 0 on a
+sphere factor, as it does a token's (1, 1, 1) filler. The field sees ``x_p`` detached unless ``no_detach`` is set. In
+training the path's ``x_t`` carries no graph anyway; a solve, which may be differentiated (density design), and
+``log_likelihood`` set the flag (``solvers._field_sees_graph``).
 
 ``model_conf.energy_border`` gives the energy ``e`` of the generated outgoing tokens a border:
 
@@ -28,7 +30,7 @@ makes it the mean velocity of a flow-map step of any ``d`` as well.
 import torch
 from torch import Tensor, nn
 
-from legofmt.data.struct import _F, _M
+from legofmt.data.struct import _F, _M, keep_wide_cond
 from legofmt.geometry.product_manifold import ProductManifold
 from legofmt.legacy.cfm_trafo_x import pin_per_token
 
@@ -115,10 +117,10 @@ class ProjectModel(nn.Module):
         Returns:
             ``(x_proj, x_att)``: the projection, and what the field sees. That is the projection on every attended
             token, so a conditioning token's filler values off the manifold never reach the field, and ``x`` on
-            padding; detached unless ``no_detach``.
+            padding and on a conditioning token that holds several values; detached unless ``no_detach``.
         """
         x_proj = self.manifold.projx(x)
-        x_att  = torch.where(attn_mask.unsqueeze(-1), x_proj, x)
+        x_att  = keep_wide_cond(torch.where(attn_mask.unsqueeze(-1), x_proj, x), x)
         if not self.no_detach:
             x_att.detach_()
         return x_proj, x_att

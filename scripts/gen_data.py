@@ -84,7 +84,7 @@ if mode == "chunk":
         SourceParticles=species,
         preregistered_materials=chunk_materials,
     )
-    missing = [k for k in cond_scalars if k not in data["per_event"]]
+    missing = [k for k in np.hstack(cond_scalars) if k not in data["per_event"]]
     if missing:   # here, not in the merge after every chunk has run
         raise ValueError(f"pyg4lego wrote no per_event {missing}, which cond_scalars needs: this pyg4lego lacks main's "
                          "writeout of Z, A and Size (f3d358e)")
@@ -104,6 +104,10 @@ manifold = [{"name": "euclidean", "dim": 1 }, {"name": "sphere", "dim": 3 }, {"n
 
 # Edge lengths [Lx, Ly, Lz] of a cuboid target (only their ratios are used); None = cube.
 # Positions are stored as the direction of x / cuboid_dim, so the model needs the same value.
+# A cuboid per event instead: pass pyg4lego dims (n_items, 3) and keep cuboid_dim None. Its (N, 3) Size then holds
+# each event's edges (DataPrep decides from it: three equal edges everywhere are a cube), and the positions are
+# stored as the direction of x / the event's own edges. A cond_scalars entry may also be a list of names, one token
+# for their values side by side, e.g. ["Density", ["Z", "A"], "Size"].
 cuboid_dim = None
 
 # DataPrep.prep does not read max_energy: the stored file keeps the values that depend on it in MeV, and
@@ -170,6 +174,7 @@ meta_dict = {
     "cond_scalars": cond_scalars,
     "energy_kin": True,
     "cuboid_dim": cuboid_dim,
+    "cond_dims": prep.cond_dims or {},   # {"Size": 3}: a cuboid's edges, as the data decided (DataPrep.sized)
     "n_edep_layers": n_edep_layers,
     "edep_excess_max_mev": dict(sorted(excess.items())),
     "out_excess_max_mev": {p: dict(sorted(row.items())) for p, row in sorted(out_excess.items())},

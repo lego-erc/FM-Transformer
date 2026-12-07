@@ -63,8 +63,9 @@ def test_concat_equals_packing_whole(cond) -> None:
 
 
 @pytest.mark.parametrize("cond", CONDS)
-def test_select_equals_unpack_of_index(cond) -> None:
-    p, idx = _pack(prepped_padded(cond, layers=True), cond, True), torch.tensor([5, 1, 2])
+@pytest.mark.parametrize("idx", [torch.tensor([5, 1, 2]), torch.tensor([], dtype=torch.long)])   # some events, none
+def test_select_equals_unpack_of_index(cond, idx) -> None:
+    p = _pack(prepped_padded(cond, layers=True), cond, True)
     assert _equal(p.select(idx).unpack(), p.unpack(idx))
 
 

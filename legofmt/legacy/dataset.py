@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from legofmt.data.write.cut import GetLEGOData
-from legofmt.data.struct import DataStruct, cond_slot, n_prefix
+from legofmt.data.struct import DataStruct, n_prefix
 
 
 OLD_PACKED_FIELDS = {"rows": "tokens", "pad_row": "pad_token", "prefix_row": "prefix_token"}
@@ -83,7 +83,7 @@ class PaddedData(DataStruct):
         return self.prefix[:, 1]
 
     def cond(self, name: str) -> Tensor:
-        return self.prefix[:, cond_slot(name)]
+        return self.f.cond(name)
 
     @property
     def incoming(self) -> Tensor:

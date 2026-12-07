@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from flow_matching.path.path_sample import PathSample
 from flow_matching.utils.manifolds import Euclidean, Sphere
 
+from legofmt.data.struct import keep_wide_cond
 from legofmt.geometry.product_manifold import ProductManifold, sphere_logmap
 
 
@@ -66,11 +67,11 @@ class ProductPathSampler:
 
         Returns:
             ``PathSample`` with ``x_0``, ``x_1``, ``x_t``, ``dx_t`` and ``t`` as (B, 1), the per-event form the
-            field conditions on.
+            field conditions on. In ``x_t`` a conditioning token that holds several values is the data's.
         """
         t_b       = _per_event(t, bases)                    # (B, 1, 1): over the tokens and channels
         x_t, dx_t = _per_factor(self.geodesics, self.manifold.ambient_dims, bases, data, t_b)
-        return PathSample(x_1=data, x_0=bases, t=t_b.flatten(1), x_t=x_t, dx_t=dx_t)
+        return PathSample(x_1=data, x_0=bases, t=t_b.flatten(1), x_t=keep_wide_cond(x_t, data), dx_t=dx_t)
 
 
 # ---- plumbing ------------------------------------------------------------------------------------------------------

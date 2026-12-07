@@ -34,7 +34,7 @@ pos     = torch.tensor([[0.0, 0.0, -50.0]])  # entry position (on surface)    (B
 mom     = torch.tensor([[0.0, 0.0, 1.0]])    # direction (auto-normalised)    (B, 3) or (1, 3)
 energy  = torch.tensor([300.0])              # incoming energy, MeV           (B,) or (1,)
 density = torch.tensor([3.0])                # material density               (B,) or (1,)
-size    = torch.tensor([100.0])              # material size (the Size scalar) (B,) or (1,)
+size    = torch.tensor([100.0])              # material size (the Size scalar) (B,) or (1,); a cuboid's edges (B, 3)
 Z, A    = torch.tensor([29.0]), torch.tensor([63.5])  # atomic / mass number  (B,) or (1,)
 pdgids  = torch.tensor([11])                 # a PDG-id, e^- in this case;    (B,) or (1,)
 
@@ -152,7 +152,7 @@ Each prepared dataset is a folder containing:
   `edep_excess_max_mev` (per incoming PDG-id, the largest `E_dep - E_in`: the `edep_margin` margin) and
   `out_excess_max_mev` (per incoming and outgoing PDG-id, the largest `E_out - E_in`: the `out_margin` margin).
 
-`ntokens = n_prefix + 1 + max_outgoing`, where `n_prefix = len(cond_scalars) + 1`
+`ntokens = n_prefix + 1 + max_outgoing`, where `n_prefix = len(cond_scalars) + 1` (one token per entry)
 (the conditioning-scalar tokens plus the generated `E_dep` token).
 
 ### In memory (`DataStruct`)
@@ -166,7 +166,11 @@ Each prepared dataset is a folder containing:
 | `am` (attn mask) | `[B, N]` bool | `True` for valid slots (transformer attention mask). |
 
 Token layout along `N` (slot roles depend on `model_conf.cond_scalars`, default
-`("Density",)`; current configs use `("Density", "Z", "A", "Size")`):
+`("Density",)`; current configs use `("Density", "Z", "A", "Size")`). An entry is one token: a name, or a list of
+names whose values the token holds side by side in channels 0, 1, ... (`["Density", ["Z", "A"], "Size"]` is three
+tokens). `Size` holds a cube's edge, or a cuboid's three edges (`cond_dims: {Size: 3}`, decided by the data: a
+`(N, 3)` Size whose three edges are equal in every event is a cube). A token with several values reaches the field
+unprojected (`ProjectModel._prep_x`), and the packed file stores its prefix as `(N, n_prefix, W)`:
 
 ```
 token 0              : cond_scalars[0] (Density)                    mask=0  attn=1
@@ -262,15 +266,16 @@ Top-level FM options:
 |---|---|---|
 | `manifold` | — | Required. List of factor dicts whose dims sum to 7, e.g. `[{name: euclidean, dim: 1}, {name: sphere, dim: 3}, {name: sphere, dim: 3}]`. The old eval'd string form (`"ProductManifold([...], (3, 3))"`) still loads with a `DeprecationWarning`. |
 | `max_energy` | — | Required (here or in `meta.json`). Upper energy bound (MeV) for the `EnergyProjections` normalisation; with `dl_conf.lds_args.cutoff_mev` (lower bound) it maps physical energy to/from the bounded `[0, 1]` energy scalar. A pure normalisation ceiling: it may exceed the gun energy (E_dep can exceed T_kin). |
-| `cond_scalars` | from `meta.json`, else `("Density",)` | Per-event conditioning scalars; sets the token layout (see Data structure). |
+| `cond_scalars` | from `meta.json`, else `("Density",)` | Per-event conditioning scalars, one entry per token (a name or a list of names); sets the token layout (see Data structure). |
+| `cond_dims` | from `meta.json`, else `{}` | Names with several values: `{Size: 3}` is a cuboid (each event's own edges: the ray trace, the stored position direction, the base head's chord). Written by the data's `DataPrep`, which stores every cuboid with its axes relabelled so that its edges run longest first; `GenerateOut` relabels a caller's cuboid the same way and its output back. |
 | `energy_kin` | from `meta.json`, else `True` | Use Geant4's recorded kinetic energy as the energy scalar instead of `|p|` (which saturates for hadrons). |
 | `edep_log_min` | `None` | Log-scale the E_dep token: `log(E_dep/edep_log_min)/log(max_energy/edep_log_min)`, clamped to `[0, 1]`; `None` keeps the linear `E_dep/max_energy` (superseded, `legofmt/legacy/norm.py`). |
 | `overflow_delta` | `0.0` | Legacy (`legofmt/legacy/train_step.py`). Sentinel offset: zero-valued outgoing-energy cells (the full-energy atom, `E_out >= E_in`) and zero-deposit E_dep targets are written to `-overflow_delta`, so the flow can separate the atom from the continuum. |
 | `energy_border` | `False` | The field is evaluated with the energy of the generated outgoing particles held in `[0, 1]`, and an energy outside moves on the straight line that reaches the border at `t = 1`: `v = (border - e) / (1 - t)`. No training path leaves `[0, 1]`, so the field is untrained outside (`legofmt/cfm/project_model.py`). Needs `overflow_delta: 0`. |
 | `proj_ray` | `True` (read by `DataPrep` only) | At prep-time, ray-trace the incoming position onto the unit-cube surface via `CubeTrace`. |
-| `canon_sym` | `False` | Canonicalise directions onto a reference cube face before the flow and undo it after (`CubeSymmetry`). Cube only (`cuboid_dim` with unequal sides raises). |
+| `canon_sym` | `False` | Canonicalise directions onto a reference cube face before the flow and undo it after (`CubeSymmetry`). Cube only: a cuboid (a three-edge `Size`, or a `cuboid_dim` with unequal sides) turns it off with a warning. |
 | `sym_aug` | `False` | With `canon_sym`: a random in-face symmetry per event on top of the canonicalisation (training and generation). |
-| `cuboid_dim` | from `meta.json`, else a cube | Target dimensions: the ray trace and the position direction (that of `x / cuboid_dim`). |
+| `cuboid_dim` | from `meta.json`, else a cube | Legacy (the plate and stack datasets): one fixed shape for every event, for the ray trace and the position direction (that of `x / cuboid_dim`). A three-edge `Size` replaces it; the two together raise. |
 | `exclude_passthrough` | `False` | Train only on events where the primary interacted (`E_dep > 0` or `n_out != 1`); the count model's pass-through token emits the rest. |
 | `exclude_absorbed` | `False` | Train only on events with an outgoing particle. An absorbed event (the multiplicity model samples no outgoing particle) skips the flow in `GenerateOut` and deposits `E_in`, an e+ `E_in + 1.022 MeV`; At a 0.1 MeV cutoff Geant4 closes these to 0.1 MeV for e+- / gamma and exactly for 99.8 % of stopped protons; at a 10 MeV cutoff the particles that escape below it leave the deposit a median 7 MeV below `E_in` (Ar/Cu bricks), so the key is for low cutoffs (it warns above 1 MeV). Not with `edep_ae`. |
 | `out_margin`, `out_excess_mev` | `False`, from `meta.json` | The outgoing energy as the log-odds of its fraction of `E_cap = E_in + margin(pid_in, pid_out)`, the E_dep margin scale turned round: `e = 1 - (log E - log(E_cap - E) - z_lo) / (z_hi - z_lo)`, `z_lo = log(cutoff / E_cap)`, `z_hi = log(E_cap / 1e-3 MeV)`; 0 at the cap, about 1 at the cutoff. A survivor's energy loss of 0.3 / 3.3 / 30 MeV at 1 GeV sits at 0.25 / 0.35 / 0.45 instead of within 0.004 of 0. `out_excess_mev` (`{pid_in: {pid_out: MeV}}`, meta.json's `out_excess_max_mev`) is the data's largest `E_out - E_in` per pair, so a decay or capture product keeps an energy above `E_in`; a pair of one species has margin 0, a pair the data lacks takes its incoming species' widest. Needs a dataset whose file stores the outgoing energy in MeV, as `scripts/gen_data.py` writes it. Off: the legacy log scale (`legofmt/legacy/norm.py`). Decode with `GenerateOut.dp.denorm_out_energy`. |

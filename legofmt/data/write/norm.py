@@ -8,7 +8,9 @@ parameter of a model (``max_energy``, the margins).
 energy     incoming   e_in [MeV]   --norm_e-->  log(e_in / cutoff) / log(max_energy / cutoff)
            outgoing   e_out [MeV]  --norm_e-->  e = 1 - u of the margin scale's log form    lo = cutoff
 momentum              p / |p|
-position              direction of x / cuboid_dim             incoming: x ray-traced onto the cube first
+position              direction of x / d                      incoming: x ray-traced onto the cube first
+                      d: the event's own edges when Size holds a cuboid's three, else cuboid_dim's (legacy), a cube's;
+                      a cuboid's axes first relabelled so that its edges run longest first (Size sorted too)
 
 E_dep      layer scale    u = log(edep / e_min) / log(max_energy / e_min)        e_min = edep_log_min
            margin scale   u of the margin scale's logit form                     lo = e_min
@@ -49,8 +51,10 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from legofmt.compat import dataset_already_normalised, edep_margin_keys
-from legofmt.data.struct import _F, cond_scalars, set_layout, species_values, vocab_index
+from legofmt.data.struct import (_F, cond_dim, cond_positions, cond_scalars, n_prefix, set_layout, species_values,
+                                 vocab_index)
 from legofmt.geometry.energy_proj import EnergyProjections
+from legofmt.geometry.geom_trafos import permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.legacy.norm import (HAND_SET_MARGIN_MEV, denorm_edep_linear, denorm_out_energy_log, norm_edep_linear,
                                  norm_out_energy_log)
@@ -121,7 +125,7 @@ class DataPrep:
     """
 
     def __init__(self, config: dict):
-        conf, cutoff_mev, self.proj_ray, self.manifold = _read_config(config)
+        conf, cutoff_mev, self.proj_ray, self.manifold, self.cond_dims = _read_config(config)
         self.pen             = EnergyProjections(cutoff_mev=cutoff_mev, max_energy=conf.get("max_energy"))
         self.ppa             = CubeTrace(conf.get("cuboid_dim"))
         self.energy_kin      = conf.get("energy_kin", True)
@@ -132,7 +136,8 @@ class DataPrep:
         self.out_margin      = conf.get("out_margin", False)
         self.out_excess_mev  = conf.get("out_excess_mev")
         self._out_margins    = _pair_table(self.out_excess_mev) if self.out_margin else None
-        set_layout(conf.get("cond_scalars", ("Density",)))   # process-global
+        self.cond_spec       = conf.get("cond_scalars", ("Density",))
+        set_layout(self.cond_spec, self.cond_dims)   # process-global; cond_dims None: the first batch decides (sized)
 
     def __call__(self, batch: tuple) -> tuple:
         return self.prep(batch)
@@ -154,41 +159,76 @@ class DataPrep:
             ``(f, m, am)``, with the per-layer E_dep [MeV] as a 4th tensor when ``per_event`` carries it.
         """
         particles, m, am, per_event = batch
+        per_event = self.sized(per_event)
         e_kin, cc, pid = particles.tensor_split((1, 7), dim=-1)   # [E_kin, p (3), x (3), pdgid]
         e_kin = e_kin if self.energy_kin else None                 # None (legacy): the energy is |p|
-        tokens = torch.cat((self.cc_trafo(cc, e_kin=e_kin), pid), dim=-1)
+        size = None
+        if cond_dim("Size") == 3:
+            # a cuboid: its axes relabelled so that its edges run longest first, one frame for every orientation of
+            # one shape (GenerateOut relabels a caller's cuboid the same way and back)
+            order     = per_event["Size"].argsort(dim=-1, descending=True, stable=True)
+            size, cc  = permute_axes(per_event["Size"], order), permute_axes(cc, order)
+            per_event = {**per_event, "Size": size}
+        tokens = torch.cat((self.cc_trafo(cc, e_kin=e_kin, size=size), pid), dim=-1)
         return self.format_add((tokens, m, am, per_event))
 
+    def sized(self, per_event: dict) -> dict:
+        """Returns ``per_event`` with its ``Size`` as the layout holds it: (B,) a cube's edge, (B, 3) a cuboid's edges.
+
+        ``Size`` may come as (B,) or (B, 3); three edges equal in every event are a cube. With ``cond_dims`` None (a
+        generator's config) the first batch decides the layout, and ``self.cond_dims`` says how for meta.json.
+
+        Raises:
+            ValueError: differing edges for a cube layout.
+        """
+        if "Size" not in cond_scalars():
+            return per_event
+        size = torch.as_tensor(per_event["Size"])
+        size = size.reshape(len(size), -1)   # (B, 1) or (B, 3)
+        cube = bool((size == size[:, :1]).all())
+        if self.cond_dims is None:   # the data decide
+            self.cond_dims = {} if cube else {"Size": 3}
+            set_layout(self.cond_spec, self.cond_dims)
+        if not (cube or cond_dim("Size") == 3):
+            raise ValueError("Size holds a cube's edge in this layout (cond_dims has no Size: 3), got cuboid edges "
+                             "that differ")
+        return {**per_event, "Size": size.expand(-1, 3) if cond_dim("Size") == 3 else size[:, 0]}
+
     @torch.no_grad()
-    def cc_trafo(self, cc: Tensor, e_kin: Tensor | None = None) -> Tensor:
+    def cc_trafo(self, cc: Tensor, e_kin: Tensor | None = None, size: Tensor | None = None) -> Tensor:
         """Converts momenta [MeV] and positions [mm] to (energy, unit momentum direction, unit position direction).
 
         ```
         energy     [MeV], as it is                              norm_e puts it on the model scale at load time
         momentum   p / |p|
-        position   x / cuboid_dim, normalised                   the incoming x first ray-traced along p onto the cube
+        position   x / d, normalised                            the incoming x first ray-traced along p onto the cube
         ```
 
         Args:
             cc:    (B, 1 + n_out, 6), momentum and position per particle, the incoming one first; NaN is padding.
             e_kin: (B, 1 + n_out, 1), Geant4's recorded kinetic energy [MeV]; None (legacy): ``|p|`` is the energy.
+            size:  (B, 3), each event's own cuboid edges (a three-edge ``Size``), whose ratios are ``d`` then; None:
+                ``cuboid_dim``'s.
 
         Returns:
             (B, 1 + n_out, 7), on the manifold, with the energies in MeV.
         """
         e, p, x = _unpadded(cc, e_kin)
+        cuboid  = self.ppa if size is None else CubeTrace(size)
+        d       = cuboid.cuboid_dim.to(x).unsqueeze(-2)   # (B or 1, 1, 3)
         mom_dir = F.normalize(p, dim=-1)
-        x       = self._ray_traced(mom_dir, x)
-        pos_dir = F.normalize(x / self.ppa.cuboid_dim.to(x), dim=-1)
+        x       = self._ray_traced(mom_dir, x, cuboid)
+        pad     = cc[..., 3:].isnan() & (size is not None)   # under each event's own d, padding stays (1, 1, 1)
+        pos_dir = F.normalize(torch.where(pad, x, x / d), dim=-1)
         return self.manifold.projx(torch.cat((e, mom_dir, pos_dir), dim=-1))
 
     @torch.no_grad()
     def format_add(self, batch: tuple) -> tuple:
-        """Prepends the prefix tokens: the conditioning scalars and the generated E_dep (the layout of ``struct.py``).
+        """Prepends the prefix tokens: the conditioning tokens and the generated E_dep (the layout of ``struct.py``).
 
         ```
-        prefix token   [value, 1, 1, 1, 1, 1, 1, 0]       for cond_scalars[0], E_dep, cond_scalars[1:], in this order
-        m              1 on E_dep, 0 on the other ones    E_dep is the one generated prefix token
+        prefix token   [value_1, ..., value_w, 1, ..., 1, 0]   a conditioning token's values, E_dep's one value
+        m              1 on E_dep, 0 on the other ones         E_dep is the one generated prefix token
         am             True on every prefix token
         ```
 
@@ -196,19 +236,22 @@ class DataPrep:
 
         Args:
             batch: ``(tokens, m, am, per_event)``: (B, 1 + n_out, 8) particle tokens, their masks, and the per-event
-                scalars by name (``E_dep``, the ``cond_scalars``, optionally ``E_dep_layers``).
+                values by name (``E_dep``, the ``cond_scalars``, (B,) or (B, cond_dim), optionally ``E_dep_layers``).
 
         Returns:
             ``(f, m, am)`` with ``f`` (B, n_prefix + 1 + n_out, 8); the (B, n_layers) ``E_dep_layers`` [MeV] as a 4th
             tensor when ``per_event`` carries it.
         """
         tokens, m, am, per_event = batch
-        first, *rest = cond_scalars()
-        values = [per_event[name] for name in (first, "E_dep", *rest)]
-        f  = torch.cat((_prefix_tokens(values, like=tokens), tokens), dim=1).nan_to_num()
-        m  = F.pad(m, (len(values), 0))
+        B, P   = len(tokens), n_prefix()
+        prefix = tokens.new_tensor([0, 1, 1, 1, 1, 1, 1, 0]).repeat(B, P, 1)
+        prefix[:, 1, 0] = per_event["E_dep"].flatten()
+        slots, chans    = cond_positions()
+        prefix[:, slots, chans] = torch.column_stack([per_event[n] for n in cond_scalars()]).to(prefix)
+        f  = torch.cat((prefix, tokens), dim=1).nan_to_num()
+        m  = F.pad(m, (P, 0))
         m[:, 1] = 1   # E_dep
-        am = F.pad(am, (len(values), 0), value=True)
+        am = F.pad(am, (P, 0), value=True)
         return (f, m, am, per_event["E_dep_layers"]) if "E_dep_layers" in per_event else (f, m, am)
 
     # ---- stored tokens -> the model scale -----------------------------------------------------------------------
@@ -395,14 +438,14 @@ class DataPrep:
 
     # ---- plumbing ------------------------------------------------------------------------------------------------
 
-    def _ray_traced(self, mom_dir: Tensor, x: Tensor) -> Tensor:
-        """Returns ``x`` with the incoming particle's position traced along its momentum onto the cube.
+    def _ray_traced(self, mom_dir: Tensor, x: Tensor, cuboid: CubeTrace) -> Tensor:
+        """Returns ``x`` with the incoming particle's position traced along its momentum onto the ``cuboid``.
 
         ``proj_ray: false`` (legacy) leaves it as it is.
         """
         if not self.proj_ray: return x   # legacy
         incoming = torch.cat((mom_dir[:, 0], x[:, 0]), dim=-1)
-        return x.select_scatter(self.ppa(incoming)[..., 3:], dim=1, index=0)
+        return x.select_scatter(cuboid(incoming)[..., 3:], dim=1, index=0)
 
     def _layer_scale(self) -> LayerScale:
         """Returns the layer scale; ``width`` is a float32 log, so the scale stays bit-identical to the one in use."""
@@ -447,18 +490,20 @@ class DataPrep:
 # ---- plumbing --------------------------------------------------------------------------------------------------------
 
 def _read_config(config: dict) -> tuple:
-    """Returns ``(conf, cutoff_mev, proj_ray, manifold)`` of a full config or of the flat dict.
+    """Returns ``(conf, cutoff_mev, proj_ray, manifold, cond_dims)`` of a full config or of the flat dict.
 
     A checkpoint is read through its ``config``. The flat dict is ``scripts/gen_data.py``'s and ``MultModel``'s;
-    ``MultModel``'s has no manifold, it only calls ``norm_e``.
+    ``MultModel``'s has no manifold, it only calls ``norm_e``. ``cond_dims`` (``{"Size": 3}``: a cuboid's three
+    edges) is ``{}`` for a full config without the key: a model's layout is fixed. A flat dict without it gives None,
+    and the first batch's Size decides (``DataPrep.sized``).
     """
     config = config.get("config", config)
     if "model_conf" in config:   # a full config
         conf = config["model_conf"]
         return (conf, config["dl_conf"]["lds_args"].get("cutoff_mev"), conf.get("proj_ray", True),
-                build_manifold(conf["manifold"]))
+                build_manifold(conf["manifold"]), conf.get("cond_dims") or {})
     manifold = build_manifold(config["manifold"]) if config.get("manifold") else None
-    return config, config.get("cutoff_mev"), config.get("proj_ray"), manifold
+    return config, config.get("cutoff_mev"), config.get("proj_ray"), manifold, config.get("cond_dims")
 
 
 def _unpadded(cc: Tensor, e_kin: Tensor | None) -> tuple[Tensor, Tensor, Tensor]:
@@ -470,13 +515,6 @@ def _unpadded(cc: Tensor, e_kin: Tensor | None) -> tuple[Tensor, Tensor, Tensor]
     p, x = cc.nan_to_num(1).split(3, dim=-1)
     e = e_kin.nan_to_num(1) if e_kin is not None else p.norm(dim=-1, keepdim=True)   # legacy
     return e, p, x
-
-
-def _prefix_tokens(values: list, like: Tensor) -> Tensor:
-    """Returns the (B, len(values), 8) prefix tokens ``[value, 1, 1, 1, 1, 1, 1, 0]``, in ``like``'s dtype, device."""
-    prefix = like.new_tensor([0, 1, 1, 1, 1, 1, 1, 0]).repeat(len(like), len(values), 1)
-    prefix[..., 0] = torch.stack([v.flatten() for v in values], dim=1)
-    return prefix
 
 
 def _pair_table(excess: dict | None) -> tuple[Tensor, Tensor, Tensor]:
