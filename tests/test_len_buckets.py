@@ -152,7 +152,7 @@ def _loss_and_grads(model: LEGOLtng, ds: DataStruct) -> tuple[torch.Tensor, dict
 def test_split_step_matches_the_unsplit_step(flow_map: bool, frac: float) -> None:
     extra = dict(learned_loss_weights=True, edep_cell=True)
     if flow_map:
-        extra.update(one_step_euler_fac=0.5, one_step_euler_sections=4, one_step_euler_frac=frac)
+        extra.update(psd_fac=0.5, psd_short_n_steps=8, psd_frac=frac)
     plain = _model(_config(step_cond=flow_map, **extra))
     split = _model(_config(dl={"len_buckets": [4, 6], "len_split": 2}, step_cond=flow_map, **extra))
     ds = _by_length(_ragged_batch(edep_generated=True))   # lengths 4,4,5 | 5,6,8 -> pieces at 6 and 8
@@ -462,8 +462,8 @@ def test_training_step_has_no_host_device_sync(frac: float) -> None:
             return self.lin(x) * (t + d).unsqueeze(-1)
 
     model = _model(_config(dl={"len_buckets": [4, 6], "len_mode": "group"}, step_cond=True, ot_coupling=True,
-                           learned_loss_weights=True, edep_cell=True, one_step_euler_fac=0.5,
-                           one_step_euler_sections=4, one_step_euler_frac=frac))
+                           learned_loss_weights=True, edep_cell=True, psd_fac=0.5,
+                           psd_short_n_steps=8, psd_frac=frac))
     model.model.vf = _VF()
     model = model.cuda()
     model.train()

@@ -104,7 +104,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         if rc.learned_loss_weights:
             self.lv = nn.Parameter(torch.zeros(3 + int(rc.edep_cell) + int(rc.n_lat > 0)))
             self.register_buffer("lv_floor", self._lv_floor(rc), persistent=False)
-            if rc.one_step_euler_fac > 0:
+            if rc.psd_fac > 0:
                 self.lv_flow = nn.Parameter(torch.zeros(1))
 
         self._opt_params = self._trained_params(head)
@@ -361,7 +361,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             params += [p for p in head.parameters() if p.requires_grad]
         if self.rc.learned_loss_weights:
             params += [self.lv]
-            if self.rc.one_step_euler_fac > 0:
+            if self.rc.psd_fac > 0:
                 params += [self.lv_flow]
         return params
 

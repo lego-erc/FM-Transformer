@@ -26,7 +26,7 @@ from flow_matching.utils.manifolds import Euclidean, Sphere
 from legofmt.compat import (
     XT_VERSION, apply_legacy_projection_in_out,
     build_manifold_from_string, edep_excess_from_data, migrate_legacy_mult_heads,
-    migrate_loss_weight_keys, qk_norm_scale_compat, rename_ntokens,
+    migrate_loss_weight_keys, migrate_psd_keys, qk_norm_scale_compat, rename_ntokens,
 )
 from legofmt.data.struct import cond_positions, cond_scalars, prefix_widths, set_layout
 from legofmt.geometry.product_manifold import ProductManifold
@@ -47,12 +47,16 @@ class ResolvedLEGOConfig:
     base_pretrain_batches: int = 300
     base_pretrain_bs: int | None = None
     pdgid_is_idx: bool = False
-    one_step_euler_fac: float = 0.0
-    one_step_euler_sections: int = 8
-    one_step_euler_every: int = 1
-    one_step_euler_unlock: float = 0.0           # the rung curriculum (cfm/flow_map.py); 0: every rung from step 0
-    one_step_euler_frac: float = 0.0             # the events' share that takes the flow-map loss in the velocity loss's
-                                                 # forward (train_step._joint_step); 0: the flow-map term's own pass
+    psd_fac: float = 0.0             # the flow map's self-distillation (cfm/flow_map.py); 0: off
+    psd_long_n_steps: int = 1        # the rungs: steps d = 1 / n for n = long, 2 long, ..., short (powers of 2)
+    psd_short_n_steps: int = 128
+    psd_method: str = "rk4"          # the shortest rung's teacher: the instantaneous velocity solved by this
+    psd_steps: int = 2               # solvers.py method in this many steps; euler in 2: the half steps
+    psd_cell_weights: bool = False   # L_fm per loss cell, weighted as the velocity loss weights the cells
+    psd_every: int = 1
+    psd_unlock: float = 0.0          # the rung curriculum; 0: every rung from step 0
+    psd_frac: float = 0.0            # the events' share that takes the flow-map loss in the velocity loss's forward
+                                     # (train_step._joint_step); 0: the flow-map term's own pass
     learned_loss_weights: bool = False
     edep_cell: bool = False
     edep_whiten: bool = False                  # the E_dep token in units of the base head's per-event prior;
@@ -169,6 +173,7 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     model_conf, dl_conf = config["model_conf"], config["dl_conf"]
     model_args = model_conf["model_args"]
     migrate_loss_weight_keys(model_conf)
+    migrate_psd_keys(model_conf)
     _cube_symmetry_off(model_conf, model_conf.get("cuboid_dim"))
     c = {f.name: model_conf.get(f.name, f.default) for f in fields(ResolvedLEGOConfig) if f.default is not MISSING}
     cond_spec = model_conf.get("cond_scalars", ("Density",))   # one entry per token: a name or a list of them
@@ -473,19 +478,24 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
         if not layers or any(len(r) != 4 or min(r) <= 0 for r in layers):
             raise ValueError("model_args.geom_encoder.layers must be rows of positive [thickness mm, density, Z, A].")
 
-    if not state_dict and c["one_step_euler_fac"] > 0:  # rules of the flow-map loss; a loaded checkpoint is not trained
+    if not state_dict and c["psd_fac"] > 0:  # rules of the flow-map loss; a loaded checkpoint is not trained
         if not model_args.get("step_cond", False):
-            raise ValueError("one_step_euler_fac > 0 requires model_args.step_cond=True; without it the network never "
+            raise ValueError("psd_fac > 0 requires model_args.step_cond=True; without it the network never "
                              "sees the step size and the loss collapses to a curvature penalty on the velocity field.")
-        if c["one_step_euler_sections"] < 1:
-            raise ValueError(f"one_step_euler_sections must be >= 1, got {c['one_step_euler_sections']}.")
-        if not 0.0 <= c["one_step_euler_unlock"] <= 1.0:
-            raise ValueError(f"one_step_euler_unlock must be in [0, 1], got {c['one_step_euler_unlock']}.")
-        if not 0.0 <= c["one_step_euler_frac"] < 1.0:
-            raise ValueError(f"one_step_euler_frac must be in [0, 1), got {c['one_step_euler_frac']}.")
-        if c["one_step_euler_frac"] > 0 and c["one_step_euler_every"] != 1:
-            raise ValueError("one_step_euler_frac puts flow-map events into every step's forward: one_step_euler_every "
-                             f"must be 1, got {c['one_step_euler_every']}.")
+        long, short = c["psd_long_n_steps"], c["psd_short_n_steps"]
+        if not (0 < long <= short and long & (long - 1) == 0 and short & (short - 1) == 0):
+            raise ValueError(f"psd_long_n_steps and psd_short_n_steps must be powers of 2 with long <= short, got "
+                             f"{long} and {short}.")
+        if not 0.0 <= c["psd_unlock"] <= 1.0:
+            raise ValueError(f"psd_unlock must be in [0, 1], got {c['psd_unlock']}.")
+        if not 0.0 <= c["psd_frac"] < 1.0:
+            raise ValueError(f"psd_frac must be in [0, 1), got {c['psd_frac']}.")
+        if c["psd_frac"] > 0 and c["psd_every"] != 1:
+            raise ValueError("psd_frac puts flow-map events into every step's forward: psd_every must be 1, got "
+                             f"{c['psd_every']}.")
+        if c["psd_method"] not in ("euler", "midpoint", "rk4") or c["psd_steps"] < 1:
+            raise ValueError(f"psd_method must be euler, midpoint or rk4 in psd_steps >= 1 steps, got "
+                             f"{c['psd_method']} in {c['psd_steps']}.")
     if not c["t_dist_shift"] > 0:
         raise ValueError(f"t_dist_shift must be > 0 (t -> t^(1/k) leaves [0, 1] otherwise), got {c['t_dist_shift']}.")
     if c["dir_zoom"] is not None and not c["dir_zoom"] > 0:

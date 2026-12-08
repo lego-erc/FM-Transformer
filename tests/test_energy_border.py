@@ -150,7 +150,7 @@ def test_the_border_can_be_differentiated_through() -> None:
 
 def test_the_flow_map_term_trains_with_the_border() -> None:
     """The teacher's two half steps call the same field: the term stays finite and its backward runs."""
-    m = LEGOLtng(_tiny_config({"step_cond": True}, one_step_euler_fac=1.0, one_step_euler_sections=4,
+    m = LEGOLtng(_tiny_config({"step_cond": True}, psd_fac=1.0, psd_short_n_steps=8,
                               energy_border=True))
     m.on_fit_start()
     m.train()

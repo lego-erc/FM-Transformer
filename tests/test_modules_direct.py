@@ -28,8 +28,8 @@ def _fit(model, train: bool = True):
 
 
 def _step_cond_config(**model_conf) -> dict:
-    """Returns the config of a flow-map field (``step_cond``) with the flow-map term on: factor 1, 4 sections."""
-    return _tiny_config({"step_cond": True}, **{"one_step_euler_fac": 1.0, "one_step_euler_sections": 4, **model_conf})
+    """Returns the config of a flow-map field (``step_cond``) with the flow-map term on: factor 1, steps d = 1 to 1/8."""
+    return _tiny_config({"step_cond": True}, **{"psd_fac": 1.0, "psd_short_n_steps": 8, **model_conf})
 
 
 def _twins(cfg: dict, train: bool):
@@ -202,13 +202,13 @@ def test_step_emb_is_smooth_in_d() -> None:
 
 
 def test_flow_map_ladder_is_anchored_at_zero() -> None:
-    """The predictions cover ``d`` in {2**0, ..., 2**-(sections - 1)}, but the teacher asks for ``d / 2``, which for
+    """The predictions cover ``d`` in {1, ..., 1/short}, but the teacher asks for ``d / 2``, which for
     the smallest step is one octave below them and supervised by nothing. The smallest step's teacher must therefore
     use ``d = 0``, the instantaneous velocity: otherwise the whole ladder stands on an arbitrary function."""
-    from legofmt.cfm.flow_map import one_step_euler_loss
+    from legofmt.cfm.flow_map import psd_loss
 
-    sections = 4
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_sections=sections)))
+    short = 8
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_short_n_steps=short)))
     ds = _fake_batch(B=64)
     base = model.gen_base_wrapper(ds)
     pid = model.convert_pdgids(ds.f.pdgids)
@@ -225,16 +225,98 @@ def test_flow_map_ladder_is_anchored_at_zero() -> None:
 
     model.model.vf.forward = spy
     for _ in range(300):
-        one_step_euler_loss(model, base, ds, pid)
+        psd_loss(model, base, ds, pid)
     model.model.vf.forward = orig
 
     assert 0.0 in teacher, "ladder is not anchored: d=0 is never the teacher"
     unsupervised = {d for d in teacher if d > 0} - supervised
     assert not unsupervised, f"teacher queries unsupervised d: {sorted(unsupervised)}"
-    assert min(d for d in supervised) == 2.0 ** -(sections - 1)
+    assert min(d for d in supervised) == 1 / short
 
 
-# ---- the rung curriculum (one_step_euler_unlock) -------------------------------------------------------------------
+# ---- the anchor's solver, the largest rung, the cell weights -------------------------------------------------------
+
+# every event on the smallest rung, its teacher the two half steps of the instantaneous velocity: the field calls of a
+# step are then the velocity forward, two teacher calls on the flow-map events and the prediction
+_HALF_STEP_ANCHOR = dict(psd_long_n_steps=8, psd_method="euler")
+
+def _anchor_targets(**model_conf):
+    """Returns a tiny flow-map model whose every event is on the shortest rung (d = 1/8 only), its batch and
+    its ``ladder_targets``: ``(model, ds, pid, (s0, t0, d, target))``."""
+    from legofmt.cfm.flow_map import ladder_targets
+
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_long_n_steps=8, **model_conf)))
+    ds = _fake_batch(B=32)
+    pid = model.convert_pdgids(ds.f.pdgids)
+    return model, ds, pid, ladder_targets(model, model.gen_base_wrapper(ds), ds, pid, model.model)
+
+
+def test_anchor_euler_in_two_steps_is_the_half_step_teacher() -> None:
+    """``psd_method: euler`` in 2 steps is the ladder's anchor before the key existed: two half steps of
+    the instantaneous velocity."""
+    from legofmt.cfm.flow_map import _ladder_inputs, _per_event
+    from legofmt.cfm.state import moved
+
+    model, ds, pid, (s0, t0, d, tgt) = _anchor_targets(psd_method="euler")
+    assert torch.all(d == 2.0 ** -3)
+    field, man, gen = _ladder_inputs(model, ds, pid, model.model)
+    with torch.no_grad():
+        half, zero = _per_event(d / 2), torch.zeros_like(d)
+        s_mid = moved(gen, s0, man.expmap(s0, half * field(s0, t0, d=zero)))
+        s_end = moved(gen, s_mid, man.expmap(s_mid, half * field(s_mid, t0 + d / 2, d=zero)))
+    torch.testing.assert_close(tgt.x, man.logmap(s0, s_end).x / _per_event(d).x)
+
+
+def test_anchor_rk4_is_the_samplers_rk4() -> None:
+    """The anchor runs its events on one clock and adds each event's ``t0`` inside the field; that is the sampler's
+    rk4 (``Solvers._steps``) from each event's own ``t0``. The default anchor is rk4 in 2 steps."""
+    model, ds, pid, (s0, t0, d, tgt) = _anchor_targets()
+    assert (model.rc.psd_method, model.rc.psd_steps) == ("rk4", 2)
+    h = 2.0 ** -3
+    for t in t0.unique():
+        r = (t0.squeeze(-1) == t).nonzero().squeeze(-1)
+        with torch.no_grad():
+            x1 = model._steps("rk4", s0.x[r], torch.stack([t, t + h / 2, t + h]), **_vf_kwargs(model, ds[r]))
+        torch.testing.assert_close(tgt.x[r], model.model.manifold.logmap(s0.x[r], x1) / h)
+
+
+def test_psd_long_n_steps_drops_the_long_rungs() -> None:
+    """With ``psd_long_n_steps`` 4 and ``psd_short_n_steps`` 8 the map learns d = 1/4 and 1/8 only; the 1/4 rung's
+    teacher asks for 1/8, the anchor for 0."""
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_long_n_steps=4)))
+    predicted, teacher = _steps_asked(model)
+    assert predicted == {0.25, 0.125}, predicted
+    assert teacher == {0.125, 0.0}, teacher
+    for long in (0, 3, 16):
+        with pytest.raises(ValueError, match="psd_long_n_steps"):
+            LEGOLtngVelocity(_step_cond_config(psd_long_n_steps=long))
+    with pytest.raises(ValueError, match="psd_method"):
+        LEGOLtngVelocity(_step_cond_config(psd_method="dopri5"))
+
+
+def test_cell_weights_weight_the_loss_cells_as_the_velocity_loss() -> None:
+    """``psd_cell_weights``: ``L_fm`` is the loss cells' means weighted by exp(-lv), the velocity loss's
+    weights, as a weighted mean; off, it is the plain mean over the channels."""
+    from legofmt.cfm.flow_map import ladder_error
+    from legofmt.cfm.state import State
+    from legofmt.main.train_step import _edep_token, loss_cells
+
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_cell_weights=True, learned_loss_weights=True,
+                                                    edep_cell=True)))
+    with torch.no_grad():
+        model.lv.copy_(torch.tensor([-3.7, -1.8, -2.4, -0.2]))   # P3's converged velocity weights, roughly
+    ds = _fake_batch(B=16)
+    shape = ds.f.full.shape[:2] + (7,)
+    pred, tgt = State(torch.randn(shape), torch.zeros(16, 0)), State(torch.randn(shape), torch.zeros(16, 0))
+    gen = (ds.m.full == 1).unsqueeze(-1) & ds.am.full.unsqueeze(-1)
+    cells, w = loss_cells((pred.x - tgt.x) ** 2, gen, _edep_token(gen)), torch.exp(-model.lv.detach())
+    torch.testing.assert_close(ladder_error(model, pred, tgt, ds, latent=False), (w * cells).sum() / w.sum())
+    plain = _fit(LEGOLtngVelocity(_step_cond_config()))
+    torch.testing.assert_close(ladder_error(plain, pred, tgt, ds, latent=False),
+                               ((pred.x - tgt.x) ** 2 * gen).sum() / (gen.sum() * 7))
+
+
+# ---- the rung curriculum (psd_unlock) -------------------------------------------------------------------
 
 def _at_fraction(f: float, total: int = 100):
     """Puts the training clock at ``f`` of a run of ``total`` optimizer steps (``global_step``, the trainer's count)."""
@@ -244,7 +326,7 @@ def _at_fraction(f: float, total: int = 100):
 
 def _steps_asked(model, calls: int = 40) -> tuple[set, set]:
     """Returns the step sizes ``d`` that ``calls`` flow-map losses ask of the field: (predictions, teacher half steps)."""
-    from legofmt.cfm.flow_map import one_step_euler_loss
+    from legofmt.cfm.flow_map import psd_loss
 
     ds = _fake_batch(B=64)
     base, pid = model.gen_base_wrapper(ds), model.convert_pdgids(ds.f.pdgids)
@@ -259,26 +341,26 @@ def _steps_asked(model, calls: int = 40) -> tuple[set, set]:
 
     model.model.vf.forward = spy
     for _ in range(calls):
-        one_step_euler_loss(model, base, ds, pid)
+        psd_loss(model, base, ds, pid)
     model.model.vf.forward = orig
     return predicted, teacher
 
 
-def test_one_step_euler_unlock_resolves() -> None:
+def test_psd_unlock_resolves() -> None:
     """The key must reach the run config: an unknown ``model_conf`` key is dropped without a word, which would train a
     curriculum run on every rung from step 0."""
-    assert LEGOLtngVelocity(_step_cond_config()).rc.one_step_euler_unlock == 0.0
-    assert LEGOLtngVelocity(_step_cond_config(one_step_euler_unlock=0.5)).rc.one_step_euler_unlock == 0.5
+    assert LEGOLtngVelocity(_step_cond_config()).rc.psd_unlock == 0.0
+    assert LEGOLtngVelocity(_step_cond_config(psd_unlock=0.5)).rc.psd_unlock == 0.5
     for u in (-0.1, 1.5):
-        with pytest.raises(ValueError, match="one_step_euler_unlock"):
-            LEGOLtngVelocity(_step_cond_config(one_step_euler_unlock=u))
+        with pytest.raises(ValueError, match="psd_unlock"):
+            LEGOLtngVelocity(_step_cond_config(psd_unlock=u))
 
 
 @pytest.mark.parametrize("f, steps", [(0.0, {0.125}), (0.2, {0.25, 0.125}), (0.5, {1.0, 0.5, 0.25, 0.125})])
 def test_curriculum_unlocks_the_rungs_from_the_smallest_step_up(f, steps) -> None:
-    """With u = 0.5 and 4 sections, n = 1 + floor(3 min(1, f / 0.5)) rungs are drawn, the smallest steps first: at
+    """With u = 0.5 and the steps d = 1 to 1/8, 1 + floor(3 min(1, f / 0.5)) rungs are drawn, the shortest first: at
     f = 0 only d = 1/8, whose teacher stays the instantaneous velocity (d = 0); every rung from f = u on."""
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_unlock=0.5)))
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_unlock=0.5)))
     with _at_fraction(f):
         predicted, teacher = _steps_asked(model)
     assert predicted == steps
@@ -287,7 +369,7 @@ def test_curriculum_unlocks_the_rungs_from_the_smallest_step_up(f, steps) -> Non
 
 def test_validation_draws_every_rung() -> None:
     """Validation scores every rung at any point of training, so its flow-map loss compares across runs."""
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_unlock=0.5)), train=False)
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_unlock=0.5)), train=False)
     with _at_fraction(0.0):
         predicted, _ = _steps_asked(model)
     assert predicted == {1.0, 0.5, 0.25, 0.125}
@@ -295,10 +377,10 @@ def test_validation_draws_every_rung() -> None:
 
 def test_unlocked_curriculum_is_the_plain_ladder() -> None:
     """Once every rung is unlocked the loss equals the run without a curriculum, draw for draw (same seed)."""
-    from legofmt.cfm.flow_map import one_step_euler_loss
+    from legofmt.cfm.flow_map import psd_loss
 
     plain = _fit(LEGOLtngVelocity(_step_cond_config()))
-    cur = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_unlock=0.5)))
+    cur = _fit(LEGOLtngVelocity(_step_cond_config(psd_unlock=0.5)))
     cur.load_state_dict(plain.state_dict())
     ds = _fake_batch(B=64)
     base, pid = plain.gen_base_wrapper(ds), plain.convert_pdgids(ds.f.pdgids)
@@ -306,7 +388,7 @@ def test_unlocked_curriculum_is_the_plain_ladder() -> None:
     for model, f in ((plain, 0.0), (cur, 0.75), (cur, 0.0)):
         torch.manual_seed(0)
         with _at_fraction(f):
-            losses.append(one_step_euler_loss(model, base, ds, pid))
+            losses.append(psd_loss(model, base, ds, pid))
     assert torch.equal(losses[0], losses[1])
     assert not torch.equal(losses[0], losses[2])   # the flag acts
 
@@ -315,7 +397,7 @@ def test_curriculum_logs_the_top_rung() -> None:
     """A curriculum run logs ``flow_map/top_rung``, the largest step's rung it draws (the proof the flag is active);
     a run without one logs nothing new."""
     for u, expected in ((0.5, 3.0), (0.0, None)):
-        model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_unlock=u)))
+        model = _fit(LEGOLtngVelocity(_step_cond_config(psd_unlock=u)))
         seen = {}
         with _at_fraction(0.0), patch.object(model, "_log_step", seen.update):
             model._step(_fake_batch(), 0)
@@ -323,7 +405,7 @@ def test_curriculum_logs_the_top_rung() -> None:
         assert (top is None) if expected is None else (float(top) == expected), f"u={u}: logged {top}"
 
 
-# ---- the flow map in the velocity loss's forward (one_step_euler_frac) ----------------------------------------------
+# ---- the flow map in the velocity loss's forward (psd_frac) ----------------------------------------------
 
 def _forward_log(model) -> list[tuple[bool, int, set]]:
     """Records every field call as (with gradient, events, the events told a step d > 0); returns the live list."""
@@ -338,19 +420,19 @@ def _forward_log(model) -> list[tuple[bool, int, set]]:
     return calls
 
 
-def test_one_step_euler_frac_resolves_and_is_checked() -> None:
-    assert LEGOLtngVelocity(_step_cond_config(one_step_euler_frac=0.25)).rc.one_step_euler_frac == 0.25
-    for bad in ({"one_step_euler_frac": 1.0}, {"one_step_euler_frac": -0.1},
-                {"one_step_euler_frac": 0.25, "one_step_euler_every": 2}):
-        with pytest.raises(ValueError, match="one_step_euler_frac"):
+def test_psd_frac_resolves_and_is_checked() -> None:
+    assert LEGOLtngVelocity(_step_cond_config(psd_frac=0.25)).rc.psd_frac == 0.25
+    for bad in ({"psd_frac": 1.0}, {"psd_frac": -0.1},
+                {"psd_frac": 0.25, "psd_every": 2}):
+        with pytest.raises(ValueError, match="psd_frac"):
             LEGOLtngVelocity(_step_cond_config(**bad))
 
 
 def test_joint_step_is_one_forward_after_the_teacher_on_a_quarter() -> None:
-    """With ``one_step_euler_frac`` 0.25 a training step calls the field three times: the teacher's two half steps on
+    """With ``psd_frac`` 0.25 a training step calls the field three times: the teacher's two half steps on
     a quarter of the events, without gradient, then one forward on every event, in which that quarter is told its
-    step d > 0 and the rest d = 0."""
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_frac=0.25)))
+    step d > 0 and the rest d = 0 (every event on the smallest rung, anchored by two half steps)."""
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_frac=0.25, **_HALF_STEP_ANCHOR)))
     calls = _forward_log(model)
     model._step(_fake_batch(B=16), 0)
     assert [(grad, n) for grad, n, _ in calls] == [(False, 4), (False, 4), (True, 16)]
@@ -360,7 +442,7 @@ def test_joint_step_is_one_forward_after_the_teacher_on_a_quarter() -> None:
 def test_joint_step_splits_the_events_between_the_two_losses() -> None:
     """The events told a step are exactly the ones left out of the velocity cells, and they are drawn at random (not
     the first rows of a length-sorted batch)."""
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_frac=0.25)))
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_frac=0.25)))
     calls, velocity_rows, orig = _forward_log(model), [], model.reduce_loss
 
     def reduce(sq, ds, sq_lat=None):
@@ -382,7 +464,7 @@ def test_joint_step_splits_the_events_between_the_two_losses() -> None:
 def test_joint_step_leaves_validation_as_it_was() -> None:
     """Validation keeps both losses on every event (the velocity forward, the teacher, the prediction), so its
     losses compare with runs without the option."""
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_frac=0.25)), train=False)
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_frac=0.25, **_HALF_STEP_ANCHOR)), train=False)
     calls = _forward_log(model)
     with torch.no_grad():
         model._step(_fake_batch(B=16), 0)
@@ -394,28 +476,36 @@ def test_joint_step_leaves_validation_as_it_was() -> None:
 def test_joint_step_gives_every_param_a_grad(learned_loss_weights) -> None:
     """DDP with ``find_unused_parameters=False`` needs a gradient on every parameter in the joint step too."""
     extra = {"learned_loss_weights": True} if learned_loss_weights else {}
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_frac=0.25, **extra)))
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_frac=0.25, **extra)))
     model._step(_fake_batch(B=16), 0).backward()
     missing = [n for n, p in model.named_parameters() if p.grad is None]
     assert not missing, f"params without grad: {missing}"
 
 
-def test_one_step_euler_requires_step_cond() -> None:
+def test_old_one_step_euler_keys_load_as_psd() -> None:
+    """Configs from before 2026-12 name the keys ``one_step_euler_*`` and count the rungs (``sections``): they load
+    with the same meaning."""
+    rc = LEGOLtngVelocity(_tiny_config({"step_cond": True}, one_step_euler_fac=0.5, one_step_euler_sections=4,
+                                       one_step_euler_frac=0.25)).rc
+    assert (rc.psd_fac, rc.psd_long_n_steps, rc.psd_short_n_steps, rc.psd_frac) == (0.5, 1, 8, 0.25)
+
+
+def test_psd_requires_step_cond() -> None:
     with pytest.raises(ValueError, match="step_cond"):
-        LEGOLtngVelocity(_tiny_config(one_step_euler_fac=1.0))
+        LEGOLtngVelocity(_tiny_config(psd_fac=1.0))
 
 
 def test_trained_checkpoint_without_step_cond_loads() -> None:
     """The ``step_cond`` check is a requirement of training only: the ``rp_fm_v*`` checkpoints carry a non-zero
-    ``one_step_euler_fac`` without ``step_cond`` and must still load for inference."""
-    cfg = _tiny_config(one_step_euler_fac=1.0)
+    ``psd_fac`` without ``step_cond`` and must still load for inference."""
+    cfg = _tiny_config(psd_fac=1.0)
     cfg["state_dict"] = LEGOLtngVelocity(_tiny_config()).model.vf.state_dict()
     LEGOLtngVelocity(cfg)
 
 
-def test_one_step_euler_every_gates_the_term() -> None:
-    """With ``one_step_euler_every`` 2, an odd ``global_step`` skips the flow-map term and its three field calls."""
-    model = _fit(LEGOLtngVelocity(_step_cond_config(one_step_euler_every=2)))
+def test_psd_every_gates_the_term() -> None:
+    """With ``psd_every`` 2, an odd ``global_step`` skips the flow-map term and its three field calls."""
+    model = _fit(LEGOLtngVelocity(_step_cond_config(psd_every=2, **_HALF_STEP_ANCHOR)))
     seen = []
     orig = model.model.vf.forward
     model.model.vf.forward = lambda *a, _o=orig, **k: (seen.append(1), _o(*a, **k))[1]
@@ -432,11 +522,11 @@ def test_one_step_euler_every_gates_the_term() -> None:
 @pytest.mark.parametrize("learned_loss_weights", [False, True], ids=["step_gain", "lv_flow"])
 @pytest.mark.parametrize("gs", [0, 1])
 def test_every_param_gets_grad_even_when_flow_map_is_gated_off(gs, learned_loss_weights) -> None:
-    """``step_gain`` is in the graph only when the field is given a ``d``. With ``one_step_euler_every`` > 1 the
+    """``step_gain`` is in the graph only when the field is given a ``d``. With ``psd_every`` > 1 the
     flow-map term is skipped on some steps, so the velocity loss must pass ``d = 0`` itself: otherwise ``step_gain``
     has no gradient on those steps and plain ``ddp`` (``find_unused_parameters=False``) raises. The same holds for
     ``lv_flow``: its ``fac * lv_flow`` term must be in the loss on every step."""
-    cfg = _step_cond_config(one_step_euler_every=2, **({"learned_loss_weights": True} if learned_loss_weights else {}))
+    cfg = _step_cond_config(psd_every=2, **({"learned_loss_weights": True} if learned_loss_weights else {}))
     model = _fit(LEGOLtngVelocity(cfg))
     with patch.object(LEGOLtngVelocity, "global_step", gs):
         model._step(_fake_batch(), 0).backward()
@@ -473,7 +563,7 @@ def test_flow_map_under_learned_loss_weights() -> None:
 
     # exp(lv_flow) must track E[L_fm]: drive it with a constant flow-map loss
     const = 0.05
-    with patch("legofmt.main.train_step.one_step_euler_loss", lambda *a, **k: torch.tensor(const)):
+    with patch("legofmt.main.train_step.psd_loss", lambda *a, **k: torch.tensor(const)):
         opt = torch.optim.Adam([model.lv_flow], lr=0.1)
         for _ in range(400):
             opt.zero_grad()
@@ -648,7 +738,7 @@ def test_uncert_runs_on_the_time_independent_path() -> None:
 def test_max_loss_weight_flow_is_its_own_floor() -> None:
     """A learned loss weight settles at ``lv = log(L)``, and the flow-map loss runs three decades below the velocity
     cells, so ``max_loss_weight_flow`` gives ``lv_flow`` a floor of its own."""
-    m = LEGOLtngVelocity(_tiny_config({"step_cond": True}, learned_loss_weights=True, one_step_euler_fac=1.0,
+    m = LEGOLtngVelocity(_tiny_config({"step_cond": True}, learned_loss_weights=True, psd_fac=1.0,
                                       max_loss_weight_flow=-10.0))
     assert m.rc.max_loss_weight == -6.0 and m.rc.max_loss_weight_flow == -10.0
     _fit(m)

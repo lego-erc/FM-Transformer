@@ -121,7 +121,7 @@ def test_packed_and_per_token_conditions_agree() -> None:
 
 @pytest.mark.parametrize("flow_map", [False, True])
 def test_training_step_reaches_the_latent_token(flow_map: bool) -> None:
-    m = _model(train=True, step_cond=flow_map, **({"one_step_euler_fac": 0.5} if flow_map else {}))
+    m = _model(train=True, step_cond=flow_map, **({"psd_fac": 0.5} if flow_map else {}))
     loss = m._step(_batch(), 0)
     assert torch.isfinite(loss)
     loss.backward()

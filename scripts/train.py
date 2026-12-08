@@ -152,7 +152,9 @@ if resume_from:
             getattr(model, k).data.copy_(v)
 
 if compile_mode == "model":  # fm: the ProjectModel as CUDA graphs (one launch per call); mult: the trunk
-    model.model = torch.compile(model.model, dynamic=False, mode="reduce-overhead" if train_model == "fm" else None)
+    # ROCm: compiled without graphs (HIP graph replay segfaults in libamdhip64, ROCm 7.2 / torch 2.12)
+    model.model = torch.compile(model.model, dynamic=False,
+                                mode="reduce-overhead" if train_model == "fm" and not torch.version.hip else None)
     if train_model == "fm":  # the base draw: fused kernels instead of ~100 small eager ones
         model._draw_prior = torch.compile(model._draw_prior)
 

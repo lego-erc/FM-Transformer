@@ -37,6 +37,7 @@ from legofmt.base.edep_whiten import whiten_edep
 from legofmt.base.nn import BaseHead
 from legofmt.base.nn_fit import fit_head, head_nll
 from legofmt.base.ot_coupling import ot_couple
+from legofmt.data.load.packed import event_heads
 from legofmt.data.struct import DataStruct, cond_dim, cond_scalars
 from legofmt.geometry.geom_trafos import cuboid_chord
 from legofmt.geometry.material import x0_gcm2
@@ -278,11 +279,15 @@ def _count_per_class(cls: Tensor, valid: Tensor, n_cls: int) -> Tensor:
 
 
 def _forward_cont(lego: BaseDist, dev) -> Tensor:
-    """Returns the head's ``cont`` inputs (n, 3) of every forward training event, one unshuffled pass on ``dev``."""
-    cont = []
+    """Returns the head's ``cont`` inputs (n, 3) of every forward training event, one unshuffled pass on ``dev``.
+
+    ``cont`` reads only an event's prefix and incoming token, so the events are cut to those (``event_heads``) instead
+    of padded to their outgoing tokens: 2**17 events padded to 1651 tokens (problem 4) took 15 GB per loader worker.
+    """
+    heads, cont = event_heads(lego._train_ds), []
     with torch.no_grad():
-        for b in lego._make_loader(lego._train_ds, shuffle=False, bs=2**17):
-            b = b.to(dev)
+        for idx in torch.arange(len(heads)).split(2**17):
+            b = heads[idx].to(dev)
             cont.append(lego._head_inputs(b)[0][b.m.fwd])
     return torch.cat(cont)
 

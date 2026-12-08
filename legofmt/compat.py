@@ -262,6 +262,22 @@ def migrate_loss_weight_keys(model_conf: dict) -> dict:
     return model_conf
 
 
+# The flow map's self-distillation keys were ``one_step_euler_*`` before 2026-12, and its ladder depth the number of
+# rungs ``sections`` (d = 1, ..., 2**-(sections - 1)) where it is now the shortest rung's step count.
+_PSD_KEYS = {"one_step_euler_fac": "psd_fac", "one_step_euler_every": "psd_every",
+             "one_step_euler_unlock": "psd_unlock", "one_step_euler_frac": "psd_frac"}
+
+
+def migrate_psd_keys(model_conf: dict) -> dict:
+    """Renames an older ``model_conf``'s ``one_step_euler_*`` keys to their ``psd_*`` names, in place, and returns it."""
+    for old, new in _PSD_KEYS.items():
+        if old in model_conf:
+            model_conf.setdefault(new, model_conf.pop(old))
+    if "one_step_euler_sections" in model_conf:
+        model_conf.setdefault("psd_short_n_steps", 2 ** (model_conf.pop("one_step_euler_sections") - 1))
+    return model_conf
+
+
 def edep_margin_keys(conf: dict) -> tuple:
     """Returns ``conf``'s ``(edep_margin, edep_margin_species)``, also read under their older names ``edep_wall*``.
 

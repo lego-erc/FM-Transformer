@@ -1,7 +1,7 @@
 """Reflow targets keep the prefix tokens' direction filler, in ``LEGOLtng`` and in ``LEGOLtngDirect``.
 
 The E_dep token is generated (``mask == 1``), but its direction channels hold the ``(1, 1, 1)`` filler. A teacher
-that transports them gives that token an off-manifold target (``loss/one_step_euler`` spikes of ~430).
+that transports them gives that token an off-manifold target (``loss/psd`` spikes of ~430, then logged as ``loss/one_step_euler``).
 """
 
 from __future__ import annotations

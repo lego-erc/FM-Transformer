@@ -14,8 +14,8 @@ total      sum_c (exp(-lv_c) L_c + lv_c)                   learned_loss_weights 
            sum_c L_c                                       otherwise
 flow map   + fac (lv_f + every exp(-lv_f) L_fm)            where global_step % every == 0: L_fm is evaluated
            + fac lv_f                                      on the other steps
-                                                           fac = one_step_euler_fac, every = one_step_euler_every
-joint      one_step_euler_frac = q > 0 (every = 1): a random share q of the events takes L_fm instead of the cells, in
+                                                           fac = psd_fac, every = psd_every
+joint      psd_frac = q > 0 (every = 1): a random share q of the events takes L_fm instead of the cells, in
            the same forward (Frans et al.); the teacher runs on those events alone (``_joint_step``)
 ```
 
@@ -37,7 +37,7 @@ from legofmt.data.load.loader import smallest_bucket
 from legofmt.data.struct import DataStruct, _F
 from legofmt.numerics import held, masked_mean
 
-from legofmt.cfm.flow_map import ladder_error, ladder_targets, one_step_euler_loss, top_rung
+from legofmt.cfm.flow_map import ladder_error, ladder_targets, psd_loss, top_rung
 from legofmt.cfm.state import State, no_latent, state_field
 from legofmt.main.val_metrics import UNSYNCED_PREFIXES
 
@@ -131,7 +131,7 @@ class TrainStep:
             path = self.ps.sample(base, ds_t.f.model_in, t)
             z_t, dz = (None, None) if z is None else latent_path(*z, path.t)
 
-        if self.training and self.rc.one_step_euler_frac > 0:
+        if self.training and self.rc.psd_frac > 0:
             return self._joint_step(model, path, base, ds_t, pdgid_idx, z, z_t, dz)
         v, v_z = self._velocity(model, path, ds_t, pdgid_idx, z_t)
         sq_lat = None if z is None else (v_z - dz) ** 2
@@ -198,7 +198,7 @@ class TrainStep:
         return total, (self._loss_logs(cells) if self.training else {})
 
     def _joint_step(self, model, path, base: Tensor, ds_t: DataStruct, pdgid_idx: Tensor, z, z_t, dz) -> Tensor:
-        """Computes a training batch's loss with the flow map in the velocity loss's forward (``one_step_euler_frac``).
+        """Computes a training batch's loss with the flow map in the velocity loss's forward (``psd_frac``).
 
         ```
         rows      a random share q of the events: they take L_fm, the others the velocity cells
@@ -210,7 +210,7 @@ class TrainStep:
         Arguments as ``_step`` has them: the field, the path sample, x_0, the batch, the species indices, the latent's
         ``(z_0, z_1)``, its ``z_t`` and velocity ``dz`` (None without a latent).
         """
-        q    = max(1, round(self.rc.one_step_euler_frac * len(ds_t)))
+        q    = max(1, round(self.rc.psd_frac * len(ds_t)))
         perm = torch.randperm(len(ds_t), device=base.device)
         rows, vel = perm[:q], perm[q:]
         s0, t0, d, tgt = ladder_targets(self, base[rows], ds_t[rows], pdgid_idx[rows], self.model,
@@ -226,7 +226,7 @@ class TrainStep:
         sq_lat = None if z is None else ((v.z - dz) ** 2)[vel]
         loss, logs = self.reduce_loss((v.x - path.dx_t) ** 2, velocity_rows, sq_lat)
         self._log_step(logs)
-        l_fm = ladder_error(State(v.x[rows], v.z[rows]), tgt, ds_t[rows], latent=z is not None)
+        l_fm = ladder_error(self, State(v.x[rows], v.z[rows]), tgt, ds_t[rows], latent=z is not None)
         return self._flow_map_loss(loss, base, ds_t, pdgid_idx, model, z=z, l_fm=l_fm)
 
     def _flow_map_loss(self, loss: Tensor, base: Tensor, ds_t: DataStruct, pdgid_idx: Tensor, model=None,
@@ -243,9 +243,9 @@ class TrainStep:
             l_fm:      ``L_fm`` when the step has computed it (``_joint_step``); None: computed here.
 
         Returns:
-            ``loss`` with the term added; ``loss`` itself when ``one_step_euler_fac`` is 0.
+            ``loss`` with the term added; ``loss`` itself when ``psd_fac`` is 0.
         """
-        fac, every = self.rc.one_step_euler_fac, self.rc.one_step_euler_every
+        fac, every = self.rc.psd_fac, self.rc.psd_every
         if fac <= 0:
             return loss
         lv_f = self._flow_map_lv()
@@ -255,10 +255,10 @@ class TrainStep:
             return loss
 
         if l_fm is None:
-            l_fm = one_step_euler_loss(self, base, ds_t, pdgid_idx, model, z=z)
-        self._log_step({"loss/one_step_euler": l_fm,
+            l_fm = psd_loss(self, base, ds_t, pdgid_idx, model, z=z)
+        self._log_step({"loss/psd": l_fm,
                         "loss_weight/var_flow": None if lv_f is None else torch.exp(lv_f.detach()),
-                        "flow_map/top_rung": None if self.rc.one_step_euler_unlock <= 0
+                        "flow_map/top_rung": None if self.rc.psd_unlock <= 0
                                              else l_fm.new_full((), float(top_rung(self)))})   # no host-device sync
         return loss + flow_map_term(l_fm, fac, every if self.training else 1, lv_f)
 

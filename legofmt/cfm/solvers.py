@@ -299,9 +299,9 @@ class Solvers:
         if dynamic:
             dynamic_shape_attention()
         # ``reduce-overhead`` records a CUDA graph per distinct shape and keeps it: a dynamic graph uses the mode only
-        # when ``compile_buckets`` bounds the numbers of rows
+        # when ``compile_buckets`` bounds the numbers of rows. ROCm: no graphs (HIP graph replay segfaults, ROCm 7.2)
         self.model = torch.compile(self.model, dynamic=dynamic, mode="reduce-overhead"
-                                   if not dynamic or cfg.get("compile_buckets") else None)
+                                   if (not dynamic or cfg.get("compile_buckets")) and not torch.version.hip else None)
         len_b = resolve_len_buckets(cfg.get("len_buckets", "auto"), self.rc.max_seq_l)
         if len_b is not None and not dynamic:   # room for a static graph per (length bucket, compile bucket)
             torch._dynamo.config.recompile_limit += len(len_b) * max(1, len(cfg.get("compile_buckets") or ()))

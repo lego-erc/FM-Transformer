@@ -238,7 +238,7 @@ class CFMTrafo_x(LegacyField):
         w   = torch.cat((self.cond_w_mask[:, 1], self.cond_w_types[:, 1], self.cond_w_pdgids[:, 1]))
         b   = torch.cat((self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids))
         out = (h @ w.transpose(0, 1).flatten(1)).unflatten(-1, (-1, self.in_dim))
-        out = torch.einsum("blki,blk->bli", out, oh) + oh @ b
+        out = (out * oh.unsqueeze(-1)).sum(-2) + oh @ b        # an einsum's backward: a batched GEMM of inner size 1, 2x slower
         return (mask == 1).unsqueeze(-1) * out / 3
 
     def _time_emb(self, t: Tensor, d: Tensor | None) -> Tensor:

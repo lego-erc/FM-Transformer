@@ -5,6 +5,7 @@
     EventView          some of a dataset's events, by index: the train / validation split, ``without``
     without            the view without the pass-through events, the absorbed events or both
                        (``model_conf.exclude_passthrough``, ``model_conf.exclude_absorbed``)
+    event_heads        every event cut to its prefix and incoming tokens, without padding it
     is_packed          whether a loaded object is a packed dataset
 
 Everything in a padded ``(f, m, am)`` but its particle tokens follows from a few numbers per event and two template
@@ -34,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from legofmt.data.struct import DataStruct, cond_channels, cond_slot, loss_mask
+from legofmt.data.struct import DataStruct, cond_channels, cond_slot, loss_mask, n_prefix
 from legofmt.legacy.dataset import PaddedData, token_names
 
 PACKED_FORMAT = "lego-packed"
@@ -284,6 +285,19 @@ def without(ds, passthrough: bool = False, absorbed: bool = False) -> EventView:
     if absorbed:
         keep &= ds.n_out > 0
     return EventView(ds, keep.nonzero(as_tuple=True)[0])
+
+
+def event_heads(ds) -> DataStruct:
+    """Returns every event of ``ds`` cut to its prefix and incoming tokens, ``(N, n_prefix + 1)``: the batch of all
+    its events trimmed to them, without padding an event to its outgoing tokens. For an ``EventView``, of its events.
+    """
+    if isinstance(ds, EventView):
+        return event_heads(ds.ds)[ds.idx]
+    if not isinstance(ds, PackedData):
+        return ds.trim(n_prefix() + 1)   # a padded dataset (legacy) holds them already
+    f, _, _, *edep_layers = ds._prefix_and_incoming()
+    am = torch.ones(f.shape[:2], dtype=torch.bool)
+    return DataStruct(f, loss_mask(am, ds.n_prefix), am, *edep_layers)
 
 
 def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu", shard=None, **cut_args) -> PackedData:
