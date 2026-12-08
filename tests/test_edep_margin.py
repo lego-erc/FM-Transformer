@@ -1,8 +1,9 @@
 """``model_conf.edep_margin``: the E_dep token as the log-odds of the deposited fraction of a cap per incoming species.
 
 ```
-cap = e_in + margin(species)        z    = logit(edep / cap) = log(edep) - log(cap - edep)
-u   = (z - z_lo) / (z_hi - z_lo)    z_lo = log(e_min / cap),   z_hi = log(cap / 1e-3 MeV),   e_min = edep_log_min
+cap  = e_in + margin(species)        z    = logit(edep / pole) = log(edep) - log(pole - edep)
+pole = cap (1 + 1 / odds)            z_lo = logit(e_min / pole),   z_hi = logit(cap / pole) = log(odds)
+u    = (z - z_lo) / (z_hi - z_lo)    e_min = edep_log_min,   odds = edep_cap_odds
 ```
 
 This is the margin scale (``DataPrep.norm_edep_margin``). A small deposit keeps a log scale (z ~ log(edep / cap)).
@@ -27,8 +28,9 @@ from legofmt.config import resolve_legoltng_config
 from test_helpers import MANIFOLD, _fake_batch, _fill_edep, _gun_cond, _save_flow_ckpt, _save_mult_ckpt, _tiny_config
 
 
-def _prep(margin: bool = True, **model_conf) -> DataPrep:
-    return DataPrep(_tiny_config(edep_log_min=1e-6, edep_margin=margin, max_energy=2000.0, **model_conf)["config"])
+def _prep(margin: bool = True, edep_cap_odds: float | None = 1000.0, **model_conf) -> DataPrep:
+    return DataPrep(_tiny_config(edep_log_min=1e-6, edep_margin=margin, max_energy=2000.0, edep_cap_odds=edep_cap_odds,
+                                 **model_conf)["config"])
 
 
 @pytest.fixture
@@ -69,7 +71,28 @@ def test_zero_is_zero_and_the_cap_is_the_edge() -> None:
     u = dp.norm_edep_margin(torch.tensor([0.0, 1000.0, 1300.0]), e_in, pid)
     assert u[0] == 0 and u[1] == 1 and u[2] == 1                     # no deposit stays 0; >= cap -> the edge u = 1
     E = dp.denorm_edep_margin(torch.tensor([-0.1, 1.0, 1.7]), e_in, pid)
-    assert E[0] == 0 and (E[1:] <= 1000.0).all() and (E[1:] > 999.99).all()
+    assert E[0] == 0 and (E[1:] == 1000.0).all()                     # the edge is the cap itself: a full absorption
+
+
+def test_the_scale_starts_at_e_min() -> None:
+    dp = _prep()
+    e_in, pid = torch.full((2,), 1000.0, dtype=torch.float64), torch.full((2,), 11.0)
+    assert dp.norm_edep_margin(torch.tensor([1e-6, 0.9e-6], dtype=torch.float64), e_in, pid).abs().max() < 1e-12
+    torch.testing.assert_close(dp.denorm_edep_margin(torch.tensor([1e-12], dtype=torch.float64), e_in[:1], pid[:1]),
+                               torch.tensor([1e-6], dtype=torch.float64), rtol=1e-9, atol=0)
+
+
+def test_a_checkpoint_without_the_odds_keeps_the_1kev_end() -> None:
+    """Before ``edep_cap_odds`` the logit's pole sat at the cap and ``u = 1`` decoded to 1e-3 MeV below it. Such a
+    checkpoint must keep its tokens bit for bit."""
+    dp = _prep(edep_cap_odds=None)
+    e_in, pid = torch.full((4,), 1000.0, dtype=torch.float64), torch.full((4,), 11.0)
+    E = torch.tensor([1e-3, 3.0, 980.0, 999.9999], dtype=torch.float64)
+    z_lo, z_hi = torch.log(1e-6 / e_in), torch.log(e_in / 1e-3)
+    old = ((torch.logit(E / e_in) - z_lo) / (z_hi - z_lo)).clamp(0.0, 1.0)
+    assert torch.equal(dp.norm_edep_margin(E, e_in, pid), old)
+    torch.testing.assert_close(dp.denorm_edep_margin(torch.ones(1, dtype=torch.float64), e_in[:1], pid[:1]),
+                               torch.tensor([1000.0**2 / (1000.0 + 1e-3)], dtype=torch.float64), rtol=1e-12, atol=0)
 
 
 def test_the_contained_peak_is_wide_in_the_new_channel() -> None:

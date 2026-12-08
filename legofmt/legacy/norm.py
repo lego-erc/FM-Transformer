@@ -6,6 +6,8 @@ still run.
                        ``model_conf.edep_excess_mev`` (the training data's own largest excess)
     hand-set excess    the layer-scale token's cap at ``E_in + excess(species)`` (``generate._clamp_edep``) for
                        such a checkpoint
+    pole at the cap    the margin token's logit diverging at the cap, ``u = 1`` 1e-3 MeV below it: a checkpoint
+                       without ``model_conf.edep_cap_odds``
     log outgoing       ``e = 1 - log(e_out / cutoff) / log(e_in / cutoff)``: the outgoing energy of a model without
                        ``model_conf.out_margin``, and what every dataset from before stores
 """
@@ -31,6 +33,16 @@ def norm_edep_linear(edep: Tensor, max_energy: float) -> Tensor:
 def denorm_edep_linear(u: Tensor, max_energy: float) -> Tensor:
     """Inverts ``norm_edep_linear``; every non-positive input (the ``overflow_delta`` sentinel) decodes to zero."""
     return u.clamp_min(0.0) * max_energy
+
+
+def margin_logit_pole_at_cap(cap: Tensor, e_min: float) -> tuple[Tensor, Tensor, Tensor]:
+    """Returns the margin token's ``(pole, z_lo, z_hi)`` of a checkpoint without ``model_conf.edep_cap_odds``.
+
+    ```
+    pole = cap,   z_lo = log(e_min / cap),   z_hi = log(cap / 1e-3 MeV)      u = 1 at 1e-3 MeV below the cap
+    ```
+    """
+    return cap, torch.log(e_min / cap), torch.log(cap / 1e-3)
 
 
 def norm_out_energy_log(e_out: Tensor, e_in: Tensor, cutoff: float) -> Tensor:

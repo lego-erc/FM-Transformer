@@ -223,7 +223,7 @@ def test_generated_energies_decode_between_the_scale_ends(tmp_path) -> None:
     out = gen.gen_model_w_g4_args(64, torch.tensor([[0.0, 0.0, -1.0]]), torch.tensor([[0.0, 0.0, 1.0]]),
                                   torch.tensor([150.0]), torch.tensor([1.0]), torch.tensor([1.0]), torch.tensor([22]))
     o = out["per_particle"]["Outgoing"]
-    pid = o[..., -1]
+    pid = gen.pdgids_of(o[..., -1]).to(o)   # the species channel holds vocabulary indices
     E = gen.dp.denorm_out_energy(o[..., 0], torch.full_like(pid[:, :1], 150.0), torch.full_like(pid[:, :1], 22.0), pid)
     cap = 150.0 + 5.0 * (pid == 211)
     real = pid != 0

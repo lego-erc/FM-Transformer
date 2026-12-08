@@ -70,6 +70,7 @@ config:
     edep_log_min: 1.0e-6     # the floor [MeV] of E_dep's log scale
     edep_margin: true        # the margin token: E_dep as the log-odds of the deposited fraction of E_in + margin,
                              # for every incoming species (edep_margin_species: only for these)
+    edep_cap_odds: 1000      # the margin token's u = 1 is the cap; the logit diverges cap / 1000 beyond it
     out_margin: true         # the outgoing energy on the margin scale of E_in + margin(pid_in, pid_out); needs a
                              # dataset that stores the outgoing energy in MeV (scripts/gen_data.py)
     exclude_absorbed: true   # an event without an outgoing particle: not trained on, generated as E_dep = E_in;
