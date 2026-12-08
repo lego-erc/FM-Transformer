@@ -37,8 +37,9 @@ near the cap down to about ``cap / odds``, at the price of ``log(odds)`` more ra
   The per-layer deposits, and the token of an incoming species not in ``model_conf.edep_margin_species``, take the
   layer scale.
 
-``LayerScale`` and ``MarginScale`` below are the two scales as formulas; ``DataPrep`` picks one per token and applies
-it.
+The classes below are the scales as formulas, each with ``fwd`` (onto the scale) and ``inv`` (back): ``LayerScale``,
+the margin scale's two forms ``MarginLog`` and ``MarginLogit``, ``LnOutEnergy`` (the outgoing energy as the field reads
+it) and ``EnergyZoom``. ``DataPrep`` picks one per token and applies it.
 
 Legacy (:mod:`legofmt.legacy.norm`): the linear E_dep scale, the hand-set margins, the logit's pole at the cap (no
 ``edep_cap_odds``), and the log scale of the outgoing energy, which a model without ``out_margin`` takes and every
@@ -55,67 +56,119 @@ from legofmt.compat import dataset_already_normalised, edep_margin_keys
 from legofmt.data.struct import (_F, cond_dim, cond_positions, cond_scalars, n_prefix, set_layout, species_values,
                                  vocab_index)
 from legofmt.geometry.energy_proj import EnergyProjections
-from legofmt.geometry.geom_trafos import permute_axes
+from legofmt.geometry.geom_trafos import AngleZoom, permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace
-from legofmt.legacy.norm import (HAND_SET_MARGIN_MEV, denorm_edep_linear, denorm_out_energy_log,
+from legofmt.legacy.norm import (HAND_SET_EXCESS_MEV, HAND_SET_MARGIN_MEV, denorm_edep_linear, denorm_out_energy_log,
                                  margin_logit_pole_at_cap, norm_edep_linear, norm_out_energy_log)
 from legofmt.config import build_manifold
-
-_MISSING_MEV = 1e-3   # the smallest missing energy cap - edep the margin scale resolves
 
 
 class LayerScale(NamedTuple):
     """E_dep's layer scale, held in [0, 1].
 
     ```
-    norm     u    = log(edep / e_min) / width,   width = log(max_energy / e_min)    0 below e_min, 1 from max_energy on
-    denorm   edep = e_min exp(u width)                                               0 where u <= 0
+    fwd   u    = log(edep / e_min) / width,   width = log(max_energy / e_min)    0 below e_min, 1 from max_energy on
+    inv   edep = e_min exp(u width)                                               0 where u <= 0
     ```
     """
     e_min: float
     width: float
 
-    def norm(self, edep):
+    def fwd(self, edep):
         e_min, width = self
         return (torch.log((edep / e_min).clamp(min=1.0)) / width).clamp(max=1.0)
 
-    def denorm(self, u):
+    def inv(self, u):
         e_min, width = self
         return torch.where(u > 0, e_min * torch.exp(u.clamp(0.0, 1.0) * width), 0.0)
 
 
-class MarginScale(NamedTuple):
-    """The margin scale of the E_dep token and the outgoing energy, per particle, held in [0, 1].
+class MarginLog(NamedTuple):
+    """The margin scale's log form, the outgoing energy's, per particle, held in [0, 1].
 
     ```
-    norm_log       u = log(x / cap) / -z_lo + 1                     0 at x = lo = cap exp(z_lo), 1 at cap
-    denorm_log     x = cap exp(z_lo (1 - u))
-    norm_logit     z = logit(x / pole),   u = (z - z_lo) / (z_hi - z_lo)   0 at z_lo, 1 at z_hi: the logits of lo, cap
-    denorm_logit   x = pole sigmoid(z_lo + u (z_hi - z_lo))
+    fwd   u = log(x / cap) / -z_lo + 1                     0 at x = lo = cap exp(z_lo), 1 at cap
+    inv   x = cap exp(z_lo (1 - u))
     ```
-
-    The logit form reads the first field as the logit's pole, which ``DataPrep._margin_scale`` puts beyond the cap.
     """
     cap:  Tensor
     z_lo: Tensor
-    z_hi: Tensor
 
-    def norm_log(self, x):
-        cap, z_lo, _ = self
+    def fwd(self, x):
+        cap, z_lo = self
         return (torch.log(x / cap) / (-z_lo).clamp(min=1e-6) + 1).clamp(0.0, 1.0)   # e_in at the cutoff: width 0
 
-    def denorm_log(self, u):
-        cap, z_lo, _ = self
+    def inv(self, u):
+        cap, z_lo = self
         return cap * torch.exp(z_lo * (1 - u.clamp(0.0, 1.0)))
 
-    def norm_logit(self, x):
+
+class MarginLogit(NamedTuple):
+    """The margin scale's logit form, the E_dep token's, per event, held in [0, 1].
+
+    ```
+    fwd   z = logit(x / pole),   u = (z - z_lo) / (z_hi - z_lo)      0 at z_lo, 1 at z_hi: the logits of lo and the cap
+    inv   x = pole sigmoid(z_lo + u (z_hi - z_lo))
+    ```
+    """
+    pole: Tensor
+    z_lo: Tensor
+    z_hi: Tensor
+
+    def fwd(self, x):
         pole, z_lo, z_hi = self
         z = torch.logit((x / pole).clamp(0.0, 1.0))
         return ((z - z_lo) / (z_hi - z_lo)).clamp(0.0, 1.0)
 
-    def denorm_logit(self, u):
+    def inv(self, u):
         pole, z_lo, z_hi = self
         return pole * torch.sigmoid(z_lo + u.clamp(0.0, 1.0) * (z_hi - z_lo))
+
+
+class LnOutEnergy(NamedTuple):
+    """The outgoing energy channel ``e`` against ``ln(E / cutoff)``, in the field's own tensors.
+
+    ```
+    fwd   e              = 1 - ln(E / cutoff) / ln(cap / cutoff)
+    inv   ln(E / cutoff) = (1 - e) ln(cap / cutoff)
+          cap / cutoff   = exp(e_in log_range) + margin            e_in: the incoming scalar; margin in cutoffs
+    ```
+
+    ``MarginLog`` turned round (``e = 1 - u``) and in log form: ``inv`` is
+    ``ln(DataPrep.denorm_out_energy(e) / cutoff)``. It is not held to [0, 1] and keeps the dtype of ``e``, because the
+    field reads flow states between base and data, which leave [0, 1].
+    """
+    e_in:      Tensor
+    log_range: Tensor
+    margin:    Tensor
+
+    def fwd(self, ln_e):
+        e_in, log_range, margin = self
+        return 1 - ln_e / torch.log(torch.exp(e_in * log_range) + margin)
+
+    def inv(self, e):
+        e_in, log_range, margin = self
+        return (1 - e) * torch.log(torch.exp(e_in * log_range) + margin)
+
+
+class EnergyZoom(NamedTuple):
+    """The zoom of the outgoing energy ``u`` at its E_in end, ``u = 0`` (``model_conf.energy_zoom``).
+
+    ```
+    fwd   u' = zoom(pi u) / pi            zoom: ``AngleZoom``'s local zoom with theta_s = pi u_s and m = mag
+    inv   u  = zoom^-1(pi u') / pi
+    ```
+    """
+    u_s: float
+    mag: float
+
+    def fwd(self, u):
+        u_s, mag = self
+        return AngleZoom(torch.pi * u_s, 0.0, mag).fwd(torch.pi * u) / torch.pi
+
+    def inv(self, u):
+        u_s, mag = self
+        return AngleZoom(torch.pi * u_s, 0.0, mag).inv(torch.pi * u) / torch.pi
 
 
 class DataPrep:
@@ -318,7 +371,7 @@ class DataPrep:
             The energy channel, in the shape and dtype of ``e_out``.
         """
         if not self.out_margin: return norm_out_energy_log(e_out, e_in, self.pen.cutoff)   # legacy
-        return (1 - self._out_scale(e_in.double(), pid_in, pid_out).norm_log(e_out.double())).to(e_out.dtype)
+        return (1 - self._out_scale(e_in.double(), pid_in, pid_out).fwd(e_out.double())).to(e_out.dtype)
 
     def denorm_out_energy(self, e: Tensor, e_in: Tensor, pid_in: Tensor, pid_out: Tensor) -> Tensor:
         """Converts the outgoing energy from the model scale to MeV, computed in float64: ``norm_out_energy`` inverted.
@@ -330,7 +383,7 @@ class DataPrep:
             The energy [MeV], in the shape and dtype of ``e``.
         """
         if not self.out_margin: return denorm_out_energy_log(e, e_in, self.pen.cutoff)   # legacy
-        return self._out_scale(e_in.double(), pid_in, pid_out).denorm_log(1 - e.double()).to(e.dtype)
+        return self._out_scale(e_in.double(), pid_in, pid_out).inv(1 - e.double()).to(e.dtype)
 
     def out_margin_mev(self, pid_in: Tensor, pid_out: Tensor) -> Tensor:
         """Returns ``margin(pid_in, pid_out)`` [MeV] of the outgoing energy's cap (``_out_scale``), 0 without
@@ -367,14 +420,14 @@ class DataPrep:
     def norm_edep_layer(self, edep: Tensor) -> Tensor:
         """Converts E_dep from MeV to the layer scale: a deposit below ``edep_log_min`` (zero too) gives 0."""
         if not self.edep_log_min: return norm_edep_linear(edep, self.pen.max_energy)   # legacy
-        return self._layer_scale().norm(edep)
+        return self._layer_scale().fwd(edep)
 
     def denorm_edep_layer(self, u: Tensor) -> Tensor:
         """Converts E_dep from the layer scale to MeV: 0 where ``u <= 0``."""
         if not self.edep_log_min: return denorm_edep_linear(u, self.pen.max_energy)   # legacy
-        return self._layer_scale().denorm(u)
+        return self._layer_scale().inv(u)
 
-    # ---- E_dep: the margin scale (MarginScale), the token's ------------------------------------------------------
+    # ---- E_dep: the margin scale (MarginLogit), the token's ------------------------------------------------------
 
     def norm_edep_margin(self, edep: Tensor, e_in: Tensor, pid: Tensor) -> Tensor:
         """Converts the E_dep token from MeV to the margin scale, computed in float64: ``cap`` gives 1, zero gives 0.
@@ -390,7 +443,7 @@ class DataPrep:
             The token, in the shape and dtype of ``edep``.
         """
         if not self.edep_margin: return self.norm_edep_layer(edep)
-        u = self._margin_scale(e_in.double(), pid).norm_logit(edep.double()).to(edep.dtype)
+        u = self._margin_scale(e_in.double(), pid).fwd(edep.double()).to(edep.dtype)
         return torch.where(self.edep_margin_mask(pid), u, self.norm_edep_layer(edep))
 
     def denorm_edep_margin(self, u: Tensor, e_in: Tensor, pid: Tensor) -> Tensor:
@@ -408,8 +461,32 @@ class DataPrep:
             The deposit [MeV], in the shape and dtype of ``u``.
         """
         if not self.edep_margin: return self.denorm_edep_layer(u)
-        edep = torch.where(u > 0, self._margin_scale(e_in.double(), pid).denorm_logit(u.double()), 0.0).to(u.dtype)
+        edep = torch.where(u > 0, self._margin_scale(e_in.double(), pid).inv(u.double()), 0.0).to(u.dtype)
         return torch.where(self.edep_margin_mask(pid), edep, self.denorm_edep_layer(u))
+
+    def edep_margin_to_layer(self, u: Tensor, e_in: Tensor, pid: Tensor) -> Tensor:
+        """Returns the E_dep token on the layer scale: a token on the margin scale (``edep_margin``) re-encoded.
+
+        The arguments are ``denorm_edep_margin``'s.
+        """
+        if not self.edep_margin: return u
+        return self.norm_edep_layer(self.denorm_edep_margin(u.double(), e_in.double(), pid)).to(u.dtype)
+
+    def clamp_edep(self, edep: Tensor, e_in: Tensor, pid_in: Tensor) -> Tensor:
+        """Caps the E_dep token at ``norm_edep_layer(E_in + excess(species))``, out of place.
+
+        Only a token on the layer scale is capped; a margin token is capped by its scale. The excess is the training
+        data's largest ``edep - e_in`` per incoming species (``model_conf.edep_excess_mev``); a checkpoint from before
+        that key takes the hand-set ``legacy.norm.HAND_SET_EXCESS_MEV``. A species without an excess stays uncapped.
+        Out of place, so that the density design can differentiate through it.
+
+        ``edep`` is (B,), the generated E_dep token; ``e_in`` [MeV] and ``pid_in`` are (B,), the incoming energy and
+        pdgid.
+        """
+        excess, known = species_values(self.edep_excess_mev or HAND_SET_EXCESS_MEV, pid_in, e_in)   # legacy
+        capped = known & ~self.edep_margin_mask(pid_in)
+        cap    = self.norm_edep_layer(e_in + excess).to(edep)
+        return torch.where(capped, torch.minimum(edep, cap), edep)
 
     def edep_margin_mask(self, pid: Tensor) -> Tensor:
         """Returns where the E_dep token is on the margin scale, by the incoming pdgid ``pid``.
@@ -455,7 +532,7 @@ class DataPrep:
         e_min = self.edep_log_min
         return LayerScale(e_min, torch.log(torch.tensor(self.pen.max_energy / e_min)).item())
 
-    def _margin_scale(self, e_in: Tensor, pid: Tensor) -> MarginScale:
+    def _margin_scale(self, e_in: Tensor, pid: Tensor) -> MarginLogit:
         """Returns each event's margin scale.
 
         ```
@@ -469,17 +546,16 @@ class DataPrep:
         mev, known = species_values(margins, pid, e_in)
         cap   = e_in + torch.where(known, mev, max(margins.values()))
         e_min = self.edep_log_min or 1e-6
-        if not self.edep_cap_odds: return MarginScale(*margin_logit_pole_at_cap(cap, e_min))   # legacy
+        if not self.edep_cap_odds: return MarginLogit(*margin_logit_pole_at_cap(cap, e_min))   # legacy
         pole = cap * (1 + 1 / self.edep_cap_odds)
-        return MarginScale(pole, torch.logit(e_min / pole), torch.logit(cap / pole))
+        return MarginLogit(pole, torch.logit(e_min / pole), torch.logit(cap / pole))
 
-    def _out_scale(self, e_in: Tensor, pid_in: Tensor, pid_out: Tensor) -> MarginScale:
+    def _out_scale(self, e_in: Tensor, pid_in: Tensor, pid_out: Tensor) -> MarginLog:
         """Returns each outgoing particle's margin scale.
 
         ```
         cap  = e_in + margin(pid_in, pid_out)
         z_lo = log(cutoff / cap)
-        z_hi = log(cap / 1e-3 MeV)
         ```
 
         ``margin`` is ``out_excess_mev[pid_in][pid_out]``, 0 for a pair of one species. A pair the table does not hold
@@ -491,7 +567,7 @@ class DataPrep:
         j, known_out = vocab_index(vout, pid_out)
         margin = margins[torch.where(known_in, i, len(vin)), torch.where(known_out, j, len(vout))]
         cap = e_in + torch.where(pid_in == pid_out, 0.0, margin)
-        return MarginScale(cap, torch.log(self.pen.cutoff / cap), torch.log(cap / _MISSING_MEV))
+        return MarginLog(cap, torch.log(self.pen.cutoff / cap))
 
 
 # ---- plumbing --------------------------------------------------------------------------------------------------------

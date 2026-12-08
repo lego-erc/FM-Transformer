@@ -18,8 +18,8 @@ tokens    [prefix, incoming, slot_1 .. slot_max_particles], the prefix being the
 flow      LEGOLtng.forward flows the base to the outgoing particles and E_dep; pass-through events skip it, and with
           model_conf.exclude_absorbed so do absorbed events (no outgoing particle)
 output    the species stay vocabulary indices (pdgids_of: the PDG ids); the E_dep token capped at
-          norm_edep_layer(E_in + excess(species))
-          (_clamp_edep); an absorbed event's E_dep = E_in, + 2 m_e for an e+ (absorbed_deposit); an exit point just
+          norm_edep_layer(E_in + excess(species)) (DataPrep.clamp_edep);
+          an absorbed event's E_dep = E_in, + 2 m_e for an e+ (absorbed_deposit); an exit point just
           across an edge from the face its momentum leaves through mirrored onto that face (CubeTrace.exit_across_edge);
           with model_conf.edep_ae the E_dep layers [MeV], left in self.edep_layers
 ```
@@ -45,7 +45,6 @@ from legofmt.data.struct import (_F, _M, cond_dim, cond_positions, loss_mask, se
 from legofmt.geometry.geom_trafos import permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
-from legofmt.legacy.norm import HAND_SET_EXCESS_MEV
 from legofmt.main.modules import LEGOLtng
 from legofmt.multiplicity.model import MultModel
 from legofmt.rng import REFILL, categorical, rng_on, rng_sub
@@ -67,8 +66,8 @@ def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, ab
                 dp: DataPrep) -> None:
     """Applies the output steps (module docstring) to the flow's tokens ``sols``, in place, but the E_dep layers.
 
-    The E_dep token is capped (``_clamp_edep``), an absorbed event deposits ``absorbed_deposit``, and an exit point just
-    across an edge is mirrored onto the face its momentum leaves through. The validation metrics run it too
+    The E_dep token is capped (``DataPrep.clamp_edep``), an absorbed event deposits ``absorbed_deposit``, and an exit
+    point just across an edge is mirrored onto the face its momentum leaves through. The validation metrics run it too
     (``val_metrics``, ``val_data``), so that they score the events ``GenerateOut`` makes.
 
     Args:
@@ -79,26 +78,10 @@ def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, ab
         dp:       the flow's ``DataPrep``.
     """
     out = _F(sols)
-    out.edep.copy_(_clamp_edep(out.edep, e_in, pid_in, dp))
+    out.edep.copy_(dp.clamp_edep(out.edep, e_in, pid_in))
     e_absorbed = dp.norm_edep_margin(absorbed_deposit(e_in, pid_in), e_in, pid_in).to(out.edep)
     out.edep.copy_(torch.where(absorbed, e_absorbed, out.edep))   # an absorbed event deposits everything
     out.out_pos.copy_(dp.ppa.exit_across_edge(out.out_mom, out.out_pos))   # no exit point across an edge
-
-
-def _clamp_edep(edep: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, dp: DataPrep) -> torch.Tensor:
-    """Caps the E_dep token at ``norm_edep_layer(E_in + excess(species))``, out of place.
-
-    Only a token on the layer scale is capped; a margin token is capped by its scale. The excess is the training data's
-    largest ``edep - e_in`` per incoming species (``model_conf.edep_excess_mev``); a checkpoint from before that key
-    takes the hand-set ``legacy.norm.HAND_SET_EXCESS_MEV``. A species without an excess stays uncapped. Out of place, so
-    that the density design can differentiate through it.
-
-    ``edep`` is (B,), the generated E_dep token; ``e_in`` [MeV] and ``pid_in`` are (B,), the incoming energy and pdgid.
-    """
-    excess, known = species_values(dp.edep_excess_mev or HAND_SET_EXCESS_MEV, pid_in, e_in)   # legacy
-    capped = known & ~dp.edep_margin_mask(pid_in)
-    cap    = dp.norm_edep_layer(e_in + excess).to(edep)
-    return torch.where(capped, torch.minimum(edep, cap), edep)
 
 
 def fit_counts(counts: torch.Tensor, max_particles: int, refill) -> torch.Tensor:
@@ -447,8 +430,10 @@ class GenerateOut(torch.nn.Module):
         cond = self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, scalars)
         sols, _, _ = self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult)
         s = _F(sols)
+        e_in = self.dp.pen.from_scalar(s.in_mom, s.in_energy).norm(dim=-1)
         out = {
-            "per_event": {"E_dep": self._edep_on_layer_scale(s), **{k: s.cond(k) for k in self.cond_names}},
+            "per_event": {"E_dep": self.dp.edep_margin_to_layer(s.edep, e_in, self.pdgids_of(s.in_pid)),
+                          **{k: s.cond(k) for k in self.cond_names}},
             "per_particle": {"Incoming": s.in_p, "Outgoing": s.out_p},
             "per_voxel": {"E_dep": sols.new_empty(sols.shape[0], 0, 4)},
         }
@@ -548,14 +533,6 @@ class GenerateOut(torch.nn.Module):
         slots, chans = cond_positions()
         tok[:, slots, chans] = scalars
         return tok
-
-    def _edep_on_layer_scale(self, s: _F) -> torch.Tensor:
-        """Returns the E_dep token on the ``norm_edep_layer`` scale: a ``model_conf.edep_margin`` token re-encoded."""
-        if not self.dp.edep_margin:
-            return s.edep
-        e_in = self.dp.pen.from_scalar(s.in_mom, s.in_energy).norm(dim=-1)
-        edep = self.dp.denorm_edep_margin(s.edep.double(), e_in.double(), self.pdgids_of(s.in_pid))
-        return self.dp.norm_edep_layer(edep).to(s.edep.dtype)
 
     def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A, extra):
         """Builds ``cond``, (B * n, n_cond + 7), from Geant4-shaped arguments of 1 or B rows, each row ``n`` times.

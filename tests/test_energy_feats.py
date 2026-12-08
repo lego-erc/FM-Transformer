@@ -17,7 +17,7 @@ import math
 import torch
 
 from legofmt.config import resolve_legoltng_config
-from legofmt.data.write.norm import DataPrep
+from legofmt.data.write.norm import DataPrep, LnOutEnergy
 from legofmt.main.modules import LEGOLtng
 
 from test_helpers import _fake_batch, _tiny_config, _vf_kwargs
@@ -56,7 +56,8 @@ def test_the_model_sets_the_energy_scale() -> None:
 
 
 def test_the_value_is_the_energy() -> None:
-    """Tokens on the model scale (DataPrep), the branch's ln(E / cutoff) against their MeV."""
+    """Tokens on the model scale (DataPrep), the branch's ln(E / cutoff) against their MeV: ``LnOutEnergy`` on the
+    field's energy scale, and as the field reads it (a map that passes z = ln(E / cutoff) / lrange on)."""
     m = _model(out_margin=True, out_excess_mev=TABLE)
     dp = DataPrep(m.rc.config)
     e_in = 120.0
@@ -66,8 +67,14 @@ def test_the_value_is_the_energy() -> None:
     x[0, 2, 0] = dp.pen.to_scalar_e(torch.tensor(e_in))
     x[0, 3:, 0] = dp.norm_out_energy(e_out.double(), torch.tensor(e_in).double(), torch.tensor(211.0), pid_out).float()
     pdg = m.convert_pdgids(torch.cat((torch.tensor([0.0, 0.0, 211.0]), pid_out)))[None, :, None]
-    ln_e = m.model.vf._ln_energy(x, pdg)
-    torch.testing.assert_close(ln_e[0, 3:], torch.log(e_out / 10.0), rtol=1e-4, atol=1e-4)
+    vf, pid = m.model.vf, pdg[0, :, 0]
+    scale = LnOutEnergy(x[0, 2, 0], vf.energy_lrange, vf.energy_margin[pid[2], pid[3:]])
+    torch.testing.assert_close(scale.inv(x[0, 3:, 0]), torch.log(e_out / 10.0), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(scale.fwd(torch.log(e_out / 10.0)), x[0, 3:, 0], rtol=1e-4, atol=1e-4)
+    with torch.no_grad():
+        vf.energy.weight[0, 0] = 1.0
+    z = vf._energy_embed(x, pdg, torch.zeros(1, 7, dtype=torch.bool))[0, 3:, 0]
+    torch.testing.assert_close(z * vf.energy_lrange, torch.log(e_out / 10.0), rtol=1e-4, atol=1e-4)
 
 
 def test_only_outgoing_tokens_get_the_branch() -> None:

@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from legofmt.data.struct import DataStruct
-from legofmt.geometry.geom_trafos import zoom_polar
+from legofmt.geometry.geom_trafos import AngleZoom, zoom_polar
 from legofmt.main.modules import LEGOLtng
 from legofmt.config import resolve_legoltng_config
 
@@ -36,13 +36,13 @@ def _pairs(n: int = 4096) -> tuple[torch.Tensor, torch.Tensor]:
 
 def test_zoom_round_trips() -> None:
     u, v = _pairs()
-    back = zoom_polar(zoom_polar(v, u, THETA_S), u, THETA_S, inverse=True)
+    back = zoom_polar(zoom_polar(v, u, AngleZoom(THETA_S).fwd), u, AngleZoom(THETA_S).inv)
     assert (back - v).abs().max() < 1e-9
 
 
 def test_zoom_maps_the_polar_angle_and_keeps_the_azimuth() -> None:
     u, v = _pairs()
-    z = zoom_polar(v, u, THETA_S)
+    z = zoom_polar(v, u, AngleZoom(THETA_S).fwd)
     theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
     theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
     expect = math.pi * torch.log1p(theta / THETA_S) / math.log1p(math.pi / THETA_S)
@@ -50,7 +50,7 @@ def test_zoom_maps_the_polar_angle_and_keeps_the_azimuth() -> None:
     plane = torch.linalg.cross(u, v)
     assert (plane * z).sum(-1).abs().max() < 1e-9                                  # in the (u, v) plane
     assert ((torch.linalg.cross(u, z) * plane).sum(-1) >= -1e-12).all()            # on v's side of u
-    assert torch.allclose(zoom_polar(u, u, THETA_S), u)                            # the incoming direction is fixed
+    assert torch.allclose(zoom_polar(u, u, AngleZoom(THETA_S).fwd), u)                 # the incoming direction is fixed
 
 
 MAG = 20.0
@@ -58,14 +58,14 @@ MAG = 20.0
 
 def test_local_zoom_round_trips() -> None:
     u, v = _pairs()
-    back = zoom_polar(zoom_polar(v, u, THETA_S, mag=MAG), u, THETA_S, inverse=True, mag=MAG)
+    back = zoom_polar(zoom_polar(v, u, AngleZoom(THETA_S, mag=MAG).fwd), u, AngleZoom(THETA_S, mag=MAG).inv)
     assert (back - v).abs().max() < 1e-9
 
 
 def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> None:
     """theta' = c (theta + (m - 1) theta_s atan(theta / theta_s)): slope c m at 0, c far from the core, pi kept."""
     u, v = _pairs()
-    z = zoom_polar(v, u, THETA_S, mag=MAG)
+    z = zoom_polar(v, u, AngleZoom(THETA_S, mag=MAG).fwd)
     theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
     theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
     c = math.pi / (math.pi + (MAG - 1) * THETA_S * math.atan(math.pi / THETA_S))
@@ -75,7 +75,7 @@ def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> 
     wide = theta > 0.3
     assert ((theta_z[wide] - theta[wide]).abs() < (MAG - 1) * THETA_S * math.pi / 2).all()   # at most the core's shift
     pole = torch.tensor([[0.0, 0.0, -1.0]], dtype=torch.float64)
-    assert torch.allclose(zoom_polar(pole * -1, pole, THETA_S, mag=MAG), pole * -1)       # theta = pi stays pi
+    assert torch.allclose(zoom_polar(pole * -1, pole, AngleZoom(THETA_S, mag=MAG).fwd), pole * -1)  # theta = pi stays
 
 
 def test_config_resolves_the_local_zoom_key() -> None:
@@ -175,11 +175,11 @@ def test_blended_zoom_round_trips_and_keeps_the_backward_hemisphere_wide(mix) ->
     The pure log puts the whole backward hemisphere into the last 9% of theta' (theta_s 2e-3), where the flow's error
     is magnified ~4x in physical angle: backward particles of nuclear interactions were generated 2-4x too often."""
     u, v = _pairs()
-    z = zoom_polar(v, u, THETA_S, mix=mix)
+    z = zoom_polar(v, u, AngleZoom(THETA_S, mix).fwd)
     theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
     theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
     expect = mix * theta + (1 - mix) * math.pi * torch.log1p(theta / THETA_S) / math.log1p(math.pi / THETA_S)
     assert torch.allclose(theta_z, expect, atol=1e-9)
-    assert (zoom_polar(z, u, THETA_S, inverse=True, mix=mix) - v).abs().max() < 1e-9
+    assert (zoom_polar(z, u, AngleZoom(THETA_S, mix).inv) - v).abs().max() < 1e-9
     back = mix * math.pi / 2 + (1 - mix) * math.pi * math.log1p(math.pi / 2 / THETA_S) / math.log1p(math.pi / THETA_S)
     assert math.pi - back > 0.09 * math.pi + mix * 0.4

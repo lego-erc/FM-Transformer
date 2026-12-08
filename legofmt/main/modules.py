@@ -51,10 +51,10 @@ from legofmt.data.load.loader import (
     AUTO_MIN_BATCHES, LengthBucketBatchSampler, event_lengths, loader_seed, make_loader, smallest_bucket, split_val,
 )
 from legofmt.data.struct import DataStruct, _F, vocab_index, with_dirs
-from legofmt.data.write.norm import DataPrep
+from legofmt.data.write.norm import DataPrep, EnergyZoom
 
 from legofmt.cfm.path_sampler import ProductPathSampler
-from legofmt.geometry.geom_trafos import unzoom_angle, zoom_angle, zoom_polar
+from legofmt.geometry.geom_trafos import AngleZoom, zoom_polar
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.geometry.symmetry_projections import CubeSymmetry
 
@@ -127,7 +127,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             dp, pid = DataPrep(rc.config), rc.pdgids_template.double()
             vf.energy_lrange.fill_(dp.pen.log_range)
             vf.energy_margin[1:, 1:] = (dp.out_margin_mev(pid[:, None], pid[None, :]) / dp.pen.cutoff).float()
-            vf.energy_zoom = (rc.energy_zoom, rc.energy_zoom_mag) if rc.energy_zoom else None
+            vf.energy_zoom = EnergyZoom(rc.energy_zoom, rc.energy_zoom_mag) if rc.energy_zoom else None
         return ProjectModel(vf, rc.manifold, energy_border=rc.energy_border)
 
     # ---- token maps the mixins share ------------------------------------------------------------------------------
@@ -224,11 +224,11 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
     def _zoom_energy(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False) -> Tensor:
         """Zooms each outgoing energy ``u`` at its E_in end, ``u = 0`` (``energy_zoom``), or back.
 
-        ``u' = zoom_angle(pi u) / pi``, the local zoom with ``theta_s = pi energy_zoom`` and ``m = energy_zoom_mag``.
+        ``norm.EnergyZoom`` with ``u_s = energy_zoom`` and ``m = energy_zoom_mag``: its ``fwd``, or its ``inv`` back.
         Only the real outgoing tokens of forward events change; the arguments are ``_zoom_dirs``'s.
         """
-        zoom     = unzoom_angle if inverse else zoom_angle
-        u        = zoom(torch.pi * x[..., :1], torch.pi * self.rc.energy_zoom, 0.0, self.rc.energy_zoom_mag) / torch.pi
+        zoom     = EnergyZoom(self.rc.energy_zoom, self.rc.energy_zoom_mag)
+        u        = (zoom.inv if inverse else zoom.fwd)(x[..., :1])
         outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix) & fwd.unsqueeze(1)
         return torch.where(outgoing.unsqueeze(-1), torch.cat((u, x[..., 1:]), dim=-1), x)
 
@@ -249,8 +249,8 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         Returns:
             The zoomed tokens.
         """
-        zoomed   = zoom_polar(_F(x).mom, _F(x).in_p[..., 1:4], self.rc.dir_zoom, inverse, self.rc.dir_zoom_mix,
-                              self.rc.dir_zoom_mag)
+        zoom     = AngleZoom(self.rc.dir_zoom, self.rc.dir_zoom_mix, self.rc.dir_zoom_mag)
+        zoomed   = zoom_polar(_F(x).mom, _F(x).in_p[..., 1:4], zoom.inv if inverse else zoom.fwd)
         outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix)
         if self.rc.dir_zoom_nucleons_max is not None:
             fwd = fwd & (self._n_nucleons(pdgids, outgoing) <= self.rc.dir_zoom_nucleons_max)
