@@ -85,6 +85,7 @@ class ProjectModel(nn.Module):
         pdgids: Tensor | None = None,
         d: Tensor | None = None,
         z: Tensor | None = None,
+        pack: tuple[Tensor, int] | None = None,
     ) -> Tensor:
         """Evaluates the field at ``proj_M(x)`` and projects its velocity onto the tangent space there.
 
@@ -98,13 +99,14 @@ class ProjectModel(nn.Module):
             d:         the step size, shaped like ``t``; None: 0, the instantaneous velocity. Read only by a field
                 with ``step_cond``.
             z:         (B, lat_dim), the event's latent (``model_args.lat_dim``); Euclidean, not projected.
+            pack:      the events' placement in packed rows (``packing.Packer``); never with ``z``.
 
         Returns:
             ``v`` (B, L, in_dim); with ``z`` the pair ``(v, v_z)``, ``v_z`` (B, lat_dim) the latent's velocity.
         """
         x_p, x_seen = self._prep_x(x, attn_mask)                   # proj_M(x), and what the field sees
         if self.energy_border: x_seen = on_border(x_seen, mask)    # with the outgoing energy held in [0, 1],
-        v, v_z      = self._call_field(x_seen, t, d, z, mask, attn_mask, types, pdgids)
+        v, v_z      = self._call_field(x_seen, t, d, z, mask, attn_mask, types, pdgids, pack)
         v           = torch.where(attn_mask.unsqueeze(-1), self.manifold.proju(x_p, v), v)   # proj_T; padding as is
         if self.energy_border: v = to_border(v, x_p, x_seen, t)    # and an energy outside moving straight to the border
         return v if z is None else (v, v_z)
@@ -126,7 +128,7 @@ class ProjectModel(nn.Module):
         return x_proj, x_att
 
     def _call_field(self, x: Tensor, t: Tensor, d: Tensor | None, z: Tensor | None, mask: Tensor, attn_mask: Tensor,
-                    types: Tensor, pdgids: Tensor | None) -> tuple[Tensor, Tensor | None]:
+                    types: Tensor, pdgids: Tensor | None, pack=None) -> tuple[Tensor, Tensor | None]:
         """Calls the field with one ``(t, d)`` per event; returns ``(v, v_z)``, ``v_z`` None without a latent.
 
         ``t`` and ``d`` are made 2-D. ``d`` reaches only a ``step_cond`` field, where None becomes 0, the
@@ -139,6 +141,8 @@ class ProjectModel(nn.Module):
             d = None  # the field ignores it
         # legacy: per-token times
         if t.shape[-1] != 1 or (d is not None and d.shape[-1] != 1): t, d = pin_per_token(t, d, mask, attn_mask)
+        if pack is not None:
+            return self.vf(x, mask, attn_mask, types, pdgids, t=t, d=d, pack=pack), None
         if z is None:
             return self.vf(x, mask, attn_mask, types, pdgids, t=t, d=d), None
         return self.vf(x, mask, attn_mask, types, pdgids, t=t, d=d, z=z)

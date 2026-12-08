@@ -33,6 +33,7 @@ the rungs ``k`` of a ladder.
 import torch
 from torch import Tensor
 
+from legofmt.cfm.packing import Packer, upload
 from legofmt.cfm.solvers import _STEPPED
 from legofmt.cfm.state import LatentManifold, State, moved, no_latent, state_field
 from legofmt.numerics import held
@@ -86,12 +87,8 @@ def ladder_error(lego, pred: State, tgt: State, ds_t, latent: bool) -> Tensor:
 
 
 def _psd_loss_fp32(lego, base: Tensor, ds_t, pdgid_idx: Tensor, model, z=None) -> Tensor:
-    """Computes ``L_fm`` as the module docstring has it, on fp32 inputs; arguments as in ``psd_loss``.
-
-    The teachers run on subsets of the events, which split mode's pieces (cut from the whole batch) do not fit: they
-    call the plain field ``lego.model``.
-    """
-    s0, t0, d, tgt = _rung_targets(lego, lego.model, ds_t, pdgid_idx, base, z)
+    """Computes ``L_fm`` as the module docstring has it, on fp32 inputs; arguments as in ``psd_loss``."""
+    s0, t0, d, tgt = _rung_targets(lego, model, ds_t, pdgid_idx, base, z)
     field = _ladder_inputs(lego, ds_t, pdgid_idx, model)[0]
     return ladder_error(lego, field(s0, t0, d=d), tgt, ds_t, latent=z is not None)
 
@@ -99,20 +96,24 @@ def _psd_loss_fp32(lego, base: Tensor, ds_t, pdgid_idx: Tensor, model, z=None) -
 def _rung_targets(lego, model, ds_t, pdgid_idx: Tensor, base: Tensor, z) -> tuple[State, Tensor, Tensor, State]:
     """Draws one rung per event and returns ``(s0, t0, d, target)`` as the module docstring has them.
 
-    The anchor's events and the others take their teachers in passes of their own.
+    The anchor's events and the others take their teachers in passes of their own, split on the CPU (no host-device
+    sync). ``model`` is the batch's field: a ``Packer`` places each pass's events anew, any other field gives way to
+    the plain ``lego.model`` (split mode's pieces are cut from the whole batch).
     """
     short = _rungs(lego)[1]
     with torch.no_grad():
-        k      = _uniform_rung(short, base, top_rung(lego))
-        d      = 2.0 ** -k
+        k_cpu  = _uniform_rung(short, len(base), top_rung(lego))
+        d      = 2.0 ** -upload(k_cpu, base.device).to(base.dtype)
         t0     = (torch.rand_like(d) * (1.0 / d).round()).floor() * d              # on the grid of d
         s0     = _on_path(lego, base, ds_t, z, t0)                                 # s_{t0}
         s_end  = s0
-        anchor = k.squeeze(-1) == short
+        anchor = k_cpu.squeeze(-1) == short
         for rows, teacher in ((anchor, _anchor_end), (~anchor, _half_steps_end)):
-            r = rows.nonzero().squeeze(-1)
-            if r.numel():
-                field, man, gen = _ladder_inputs(lego, ds_t[r], pdgid_idx[r], model, clone=True)
+            r_cpu = rows.nonzero().squeeze(-1)
+            if r_cpu.numel():
+                r = upload(r_cpu, base.device)
+                sub = model.on(r_cpu) if isinstance(model, Packer) else lego.model
+                field, man, gen = _ladder_inputs(lego, ds_t[r], pdgid_idx[r], sub, clone=True)
                 e = teacher(lego, field, man, gen, State(s0.x[r], s0.z[r]), t0[r], d[r])
                 s_end = State(s_end.x.index_copy(0, r, e.x), s_end.z.index_copy(0, r, e.z))
         tgt    = LatentManifold(lego.model.manifold).logmap(s0, s_end) / _per_event(d)
@@ -176,12 +177,12 @@ def _rungs(lego) -> tuple[int, int]:
     return lego.rc.psd_long_n_steps.bit_length() - 1, lego.rc.psd_short_n_steps.bit_length() - 1
 
 
-def _uniform_rung(short: int, base: Tensor, top: int) -> Tensor:
-    """Samples one rung ``k`` per event, uniform on {top, ..., short}: (B, 1) in the dtype of ``base``.
+def _uniform_rung(short: int, n: int, top: int) -> Tensor:
+    """Samples one rung ``k`` for each of ``n`` events, uniform on {top, ..., short}: (n, 1) int64, on the CPU.
 
     One draw of the same shape for every ``top``, so the curriculum leaves the random stream as it is.
     """
-    return (torch.randint(top + 1, short + 2, (base.shape[0], 1), device=base.device) - 1).to(base.dtype)
+    return torch.randint(top + 1, short + 2, (n, 1)) - 1
 
 
 def _on_path(lego, base: Tensor, ds_t, z, t0: Tensor) -> State:

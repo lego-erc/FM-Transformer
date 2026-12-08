@@ -71,6 +71,22 @@ def test_velocity_is_unchanged_by_trimming_the_padding() -> None:
     torch.testing.assert_close(trimmed, full[:, :7], rtol=1e-5, atol=1e-6)
 
 
+def test_packed_velocity_matches_the_padded_one() -> None:
+    """In packed rows (``len_mode: pack``) the pooled token takes its event's first slot: each event holds
+    ``seq_delta`` = 2 - N_PREFIX fewer slots than tokens, and every real token's velocity is the one of its own row."""
+    from legofmt.cfm.packing import Packer
+    model = _model()
+    ds = _head_batch(torch.tensor([0.5, 0.2, 0.4, 0.1, 0.3]), torch.tensor([1, 2, 2, 1, 1]))
+    L, t = ds.f.full.shape[1], torch.rand(len(ds), 1)
+    kw = dict(mask=ds.m.full, attn_mask=ds.am.full, types=model.types_embd[:, :L],
+              pdgids=model.convert_pdgids(ds.f.pdgids))
+    assert model.model.vf.seq_delta == 2 - N_PREFIX
+    packer = Packer(model.model, ds.am.full.sum(1).numpy() + model.model.vf.seq_delta, L, torch.device("cpu"))
+    real = ds.am.full.unsqueeze(-1)
+    torch.testing.assert_close(packer(ds.f.model_in, t, **kw) * real, model.model(ds.f.model_in, t, **kw) * real,
+                               rtol=1e-5, atol=1e-6)
+
+
 def test_a_step_trains_the_pool_and_generation_runs() -> None:
     model = _model().train()
     model.on_fit_start()

@@ -17,6 +17,7 @@ from torch.utils.data import (
     BatchSampler, DataLoader, DistributedSampler, RandomSampler, SequentialSampler,
 )
 
+from legofmt.cfm.packing import PACK_FILL
 from legofmt.data.load.packed import EventView
 
 
@@ -40,10 +41,13 @@ class LengthBucketBatchSampler(DistributedSampler):
             ``bs``.
         min_batches: a bucket with fewer batches per epoch is merged into a longer one (``merge_sparse``). 0: no
             merging; a bucket with too few events for one batch is never sampled.
+        pack_delta:  ``len_mode: pack`` (``cfm/packing.py``): the first bucket, of length ``L``, is packed. Its batch
+            holds random events of it until their sequence tokens (``lengths + pack_delta``) reach ``budget``, so
+            that they fill at most ``PACK_FILL`` of ``max_tokens // L`` rows of L slots. None: no packing.
     """
 
     def __init__(self, lengths: Tensor, buckets, bs: int, seed: int = 0, rank: int = 0, world_size: int = 1,
-                 max_tokens: int | None = None, min_batches: int = 0) -> None:
+                 max_tokens: int | None = None, min_batches: int = 0, pack_delta: int | None = None) -> None:
         buckets = torch.as_tensor(buckets)
         self.bs_of = torch.full_like(buckets, bs) if max_tokens is None else (max_tokens // buckets).clamp(min=1)
         bucket_of = torch.searchsorted(buckets, torch.as_tensor(lengths), out_int32=True)
@@ -52,6 +56,13 @@ class LengthBucketBatchSampler(DistributedSampler):
         self.counts = torch.bincount(self.bucket_of, minlength=len(buckets))
         self.seed, self.rank, self.world_size, self.epoch = seed, rank, world_size, 0
         self.n_batches = int((self.counts // (self.bs_of * world_size)).sum())
+        self.pack = None
+        if pack_delta is not None:   # a batch's tokens stay below budget + L
+            L = int(buckets[0])
+            tokens, budget = torch.as_tensor(lengths).long() + pack_delta, int(PACK_FILL * (max_tokens // L) * L) - L
+            n_pack = int(tokens[self.bucket_of == 0].sum()) // budget // world_size   # full batches per rank
+            self.pack = (tokens, budget, n_pack)
+            self.n_batches += n_pack - int(self.counts[0] // (self.bs_of[0] * world_size))
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -63,8 +74,13 @@ class LengthBucketBatchSampler(DistributedSampler):
         gen = torch.Generator().manual_seed(self.seed + self.epoch)
         perm = torch.randperm(len(self.bucket_of), generator=gen)
         perm = perm[self.bucket_of[perm].argsort(stable=True)]   # the shuffled events, bucket by bucket
-        batches = []   # this rank's batch of each world_size consecutive ones
-        for events, bs in zip(perm.split(self.counts.tolist()), self.bs_of.tolist()):
+        per_bucket, batches = perm.split(self.counts.tolist()), []   # batches: this rank's of each world_size ones
+        k = int(self.pack is not None)
+        if self.pack is not None:   # the pack bucket: cut where the running token count passes a multiple of budget
+            tokens, budget, n = self.pack
+            cut = per_bucket[0].split(torch.bincount(tokens[per_bucket[0]].cumsum(0) // budget).tolist())
+            batches += cut[self.rank:n * self.world_size:self.world_size]
+        for events, bs in zip(per_bucket[k:], self.bs_of[k:].tolist()):
             n = len(events) - len(events) % (bs * self.world_size)
             batches += events[:n].unflatten(0, (-1, self.world_size, bs))[:, self.rank].unbind(0)
         return (batches[i].tolist() for i in torch.randperm(len(batches), generator=gen).tolist())

@@ -11,6 +11,16 @@ gamma_i             = to_gamma(c_gen) if sel[i] else to_gamma(c_con)
 
 This saves ~10% of a training step and of a solve (plate-Si config, H100). ``per_event_gammas`` patches the norms of
 an x-transformers ``Encoder`` to read the per-event form; ``per_event_condition`` builds it.
+
+Packed rows (``packing.py``) hold several events per row, so a row has more than two conditions. Their slot form keeps
+the batch's conditions in a table, and each slot picks one entry:
+
+```
+slot (1, N + S, D)  = [table, pick]     table: (N, D), the batch's conditions; pick: each of the n slots' entry, as
+                                        floats on S = ceil(n / D) rows
+gamma_slot          = to_gamma(table)[pick[slot]]
+```
+``slot_condition`` builds it; the patched norms tell it from the other forms by its single row (x has more rows).
 """
 
 from functools import partial
@@ -41,15 +51,23 @@ def per_event_gammas(attn_layers: nn.Module) -> bool:
 
 def _per_event_forward(mod, orig, x, *, condition, **kwargs):
     """Applies the norm / layer scale ``mod`` with a per-event condition: each token picks one of its event's two gains.
+    With the slot form on packed rows, each slot picks its entry of the table.
 
     A condition that is not (B, 3, D), and any condition on a sequence of 3 tokens (a per-token condition has that
     shape too), goes to ``orig``, the module's own forward.
     """
-    if condition.shape[1] != 3 or x.shape[1] == 3:
+    if len(condition) == 1 < len(x):                     # the slot form
+        n = x.shape[0] * x.shape[1]
+        N = condition.shape[1] - -(-n // condition.shape[2])
+        idx = condition[0, N:].flatten()[:n].long()
+        g = mod.to_gamma(condition[0, :N])
+        pick = lambda g: g.index_select(0, idx).view(*x.shape[:2], -1)
+    elif condition.shape[1] != 3 or x.shape[1] == 3:
         return orig(x, condition=condition, **kwargs)
-    sel = condition[:, 2, :x.shape[1]].unsqueeze(-1) > 0.5
-    g = mod.to_gamma(condition[:, :2])
-    pick = lambda g: torch.where(sel, g[:, 1:2], g[:, :1])
+    else:
+        sel = condition[:, 2, :x.shape[1]].unsqueeze(-1) > 0.5
+        g = mod.to_gamma(condition[:, :2])
+        pick = lambda g: torch.where(sel, g[:, 1:2], g[:, :1])
     if isinstance(mod, AdaptiveRMSNorm):  # as x-transformers' AdaptiveRMSNorm.forward
         return F.normalize(x, dim=-1) * mod.scale * (pick(g) + 1.)
     g, out = pick(torch.sigmoid(g)), mod.fn(x, **kwargs)  # as x-transformers' AdaptiveLayerScale.forward
@@ -74,3 +92,17 @@ def per_event_condition(cond: Tensor, c_con: Tensor, c_gen: Tensor, gen: Tensor)
         return cond
     sel = F.pad(gen.to(c_gen.dtype), (0, D - n))
     return torch.cat((c_con, c_gen, sel.unsqueeze(1)), dim=1)
+
+
+def slot_condition(table: Tensor, pick: Tensor) -> Tensor:
+    """Builds the slot form of the condition of packed rows (module docstring).
+
+    Args:
+        table: (N, D), the batch's conditions.
+        pick:  (n,) int, each slot's entry of ``table``; exact as floats while the table is fp32.
+
+    Returns:
+        (1, N + ceil(n / D), D).
+    """
+    D = table.shape[-1]
+    return torch.cat((table, F.pad(pick.to(table.dtype), (0, -len(pick) % D)).view(-1, D))).unsqueeze(0)

@@ -39,6 +39,9 @@ Five parts are optional:
 
 The encoder is an x-transformers ``Encoder``. The options ``time_cond: false``, per-token times, ``dim_in_out`` and
 ``grad_ckpt`` are legacy (:mod:`legofmt.legacy.cfm_trafo_x`).
+
+``len_mode: pack`` runs the encoder on rows that hold several events each, with attention only within an event
+(``_packed``, ``packing.py``).
 """
 
 from __future__ import annotations
@@ -50,7 +53,7 @@ from x_transformers import ContinuousTransformerWrapper, Encoder
 
 from legofmt.cfm.cond_pool import CondPool
 from legofmt.cfm.geom_encoder import GeomEncoder
-from legofmt.cfm.event_cond import per_event_condition, per_event_gammas
+from legofmt.cfm.event_cond import per_event_condition, per_event_gammas, slot_condition
 from legofmt.compat import fp32_attention, legacy_param_rename, needs_fp32_attention
 from legofmt.data.write.norm import LnOutEnergy
 from legofmt.legacy.cfm_trafo_x import LegacyField
@@ -192,7 +195,7 @@ class CFMTrafo_x(LegacyField):
         xo = (oh.unsqueeze(-1) * x.unsqueeze(-2)).flatten(-2)  # (B, L, (nvtypes + ntypes + npdgids) * in_dim)
         return ((xo.double() @ w.transpose(1, 2).flatten(0, 1).double() + oh.double() @ b.double()) / 3).to(x.dtype)
 
-    def _energy_embed(self, x: Tensor, pdgids: Tensor, gen: Tensor) -> Tensor:
+    def _energy_embed(self, x: Tensor, pdgids: Tensor, gen: Tensor, to_slots=None) -> Tensor:
         """Embeds ln(E / cutoff) of the outgoing tokens, 0 on the others: (B, L, h_dim).
 
         ```
@@ -204,7 +207,8 @@ class CFMTrafo_x(LegacyField):
 
         With ``energy_zoom`` the generated (``gen``) outgoing tokens carry the zoomed energy ``u'``
         (``LEGOLtng._zoom_energy``), so ``z`` is read from ``u = EnergyZoom.inv(u')``, the token's energy.
-        ``pdgids`` (B, L, 1) are species indices.
+        ``pdgids`` (B, L, 1) are species indices. ``to_slots`` (``_packed``) copies each token's ``z`` to its slot
+        before the embedding: then (R L + 1, h_dim).
         """
         P, pid = self.energy_prefix, pdgids[..., 0].long()
         out = (torch.arange(x.shape[1], device=x.device) > P)[None, :, None]
@@ -214,9 +218,12 @@ class CFMTrafo_x(LegacyField):
         ln_e = LnOutEnergy(x[:, P:P + 1, 0], self.energy_lrange, self.energy_margin[pid[:, P:P + 1], pid])
         z   = torch.where(out, (ln_e.inv(x[..., 0]) / self.energy_lrange).unsqueeze(-1), 0.0)
         z   = z.nan_to_num(0.0)                                  # padding slots
+        if to_slots is not None:
+            z, out = to_slots(torch.cat((z, out.expand_as(z).to(z.dtype)), dim=-1)).split(1, dim=-1)
+            out    = out > 0.5
         ph  = z * self.energy_freqs
         feats = torch.cat((z, ph.sin(), ph.cos()), dim=-1).double()
-        emb   = F.linear(feats, self.energy.weight.double(), self.energy.bias.double()).to(x.dtype)
+        emb   = F.linear(feats, self.energy.weight.double(), self.energy.bias.double()).to(z.dtype)
         return torch.where(out, emb, 0.0)
 
     def _project_out(self, h: Tensor, mask: Tensor, oh: Tensor) -> Tensor:
@@ -251,6 +258,7 @@ class CFMTrafo_x(LegacyField):
         t: Tensor | None = None,
         d: Tensor | None = None,
         z: Tensor | None = None,
+        pack: tuple[Tensor, int] | None = None,
     ) -> Tensor:
         """Predicts the velocity ``v`` of every token.
 
@@ -263,12 +271,14 @@ class CFMTrafo_x(LegacyField):
             t:         (B or 1, 1), the event's time.
             d:         (B or 1, 1), the event's step size; read only with ``step_cond``.
             z:         (B, lat_dim), the event's latent; only with ``lat_dim``.
+            pack:      ``(at, R)``: the encoder runs on R packed rows (``_packed``); None: on the events' own rows.
 
         Returns:
             ``v`` (B, L, in_dim), zero on conditioning tokens; with ``lat_dim`` the pair ``(v, v_z)``, ``v_z``
             (B, lat_dim) the latent's velocity.
         """
         if self._needs_legacy(t, d): return self._legacy_forward(x, mask, attn_mask, types, pdgids, t, d, z)  # legacy
+        if pack is not None: return self._packed(x, mask, attn_mask, types, pdgids, t, d, *pack)
         gen          = mask == 1
         c_con, c_gen = self._time_conditions(t, d, len(x))     # emb(1, 0), emb(t, d)
         oh           = self._one_hot(mask, types, pdgids)
@@ -279,6 +289,59 @@ class CFMTrafo_x(LegacyField):
         h            = self._encode(h, emb, gen, attn_mask, c_con, c_gen)
         v            = self._project_out(self._token_states(h, x.shape[1]), mask, oh)
         return (v, self.lat_out(h[:, 0])) if self.lat_dim else v
+
+    def _packed(self, x: Tensor, mask: Tensor, attn_mask: Tensor, types: Tensor, pdgids: Tensor, t: Tensor,
+                d: Tensor | None, at: Tensor, R: int) -> Tensor:
+        """Predicts ``forward``'s velocity with the encoder on ``R`` rows of L slots, several events per row.
+
+        ```
+        slots     event b's sequence tokens take the slots at[b], at[b] + 1, ... of the R L slots (``packing.Packer``);
+                  slot R L, past the rows, takes the padding tokens and every token of an event with at[b] = R L
+        embed     forward's, per slot: each token's inputs (x, one-hot, generated, event, energy z) are copied to its
+                  slot first, as R L is well below B L
+        encoder   attention only within an event; a slot's condition is its event's emb(t, d) on a generated token,
+                  emb(1, 0) on a conditioning one (``event_cond.slot_condition``)
+        read-out  forward's, per slot, copied back to (B, L, in_dim); 0 on the tokens outside the sequence
+        ```
+        Arguments as ``forward``'s; not with ``geom_encoder`` or ``lat_dim`` (``config._check_lego``).
+        """
+        B, L = mask.shape
+        gen, end = mask == 1, R * L
+        seq, pooled = attn_mask, 0
+        if self.cond_pool is not None:   # the scalar tokens leave the sequence, the pooled token takes slot at[b]
+            col = torch.arange(L, device=x.device)
+            seq, pooled = attn_mask & ((col == 1) | (col >= self.n_prefix)), 1
+        slot = torch.where(seq & (at < end).unsqueeze(1), (at + pooled).unsqueeze(1) + seq.cumsum(1) - 1, end).flatten()
+        to_slots = lambda q: q.new_zeros(end + 1, q.shape[-1]).index_copy(0, slot, q.flatten(0, 1))   # (B, L, C)
+        oh   = self._one_hot(mask, types, pdgids)
+        ev   = torch.arange(1, B + 1, device=x.device).view(B, 1, 1).expand(B, L, 1)    # 0 marks an empty slot
+        cols = torch.cat((x, oh.to(x.dtype), gen.unsqueeze(-1).to(x.dtype), ev.to(x.dtype)), dim=-1)
+        x_s, oh_s, gen_s, ev_s = to_slots(cols).split((x.shape[-1], oh.shape[-1], 1, 1), dim=-1)
+        gen_s, ev_s = gen_s[:, 0] > 0.5, ev_s[:, 0].long()
+
+        c_con, c_gen = self._time_conditions(t, d, B)
+        table = torch.cat((c_con[:1, 0], c_gen[:, 0]))          # entry 0: emb(1, 0); entry b: event b's emb(t, d)
+        pick  = torch.where(gen_s, ev_s, 0)
+        emb   = table.index_select(0, pick)
+        h     = self._embed(x_s, oh_s) + emb
+        if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen, to_slots)
+        if self.cond_pool is not None:
+            values = torch.cat((x[:, :1, 0], x[:, 2:self.n_prefix, 0]), dim=1)
+            h    = h.index_copy(0, at, self.cond_pool(values).to(h.dtype)[:, 0] + c_con[:, 0])
+            ev_s = ev_s.index_copy(0, at, torch.arange(1, B + 1, device=x.device))
+        rows  = lambda q: q[:end].unflatten(0, (R, L))
+        ev_r  = rows(ev_s)
+        block = (ev_r.unsqueeze(2) == ev_r.unsqueeze(1)) & (ev_r > 0).unsqueeze(1)    # (R, L, L): one event, real key
+        condition = slot_condition(table, pick[:end]) if self._per_event_cond else rows(emb)
+        h = self.vf.attn_layers(self.vf.emb_dropout(rows(h)), attn_mask=block.unsqueeze(1), condition=condition)
+        v = self._project_out(h, rows(gen_s), rows(oh_s))
+        return torch.cat((v.flatten(0, 1), v.new_zeros(1, v.shape[-1]))).index_select(0, slot).view(B, L, -1)
+
+    @property
+    def seq_delta(self) -> int:
+        """The tokens an event has in the encoder's sequence minus its tokens in the batch: with ``cond_pool`` its
+        ``n_prefix - 1`` scalar tokens are one pooled token."""
+        return 2 - self.n_prefix if self.cond_pool is not None else 0
 
     # ---- plumbing -----------------------------------------------------------------------------------------------
 

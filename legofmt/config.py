@@ -102,11 +102,11 @@ class ResolvedLEGOConfig:
     cutoff_mev: float                  # dl_conf.lds_args.cutoff_mev; fresh: meta.json first
     amp_dtype: torch.dtype | None      # additional.precision: bf16* -> bfloat16, 16* -> float16, else None
     len_buckets: tuple[int, ...] | None      # dl_conf.len_buckets: training runs each batch / piece at its bucket
-                                             # length
-    len_mode: str                            # dl_conf key: "split" (default) or "group"
+                                             # length; in pack mode the first is dl_conf.len_pack (default 64)
+    len_mode: str                            # dl_conf key: "split" (default), "group" or "pack" (cfm/packing.py)
     len_split: int                           # dl_conf key, default 8: the pieces a split-mode batch is cut into
     len_max_tokens: int | None               # dl_conf key: a group-mode batch of bucket length b holds
-                                             # len_max_tokens // b events
+                                             # len_max_tokens // b events; a pack batch fills 97 % of that many slots
     reflow_kwargs: dict                # model_conf key, default {}
     edep_ae: dict | None               # model_conf.edep_ae, loaded: {"config", "state_dict"} of the frozen per-layer
                                        # E_dep autoencoder
@@ -189,6 +189,9 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
             raise ValueError("model_args.energy_feats.n_freq must be >= 2 (frequencies 1 .. f_max).")
         model_args["energy_feats"] = {**model_args["energy_feats"], "n_prefix": n_prefix}
     len_buckets = resolve_len_buckets(dl_conf.get("len_buckets"), max_seq_l)
+    if len_buckets is not None and dl_conf.get("len_mode") == "pack":   # the pack bucket, then the longer buckets
+        L = min(int(dl_conf.get("len_pack", 64)), max_seq_l)
+        len_buckets = (L, *(b for b in len_buckets if b > L))
     _check_lego(config, c, cond_scalars(), len_buckets, state_dict)
     edep_ae = _edep_ae_spec(model_conf)
     if edep_ae is not None:
@@ -543,10 +546,14 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
     len_mode = dl_conf.get("len_mode", "split")
     len_split = dl_conf.get("len_split", 8)
     if len_buckets is not None:
-        if len_mode not in ("split", "group"):
-            raise ValueError(f"dl_conf.len_mode must be 'split' or 'group', got {len_mode!r}.")
+        if len_mode not in ("split", "group", "pack"):
+            raise ValueError(f"dl_conf.len_mode must be 'split', 'group' or 'pack', got {len_mode!r}.")
         if len_mode == "split" and dl_conf["bs"] % len_split:
             raise ValueError(f"dl_conf.len_split={len_split} must divide dl_conf.bs={dl_conf['bs']}.")
+        if len_mode == "pack" and (dl_conf.get("len_max_tokens") is None or model_args.get("geom_encoder") is not None
+                                   or not model_args.get("time_cond", True)):
+            raise ValueError("dl_conf.len_mode pack needs len_max_tokens (a batch's slots), and its rows hold no "
+                             "geom_encoder tokens and no time_cond: false (legacy) forward.")
 
     model_args = model_conf.get("model_args", {})
     if model_args.get("cond_pool") and max(prefix_widths()) > 1:
@@ -566,7 +573,7 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
         # reorders and runs pieces, which do not carry the latent token
         if ((len_buckets is not None and len_mode != "group") or c["reflow_path"] or c["reflow_start_epoch"] > 0
                 or (model_conf.get("mask_conf") or {}).get("p_forward", 1.0) < 1):
-            raise ValueError("model_conf.edep_ae does not support training len_buckets in split mode, reflow or "
+            raise ValueError("model_conf.edep_ae does not support training len_buckets in split or pack mode, reflow or "
                              "inverse-mask events (mask_conf.p_forward < 1) yet.")
         if state_dict and "lat_in.weight" not in state_dict:   # the field loads strict=False, which would hide it
             raise ValueError("model_conf.edep_ae checkpoint without the latent token (lat_in): the 16-token "

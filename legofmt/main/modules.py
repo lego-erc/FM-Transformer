@@ -23,6 +23,7 @@ The config is checked where it is resolved (``legofmt/config.py``).
 
 import json
 import os
+import warnings
 from dataclasses import replace
 
 import torch
@@ -301,9 +302,9 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         self._pretrain_base_if_needed()
 
     def train_dataloader(self) -> DataLoader:
-        """Returns the training loader; ``len_mode: group`` batches events of one length bucket together."""
+        """Returns the training loader; ``len_mode: group`` and ``pack`` batch events of one length bucket together."""
         self.setup()   # a sharded dataset: this epoch's shard
-        if self.rc.len_buckets is None or self.rc.len_mode != "group":
+        if self.rc.len_buckets is None or self.rc.len_mode == "split":
             return self._make_loader(self._train_ds, shuffle=True)
         return self._make_loader(self._train_ds, shuffle=True, batch_sampler=self._bucket_sampler())
 
@@ -373,14 +374,25 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         return (tokens & torch.isin(pdgids[..., 0], nucleons)).sum(-1)
 
     def _bucket_sampler(self) -> LengthBucketBatchSampler:
-        """Returns the sampler that batches the training events of one length bucket together, per DDP rank."""
-        t = self._trainer
+        """Returns the sampler that batches the training events of one length bucket together, per DDP rank.
+
+        In pack mode it warns when more than 1 % of the events are longer than the pack bucket: they are not packed.
+        """
+        t, lengths, pack = self._trainer, event_lengths(self._train_ds), self.rc.len_mode == "pack"
+        L = self.rc.len_buckets[0]
+        long = lengths > L
+        if pack and long.float().mean() > 0.01:
+            fit = int(lengths.kthvalue(-(-99 * len(lengths) // 100)).values)   # 99 % of the events are this long or less
+            warnings.warn(f"dl_conf.len_pack={L} leaves {long.float().mean():.1%} of the training events "
+                          f"({lengths[long].sum() / lengths.sum():.1%} of their tokens) unpacked: they train in "
+                          f"length-bucket batches as in len_mode group. len_pack {fit} packs 99 %.", stacklevel=2)
         return LengthBucketBatchSampler(
-            event_lengths(self._train_ds), self.rc.len_buckets, self.rc.dl_conf.get("bs", 2**12),
+            lengths, self.rc.len_buckets, self.rc.dl_conf.get("bs", 2**12),
             seed=loader_seed(self.rc.dl_conf),
             rank=t.global_rank if t is not None else 0, world_size=t.world_size if t is not None else 1,
             max_tokens=self.rc.len_max_tokens,
             min_batches=AUTO_MIN_BATCHES if self.rc.dl_conf.get("len_buckets") == "auto" else 0,
+            pack_delta=self.model.vf.seq_delta if pack else None,
         )
 
     def _make_loader(self, dataset, *, shuffle: bool, bs: int | None = None, batch_sampler=None) -> DataLoader:

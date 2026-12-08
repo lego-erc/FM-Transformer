@@ -38,6 +38,7 @@ from legofmt.data.struct import DataStruct, _F
 from legofmt.numerics import held, masked_mean
 
 from legofmt.cfm.flow_map import ladder_error, ladder_targets, psd_loss, top_rung
+from legofmt.cfm.packing import Packer, upload
 from legofmt.cfm.state import State, no_latent, state_field
 from legofmt.main.val_metrics import UNSYNCED_PREFIXES
 
@@ -201,9 +202,9 @@ class TrainStep:
         """Computes a training batch's loss with the flow map in the velocity loss's forward (``psd_frac``).
 
         ```
-        rows      a random share q of the events: they take L_fm, the others the velocity cells
-        teacher   their rungs' targets, on those events alone (ladder_targets; self.model, as split mode's pieces
-                  are cut from the whole batch)
+        rows      a random share q of the events, drawn on the CPU: they take L_fm, the others the velocity cells
+        teacher   their rungs' targets, on those events alone (ladder_targets; packed anew in pack mode, else
+                  self.model, as split mode's pieces are cut from the whole batch)
         forward   once over every event, in the run's precision (bf16 under bf16-mixed; the teacher stays fp32): the
                   velocity rows at (x_t, t, d = 0), the flow-map rows at (s0, t0, d)
         ```
@@ -211,9 +212,10 @@ class TrainStep:
         ``(z_0, z_1)``, its ``z_t`` and velocity ``dz`` (None without a latent).
         """
         q    = max(1, round(self.rc.psd_frac * len(ds_t)))
-        perm = torch.randperm(len(ds_t), device=base.device)
-        rows, vel = perm[:q], perm[q:]
-        s0, t0, d, tgt = ladder_targets(self, base[rows], ds_t[rows], pdgid_idx[rows], self.model,
+        perm = torch.randperm(len(ds_t))
+        rows, vel = upload(perm[:q], base.device), upload(perm[q:], base.device)
+        teacher = model.on(perm[:q]) if isinstance(model, Packer) else self.model
+        s0, t0, d, tgt = ladder_targets(self, base[rows], ds_t[rows], pdgid_idx[rows], teacher,
                                         z=None if z is None else (z[0][rows], z[1][rows]))
         z_in  = no_latent(path.x_t) if z_t is None else z_t
         s_in  = State(path.x_t.index_put((rows,), s0.x), z_in.index_put((rows,), s0.z))
@@ -376,11 +378,16 @@ class TrainStep:
     def _length_bucket(self, ds_t: DataStruct):
         """Returns the batch cut to its length bucket, and the field to call on it.
 
-        In split mode with several length pieces the field is ``_piecewise``: ``self.model`` run once per piece.
+        In split mode with several length pieces the field is ``_piecewise``: ``self.model`` run once per piece. In
+        pack mode it is the field on the batch's events placed in rows of its length (``packing.Packer``).
         """
         if self.rc.len_buckets is None:
             return ds_t, self.model
+        cpu = self.__dict__.get("_cpu_lengths")   # _len_pieces takes it
         ds_t, pieces = self._len_pieces(ds_t)
+        if self.rc.len_mode == "pack":
+            n = cpu if cpu is not None and len(cpu) == len(ds_t) else ds_t.am.full.sum(1).cpu()
+            return ds_t, Packer(self.model, n.numpy() + self.model.vf.seq_delta, pieces[0][1], ds_t.am.full.device)
         return ds_t, self._piecewise(pieces) if len(pieces) > 1 else self.model
 
     def _len_pieces(self, ds_t: DataStruct) -> tuple[DataStruct, list[tuple[slice, int]]]:

@@ -6,12 +6,14 @@ a batch must not change the output of any real token.
 
 from __future__ import annotations
 
+import warnings
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.utils.data import DistributedSampler
 
+from legofmt.cfm.packing import Packer, ffd
 from legofmt.data.load.loader import LengthBucketBatchSampler, merge_sparse
 from legofmt.data.struct import DataStruct
 from legofmt.main.modules import LEGOLtng
@@ -105,11 +107,19 @@ def test_config_resolves_len_keys() -> None:
     assert rc.len_buckets == (8,) and rc.len_mode == "split" and rc.len_split == 2
 
 
-@pytest.mark.parametrize("dl, match", [({"len_mode": "pack"}, "len_mode"), ({"len_split": 4}, "len_split")],
-                         ids=["unknown_len_mode", "len_split_must_divide_bs"])
+@pytest.mark.parametrize("dl, match", [({"len_mode": "bin"}, "len_mode"), ({"len_split": 4}, "len_split"),
+                                       ({"len_mode": "pack"}, "len_max_tokens")],
+                         ids=["unknown_len_mode", "len_split_must_divide_bs", "pack_needs_len_max_tokens"])
 def test_bad_len_keys_raise(dl, match) -> None:
     with pytest.raises(ValueError, match=match):
         resolve_legoltng_config(_config(dl={"len_buckets": "auto", **dl}))
+
+
+def test_pack_bucket_comes_first() -> None:
+    """The pack bucket is ``len_pack`` (at most ``max_seq_l``); only the buckets longer than it stay."""
+    pack = {"len_buckets": [4, 6], "len_mode": "pack", "len_max_tokens": 64}
+    assert resolve_legoltng_config(_config(dl={**pack, "len_pack": 5})).len_buckets == (5, 6, 8)
+    assert resolve_legoltng_config(_config(dl=pack)).len_buckets == (8,)               # default 64 > max_seq_l
 
 
 # ---------------------------------------------------------------- split pieces
@@ -167,6 +177,124 @@ def test_split_step_matches_the_unsplit_step(flow_map: bool, frac: float) -> Non
     assert grad_s.keys() == grad_p.keys()
     for n in grad_p:
         torch.testing.assert_close(grad_s[n], grad_p[n], rtol=1e-4, atol=1e-6, msg=n)
+
+
+# ---------------------------------------------------------------- packed rows
+
+PACK_OUT = (1, 1, 1, 1, 2, 2, 5)              # lengths 4,4,4,4,5,5,8: rows of 8 hold 5 | 5 | 4 4 | 4 4 | 8
+
+
+def _pack_inputs(model: LEGOLtng, ds: DataStruct) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    """Returns ``(x, t, kw)``: a state, one time per event, and the keyword inputs of the field on ``ds``."""
+    torch.manual_seed(3)
+    t = torch.rand(len(ds), 1)
+    kw = dict(mask=ds.m.full, attn_mask=ds.am.full, types=model.types_embd[:, :ds.f.full.shape[1]],
+              pdgids=model.convert_pdgids(ds.f.pdgids))
+    if model.model.vf.step_cond:
+        kw["d"] = torch.rand(len(ds), 1)
+    return model.gen_base_wrapper(ds), t, kw
+
+
+@pytest.mark.parametrize("model_args", [{}, {"step_cond": True, "energy_feats": {"n_freq": 4, "f_max": 64.0}}],
+                         ids=["plain", "step_and_energy"])
+def test_packed_velocity_matches_the_padded_one(model_args: dict) -> None:
+    """Every real token's velocity is the same with its event packed into a shared row as on the event's own row."""
+    model = _model(_tiny_config({"max_seq_l": L_MAX, "ntypes": L_MAX, **model_args}))
+    if model.model.vf.energy is not None:                          # the energy map starts at zero
+        torch.nn.init.normal_(model.model.vf.energy.weight, std=0.3)
+    ds = _ragged_batch(PACK_OUT)
+    x, t, kw = _pack_inputs(model, ds)
+    padded = model.model(x, t, **kw)
+    packer = Packer(model.model, ds.am.full.sum(1).numpy(), L_MAX, torch.device("cpu"))
+    packed = packer(x, t, **kw)
+    real = ds.am.full.unsqueeze(-1)
+    assert packer.R == 16 and int((packer.at < 16 * L_MAX).sum()) == len(ds)   # 5 rows, padded to ROW_STEP
+    torch.testing.assert_close(packed * real, padded * real, rtol=1e-5, atol=1e-6)
+
+
+def test_ffd_places_every_event_inside_one_row_without_overlap() -> None:
+    n = torch.randint(1, 17, (500,), generator=torch.Generator().manual_seed(0)).numpy()
+    row, start, R = ffd(n, 16)
+    assert (start >= 0).all() and (start + n <= 16).all() and row.max() == R - 1
+    used = torch.zeros(R, 16, dtype=torch.int64)
+    for r, s, k in zip(row, start, n):
+        used[r, s:s + k] += 1
+    assert used.max() == 1 and R <= 11 * -(-int(n.sum()) // 16) // 9 + 1   # FFD's bound: 11/9 of the fewest rows
+
+
+@pytest.mark.parametrize("len_pack", [8, 6], ids=["pack_bucket", "longer_bucket"])
+@pytest.mark.parametrize("flow_map, frac", [(False, 0.0), (True, 0.0), (True, 0.25)],
+                         ids=["velocity", "with_flow_map", "joint_flow_map"])
+def test_pack_step_matches_the_unpacked_step(flow_map: bool, frac: float, len_pack: int) -> None:
+    """A pack-mode training step on a batch gives the loss and gradients of the plain step: the field, the flow-map
+    prediction and the teachers' passes all run packed, also for a batch of a bucket longer than ``len_pack``."""
+    extra = dict(learned_loss_weights=True, edep_cell=True)
+    if flow_map:
+        extra.update(psd_fac=0.5, psd_short_n_steps=8, psd_frac=frac)
+    plain = _model(_config(step_cond=flow_map, **extra))
+    pack = _model(_config(dl={"len_buckets": [8], "len_mode": "pack", "len_pack": len_pack, "len_max_tokens": 64},
+                          step_cond=flow_map, **extra))
+    ds = _ragged_batch(PACK_OUT, edep_generated=True)
+    calls = []
+    pack.model.register_forward_pre_hook(lambda mod, args, kwargs: calls.append("pack" in kwargs), with_kwargs=True)
+
+    loss_p, grad_p = _loss_and_grads(plain, ds)
+    loss_k, grad_k = _loss_and_grads(pack, ds)
+    assert calls and all(calls)                                      # every field call of the step was packed
+    torch.testing.assert_close(loss_k, loss_p, rtol=1e-5, atol=1e-6)
+    assert grad_k.keys() == grad_p.keys()
+    for n in grad_p:
+        torch.testing.assert_close(grad_k[n], grad_p[n], rtol=1e-4, atol=1e-6, msg=n)
+
+
+def test_pack_validation_loss_matches_the_unpacked_one() -> None:
+    """Validation packs too: its flow-map term's teacher passes then come in padded shapes as in training."""
+    extra = dict(step_cond=True, learned_loss_weights=True, edep_cell=True, psd_fac=0.5, psd_short_n_steps=8)
+    plain = _model(_config(**extra))
+    pack = _model(_config(dl={"len_buckets": [8], "len_mode": "pack", "len_pack": 8, "len_max_tokens": 64}, **extra))
+    ds, calls = _ragged_batch(PACK_OUT, edep_generated=True), []
+    pack.model.register_forward_pre_hook(lambda mod, args, kwargs: calls.append("pack" in kwargs), with_kwargs=True)
+    losses = []
+    for m in (plain, pack):
+        torch.manual_seed(1)
+        with torch.no_grad():
+            losses.append(m._step(ds, 0))
+    assert calls and all(calls)
+    torch.testing.assert_close(losses[1], losses[0], rtol=1e-5, atol=1e-6)
+
+
+def test_pack_sampler_fills_batches_to_the_token_budget() -> None:
+    """A pack batch holds events of the pack bucket whose sequence tokens stay below 97 % of ``max_tokens``; each
+    rank gets the same number of batches, no event twice, and in every step every rank packs or none does."""
+    lengths = torch.randint(4, 13, (1003,), generator=torch.Generator().manual_seed(0))
+    buckets, world, delta = (8, 12), 2, -1
+    samplers = [LengthBucketBatchSampler(lengths, buckets, bs=4, seed=7, rank=r, world_size=world, max_tokens=64,
+                                         pack_delta=delta) for r in range(world)]
+    per_rank = [list(s) for s in samplers]
+    assert len(per_rank[0]) == len(per_rank[1]) == len(samplers[0])
+    seen = torch.tensor([i for b in per_rank for batch in b for i in batch])
+    assert seen.unique().numel() == seen.numel()
+    tokens, short = lengths + delta, lengths <= 8
+    budget = int(0.97 * 64) - 8
+    for step in zip(*per_rank):
+        packed = [bool(short[batch].all()) for batch in step]
+        assert len(set(packed)) == 1
+        for batch in step:
+            assert int(tokens[batch].sum()) < budget + 8 if packed[0] else len(batch) == 64 // 12
+    n_pack = sum(bool(short[b].all()) for b in per_rank[0])
+    assert n_pack == int(tokens[short].sum()) // budget // world
+
+
+@pytest.mark.parametrize("n_long, warns", [(1, False), (2, True)], ids=["one_percent", "two_percent"])
+def test_pack_sampler_warns_when_over_one_percent_are_not_packed(n_long: int, warns: bool) -> None:
+    model = _model(_config(dl={"len_buckets": [6], "len_mode": "pack", "len_pack": 6, "len_max_tokens": 64}))
+    model._train_ds = SimpleNamespace(lengths=torch.tensor([5] * (100 - n_long) + [8] * n_long))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model._bucket_sampler()
+    text = [str(w.message) for w in caught if "len_pack" in str(w.message)]
+    assert text == ([f"dl_conf.len_pack=6 leaves 2.0% of the training events (3.2% of their tokens) unpacked: they "
+                     f"train in length-bucket batches as in len_mode group. len_pack 8 packs 99 %."] if warns else [])
 
 
 # ---------------------------------------------------------------- group sampler
@@ -442,26 +570,28 @@ def test_config_resolves_len_max_tokens() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="host-device syncs only exist with a GPU")
+@pytest.mark.parametrize("mode", ["group", "pack"])
 @pytest.mark.parametrize("frac", [0.0, 0.25], ids=["flow_map_pass", "joint_flow_map"])
-def test_training_step_has_no_host_device_sync(frac: float) -> None:
+def test_training_step_has_no_host_device_sync(frac: float, mode: str) -> None:
     """Every sync makes the CPU wait for the GPU, so Python, kernel launches and data loading never overlap GPU work.
-    A group-mode step (OT coupling, learned loss weights, flow-map term) has none once Lightning's
+    A group- or pack-mode step (OT coupling, learned loss weights, flow-map term) has none once Lightning's
     ``on_before_batch_transfer`` has seen the batch on the CPU. The field is a stand-in: x-transformers' eager einx
     ops sync on every call but compile to constants under the ``torch.compile`` that training uses, so they would
     only hide the regressions this test is for."""
     pytest.importorskip("torch_linear_assignment")
 
     class _VF(torch.nn.Module):
-        step_cond = True
+        step_cond, seq_delta = True, 0
 
         def __init__(self):
             super().__init__()
             self.lin = torch.nn.Linear(7, 7)
 
-        def forward(self, x, mask, attn_mask, types, pdgids, t=None, d=None):
+        def forward(self, x, mask, attn_mask, types, pdgids, t=None, d=None, pack=None):
             return self.lin(x) * (t + d).unsqueeze(-1)
 
-    model = _model(_config(dl={"len_buckets": [4, 6], "len_mode": "group"}, step_cond=True, ot_coupling=True,
+    dl = {"len_buckets": [4, 6], "len_mode": mode, "len_pack": 8, "len_max_tokens": 64}
+    model = _model(_config(dl=dl, step_cond=True, ot_coupling=True,
                            learned_loss_weights=True, edep_cell=True, psd_fac=0.5,
                            psd_short_n_steps=8, psd_frac=frac))
     model.model.vf = _VF()
