@@ -43,7 +43,7 @@ class ResolvedLEGOConfig:
     t_dist: str = "sd3"
     t_dist_scale: float = 1.4
     t_dist_shift: float = 1.0
-    ot_coupling: bool = False
+    ot_coupling: bool | str = False  # False | "exact" (true) | "sinkhorn": large events by Sinkhorn (base/ot_coupling.py)
     base_pretrain_batches: int = 300
     base_pretrain_bs: int | None = None
     pdgid_is_idx: bool = False
@@ -176,6 +176,8 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     migrate_psd_keys(model_conf)
     _cube_symmetry_off(model_conf, model_conf.get("cuboid_dim"))
     c = {f.name: model_conf.get(f.name, f.default) for f in fields(ResolvedLEGOConfig) if f.default is not MISSING}
+    if c["ot_coupling"] is True:   # older configs and checkpoints: the exact coupling
+        c["ot_coupling"] = "exact"
     cond_spec = model_conf.get("cond_scalars", ("Density",))   # one entry per token: a name or a list of them
     n_prefix  = len(cond_spec) + 1  # + the E_dep token
     set_layout(cond_spec, model_conf.get("cond_dims"))
@@ -463,11 +465,17 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
     fresh training.
 
     Raises:
-        KeyError:   fresh training without ``max_energy`` or ``cutoff_mev`` in meta.json or the config.
-        ValueError: any other rule.
+        KeyError:            fresh training without ``max_energy`` or ``cutoff_mev`` in meta.json or the config.
+        NotImplementedError: ``ot_coupling: exact_ahead`` (planned, not built).
+        ValueError:          any other rule.
     """
     model_conf, dl_conf = config["model_conf"], config["dl_conf"]
     model_args = model_conf["model_args"]
+    if c["ot_coupling"] == "exact_ahead":
+        raise NotImplementedError("ot_coupling: exact_ahead (the exact coupling solved ahead of the step) is planned, "
+                                  "not built: docs/superpowers/specs/2026-12-08-ot-coupling-options-design.md.")
+    if c["ot_coupling"] not in (False, "exact", "sinkhorn"):
+        raise ValueError(f"ot_coupling must be false, true / exact or sinkhorn, got {c['ot_coupling']!r}.")
     if state_dict is None:   # fresh training
         dpath = dl_conf["lds_args"]["data"]
         if model_conf["max_energy"] is None:

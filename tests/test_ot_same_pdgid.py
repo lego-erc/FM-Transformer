@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 
+import pytest
 import torch
 
 from legofmt.base import ot_coupling
@@ -66,3 +67,63 @@ def test_assignment_stays_within_species(monkeypatch) -> None:
     lap, pid = _run(monkeypatch)
     picked = torch.take_along_dim(pid, lap(lap.cost), dim=1)
     assert torch.equal(picked, pid), f"assignment crossed species:\n{pid}\n{picked}"
+
+
+def test_ot_coupling_true_means_exact() -> None:
+    assert LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling=True)).rc.ot_coupling == "exact"
+    assert LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling="sinkhorn")).rc.ot_coupling == "sinkhorn"
+    assert not LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling=False)).rc.ot_coupling
+
+
+def test_ot_coupling_rejects_unknown_methods() -> None:
+    with pytest.raises(ValueError, match="ot_coupling"):
+        LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling="hungarian"))
+
+
+def test_exact_ahead_is_not_implemented_yet() -> None:
+    with pytest.raises(NotImplementedError, match="exact_ahead"):
+        LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling="exact_ahead"))
+
+
+def _blocked_cost(B: int, groups: tuple[int, ...]) -> torch.Tensor:
+    """Costs (B, n, n) as ot_couple builds them: squared distances of random 7-d points, slots of different groups
+    (species, or padding as the last group) blocked by the 1e6; the identity pairs every slot within its group."""
+    torch.manual_seed(0)
+    g = torch.repeat_interleave(torch.arange(len(groups)), torch.tensor(groups))
+    data, base = torch.rand(B, len(g), 7), torch.rand(B, len(g), 7)
+    return torch.cdist(data, base) ** 2 + ot_coupling._BLOCKED * (g[:, None] != g[None, :])
+
+
+def test_sinkhorn_below_its_threshold_is_the_exact_solver() -> None:
+    cost = _blocked_cost(3, (24, 10, 6))
+    assert torch.equal(ot_coupling._solve(cost, "sinkhorn"), ot_coupling._solve(cost, "exact"))
+
+
+def test_sinkhorn_rounds_to_a_near_optimal_permutation_within_species() -> None:
+    cost = _blocked_cost(2, (380, 120, 20))                       # n = 520 >= _SINKHORN_N: the Sinkhorn path
+    got, ref = ot_coupling._solve(cost, "sinkhorn"), ot_coupling._assign(cost)
+    total = lambda a: torch.take_along_dim(cost, a.unsqueeze(-1), dim=-1).sum((1, 2))
+    identity = torch.arange(cost.shape[1]).expand(cost.shape[0], -1)
+    assert all(torch.equal(row.sort().values, torch.arange(cost.shape[1])) for row in got), "not a permutation"
+    assert total(got).max() < ot_coupling._BLOCKED, "a blocked pair was assigned"
+    gap = (total(got) - total(ref)) / (total(identity) - total(ref))
+    assert (gap < 0.02).all(), gap
+
+
+def test_rounding_never_takes_a_blocked_pair() -> None:
+    """A plan whose best entry for row 0 and column 2 is a blocked pair (another species) still rounds within species."""
+    cost = _blocked_cost(1, (2, 2))
+    logp = torch.zeros(1, 4, 4)
+    logp[0, 0, 2] = 5.0                                           # rows 0-1 / columns 0-1 one species, 2-3 the other
+    cols = ot_coupling._round_plan(logp, cost)
+    assert torch.take_along_dim(cost, cols.unsqueeze(-1), dim=-1).max() < ot_coupling._BLOCKED, cols
+
+
+def test_cpu_threads_solve_each_assignment_exactly() -> None:
+    """The CPU path of large assignments (SciPy over threads) returns permutations as cheap as the reference solver's."""
+    torch.manual_seed(0)
+    cost = torch.rand(5, 40, 40)
+    got, ref = ot_coupling._assign_cpu(cost), ot_coupling.batch_linear_assignment(cost).long()
+    total = lambda a: torch.take_along_dim(cost, a.unsqueeze(-1), dim=-1).sum((1, 2))
+    assert all(torch.equal(row.sort().values, torch.arange(40)) for row in got), "not a permutation"
+    assert torch.allclose(total(got), total(ref)), (total(got), total(ref))

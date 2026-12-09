@@ -107,13 +107,13 @@ class BaseDist:
     def _draw_prior(self, ds_t: DataStruct, rng) -> Tensor:
         """Samples every event of ``ds_t`` from its prior.
 
-        In training the outgoing slots are OT-coupled to the data (``model_conf.ot_coupling``). Returns ``x_0``
-        (B, L, 7); ``rng`` as in ``gen_base_wrapper``.
+        In training the outgoing slots are OT-coupled to the data (``model_conf.ot_coupling``: exact, or Sinkhorn for
+        large events). Returns ``x_0`` (B, L, 7); ``rng`` as in ``gen_base_wrapper``.
         """
         self._set_prior(ds_t)
         prior = self.gen_base(ds_t, rng)
         if self.rc.ot_coupling and self.model.training:
-            prior = ot_couple(prior, ds_t, self.rc.manifold)
+            prior = ot_couple(prior, ds_t, self.rc.manifold, self.rc.ot_coupling)
         return prior
 
     def _set_prior(self, ds_t: DataStruct) -> None:
