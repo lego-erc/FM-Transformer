@@ -84,6 +84,8 @@ Devices, precision, compile, seeds (`init_seed`, `data_seed`), logging (Comet, o
 optimizer state) come from the YAML's `run` / `logging` sections. `warmup_cosine`'s `total_steps` is the trainer's
 exact step count (`run.dataset_size` only sizes a construction placeholder); an optional `run.max_steps` ends
 training after that many optimizer steps if `run.epochs` has not, and the schedule then spans exactly those steps.
+`run.accumulate_grad_batches > 1` compiles the flow without CUDA graphs: a backward read a graph output that the next
+micro-batch's replay had overwritten.
 `scripts/preflight.py <config> [--build]` checks data, devices, `ckpt_dir` and config resolution on CPU before you
 queue for a GPU; `scripts/submit_slrm.sh <config>` submits a run to SLURM.
 

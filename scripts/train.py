@@ -154,11 +154,13 @@ if resume_from:
 
 if compile_mode == "model":  # fm: the ProjectModel as CUDA graphs (one launch per call); mult: the trunk
     # ROCm: no graphs (HIP graph replay segfaults in libamdhip64, ROCm 7.2 / torch 2.12), so one dynamic graph serves
-    # every batch shape (the flow-map teachers' event subsets change the number of rows every step)
+    # every batch shape (the flow-map teachers' event subsets change the number of rows every step). Nor with
+    # accumulate_grad_batches: a backward read a graph output that the next micro-batch's replay had overwritten.
     if torch.version.hip:
         dynamic_shape_attention()
+    graphs = train_model == "fm" and not torch.version.hip and run.get("accumulate_grad_batches", 1) == 1
     model.model = torch.compile(model.model, dynamic=bool(torch.version.hip),
-                                mode="reduce-overhead" if train_model == "fm" and not torch.version.hip else None)
+                                mode="reduce-overhead" if graphs else None)
     if train_model == "fm":  # the base draw: fused kernels instead of ~100 small eager ones
         model._draw_prior = torch.compile(model._draw_prior)
 
