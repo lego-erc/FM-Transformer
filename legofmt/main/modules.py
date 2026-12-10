@@ -18,9 +18,12 @@ _enter_frame, _leave_frame     into and out of the frame the flow works in: the 
                                (_canon_dirs) and the zoomed polar angle (_zoom_dirs)
 ```
 
+``flow_checkpoint`` turns the module's weights (its own, or a Lightning checkpoint's) into the flow's checkpoint.
+
 The config is checked where it is resolved (``legofmt/config.py``).
 """
 
+import copy
 import json
 import os
 import warnings
@@ -343,6 +346,13 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         self.model.train()
         self._opt_train()   # legacy: schedule-free
 
+    # ---- Lightning: checkpoints -------------------------------------------------------------------------------------
+
+    def on_save_checkpoint(self, checkpoint: dict) -> None:
+        """Stores the config in every Lightning checkpoint, so that one turns into the flow's checkpoint by itself
+        (``flow_checkpoint``, ``scripts/ckpt_to_pt.py``)."""
+        checkpoint["legofmt_config"] = self.rc.config
+
     # ---- plumbing ---------------------------------------------------------------------------------------------------
 
     def _lv_floor(self, rc) -> Tensor:
@@ -401,3 +411,27 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         return make_loader(dataset, bs=bs if bs is not None else self.rc.dl_conf.get("bs", 2**12), shuffle=shuffle,
                            num_workers=self.rc.dl_conf.get("num_workers", 4), batch_sampler=batch_sampler,
                            seed=loader_seed(self.rc.dl_conf), persistent=getattr(self, "_shard", None) is None)
+
+
+def flow_checkpoint(state: dict, config: dict) -> dict:
+    """Returns the flow's checkpoint ``{"state_dict", "config"}``, as ``LEGOLtng(...)`` and ``GenerateOut`` load it,
+    from a ``LEGOLtng`` state dict: the module's own, or a Lightning checkpoint's.
+
+    ```
+    state_dict                       the field's weights: state's model.vf.* (through the compile wrapper)
+    config.base_conf.base_head       state's base_head.*: the frozen head lives on the module, not on the field
+    config.model_conf.loss_weights   state's lv, lv_flow: the learned loss weights, which resume_from restores
+    ```
+
+    The tensors are moved to the CPU; ``config`` is copied.
+    """
+    state  = {k.replace("_orig_mod.", ""): v.detach().cpu() for k, v in state.items()}
+    config = copy.deepcopy(config)
+    head   = {k.removeprefix("base_head."): v for k, v in state.items() if k.startswith("base_head.")}
+    if head:
+        config["base_conf"]["base_head"] = head
+    weights = {k: state[k] for k in ("lv", "lv_flow") if k in state}
+    if weights:
+        config["model_conf"]["loss_weights"] = weights
+    return {"state_dict": {k.removeprefix("model.vf."): v for k, v in state.items() if k.startswith("model.vf.")},
+            "config": config}

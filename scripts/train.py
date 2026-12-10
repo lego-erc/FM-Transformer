@@ -40,7 +40,7 @@ import lightning as ltng
 import torch
 from legofmt.cfm.project_model import uncompiled
 from legofmt.compat import dynamic_shape_attention
-from legofmt.main.modules import LEGOLtng
+from legofmt.main.modules import LEGOLtng, flow_checkpoint
 from legofmt.config import migrate_loss_weight_keys
 from legofmt.multiplicity.model import MultModel
 
@@ -114,6 +114,14 @@ if logger:
 if log_conf["comet"]:
     logger.experiment.log_asset(str(cfg_path), file_name=cfg_path.name)
 
+# run.ckpt_every_n_steps: a Lightning checkpoint every N optimizer steps, all kept (scripts/ckpt_to_pt.py: one as a .pt)
+callbacks = []
+if run.get("ckpt_every_n_steps"):
+    from lightning.pytorch.callbacks import ModelCheckpoint
+
+    callbacks.append(ModelCheckpoint(save_top_k=-1, every_n_train_steps=int(run["ckpt_every_n_steps"]),
+                                     filename="{epoch}-{step}"))
+
 trainer = ltng.Trainer(
     max_epochs=epochs * (shards or 1),   # epochs: passes over the dataset, all of its shards
     reload_dataloaders_every_n_epochs=1 if shards else 0,
@@ -128,6 +136,7 @@ trainer = ltng.Trainer(
     limit_val_batches=run["limit_val_batches"],
     gradient_clip_val=run["gradient_clip_val"],
     accumulate_grad_batches=run.get("accumulate_grad_batches", 1),
+    callbacks=callbacks,
 )
 
 train_model = run["train_model"]
@@ -178,14 +187,6 @@ if not trainer.is_global_zero:  # one writer: concurrent torch.save to one path 
 model.rc.config["dl_conf"]["lds_args"]["data"] = "<dataset_path>"
 model.rc.config["dl_conf"]["data_path"] = None
 model.rc.config["additional"]["comet_exp_key"] = None
-if hasattr(model, "base_head"):
-    model.rc.config["base_conf"]["base_head"] = {k: v.cpu() for k, v in model.base_head.state_dict().items()}
-# The learned loss weights are parameters of the LightningModule, not of vf: save them in the config, so that
-# resume_from does not restart every loss cell at weight 1. The multiplicity model has none.
-if any(hasattr(model, k) for k in ("lv", "lv_flow")):
-    model.rc.config["model_conf"]["loss_weights"] = {
-        k: getattr(model, k).detach().cpu() for k in ("lv", "lv_flow") if hasattr(model, k)
-    }
 
 # an explicit ckpt_dir is used as is; otherwise $LEGO_CKPT_DIR (or ./checkpoints/) plus flow/ or mult/
 ckpt_dir = run.get("ckpt_dir") or os.path.join(os.environ.get("LEGO_CKPT_DIR", "./checkpoints/"),
@@ -193,9 +194,15 @@ ckpt_dir = run.get("ckpt_dir") or os.path.join(os.environ.get("LEGO_CKPT_DIR", "
 os.makedirs(ckpt_dir, exist_ok=True)
 
 model._opt_eval()
-if train_model == "fm":
-    state_dict = uncompiled(model.model).vf.state_dict()
-else:
-    model.model = uncompiled(model.model)  # keep state_dict keys free of the compile wrapper
-    state_dict = model.state_dict()
-torch.save({"state_dict": state_dict, "config": model.rc.config}, os.path.join(ckpt_dir, f"{name}.pt"))
+model.model = uncompiled(model.model)  # keep state_dict keys free of the compile wrapper
+
+
+def save(file: str) -> None:
+    """Saves the model's current weights: a flow's field, its config carrying the base head and the learned loss
+    weights (``flow_checkpoint``); a ``MultModel`` whole."""
+    pt = (flow_checkpoint(model.state_dict(), model.rc.config) if train_model == "fm"
+          else {"state_dict": model.state_dict(), "config": model.rc.config})
+    torch.save(pt, os.path.join(ckpt_dir, file))
+
+
+save(f"{name}.pt")

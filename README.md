@@ -84,6 +84,8 @@ Devices, precision, compile, seeds (`init_seed`, `data_seed`), logging (Comet, o
 optimizer state) come from the YAML's `run` / `logging` sections. `warmup_cosine`'s `total_steps` is the trainer's
 exact step count (`run.dataset_size` only sizes a construction placeholder); an optional `run.max_steps` ends
 training after that many optimizer steps if `run.epochs` has not, and the schedule then spans exactly those steps.
+`run.ckpt_every_n_steps: N` keeps a Lightning checkpoint every N optimizer steps; `scripts/ckpt_to_pt.py RUN.ckpt
+OUT.pt` turns one into the flow's `.pt` (the checkpoints carry the config).
 `run.accumulate_grad_batches > 1` compiles the flow without CUDA graphs: a backward read a graph output that the next
 micro-batch's replay had overwritten.
 `scripts/preflight.py <config> [--build]` checks data, devices, `ckpt_dir` and config resolution on CPU before you
@@ -431,7 +433,7 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/cfm/project_model.py`, `legofmt/cfm/solvers.py`, `legofmt/cfm/path_sampler.py` | `ProjectModel` keeps state/velocity on the manifold; `Solvers` mixin (`solve`, hand-unrolled euler / midpoint / rk4 steps, `log_likelihood`, `forward`); `ProductPathSampler` (the CondOT geodesic per factor, closed form). Any other solver `method` runs through flow_matching's `ODESolver` (`legofmt/legacy/solvers.py`). `legofmt/cfm/state.py`: `State(x, z)`, the tokens and the optional `edep_ae` latent as one value the solver steps and the flow-map loss compute with, and `LatentManifold`. |
 | `legofmt/cfm/edep_ae.py`, `legofmt/cfm/geom_encoder.py` | `EdepLayerAE`, the per-layer E_dep autoencoder (`model_conf.edep_ae`); `GeomEncoder`, the layered-stack summary tokens (`model_args.geom_encoder`). |
 | `legofmt/cfm/cond_pool.py` | `CondPool`, the set encoder that pools the cond scalars into one token (`model_args.cond_pool`). |
-| `legofmt/main/modules.py` | `LEGOLtng`: construction, the token maps the mixins share (`convert_pdgids`, `_canon_dirs`, `_zoom_dirs`), Lightning hooks. Behaviour lives in the mixins `TrainStep` / `BaseDist` / `Solvers`. |
+| `legofmt/main/modules.py` | `LEGOLtng`: construction, the token maps the mixins share (`convert_pdgids`, `_canon_dirs`, `_zoom_dirs`), Lightning hooks; `flow_checkpoint`, the module's weights as the flow's `.pt`. Behaviour lives in the mixins `TrainStep` / `BaseDist` / `Solvers`. |
 | `legofmt/main/train_step.py` | The loss as functions (`sd3_time`, `time_shift`, `loss_cells`, `kendall_total`) and `TrainStep`, the step that computes it (flow frame, path, flow-map term). Superseded: inverse-mask events (`mask_conf.p_forward < 1`), `t_dist: sm_norm`, reflow (`legofmt/legacy/train_step.py`). |
 | `legofmt/main/generate.py` | `GenerateOut`: chain `MultModel` + `LEGOLtng` for end-to-end sampling; counts -> slots (`fit_counts`, `slot_species`) -> the flow's tokens. Superseded: `energy_balance`, `exit_consistency`, `GenerateIn` (`legofmt/legacy/generate.py`). |
 | `legofmt/base/` | The flow's base distribution: its three distributions (`base_dists.py`), the sampler `GenerateBase` (`gen_base.py`), the per-event base head and its likelihood fit (`nn.py`, `nn_fit.py`), the `BaseDist` mixin (`interface.py`), the E_dep token's unit (`edep_whiten.py`) and OT coupling (`ot_coupling.py`). Superseded options (`iso` / `iso_pos`, other `scale_dist`, the moment head) are in `legofmt/legacy/`. |
@@ -445,4 +447,4 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/main/val_metrics.py` | `ShowerValMetrics`: MMD and per-feature W1 on particle kinematics and event summaries (vendored from `lego-eval`). |
 | `legofmt/compat.py` | Loading older checkpoints: parameter renames, qk-norm scale, fp32 attention, legacy manifold strings; the dynamic-shape attention patch. |
 | `legofmt/viz/*` | Corner plots and cube plots (not used at train time). |
-| `scripts/` | `train.py`, `preflight.py`, `submit_slrm.sh`, `gen_data.py` (Geant4 via `pyg4lego`), `train_edep_ae.py`. |
+| `scripts/` | `train.py`, `preflight.py`, `submit_slrm.sh`, `gen_data.py` (Geant4 via `pyg4lego`), `train_edep_ae.py`, `ckpt_to_pt.py` (a Lightning checkpoint → the flow's `.pt`). |
