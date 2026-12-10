@@ -145,11 +145,15 @@ class TrainStep:
         return self._step(batch, _batch_idx)
 
     @torch.no_grad()
+    @torch.compiler.set_stance("force_eager")
     def validation_step(self, batch: DataStruct, _batch_idx: int | Tensor) -> Tensor:
         """Computes the validation loss and the metrics (``val_metrics``).
 
         With ``val_conf.val_data`` the batch's place in the test set seeds the loss's draws and keys the metrics' pool,
         so that a batch gets the same draws on every check and validation leaves the training noise untouched.
+        The field runs eager here, as in the metrics' generation: compiled, every batch shape validation brings
+        captured CUDA graphs of its own, and with ``val_data`` their pools grew to 27-33 GiB beside a 17 GiB training
+        peak.
         """
         if self._val_batches is None:
             loss = self._step(batch, _batch_idx)
