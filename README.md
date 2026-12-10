@@ -383,12 +383,16 @@ Resolved by `build_optimizer`. Two shapes are accepted:
         "eta_min": 1e-6, "interval": "step",
     },
 }
+# or "scheduler": {"cls": "warmup_constant", "warmup_steps": 2000, "cooldown_start": b, "cooldown_steps": b // 4}
 ```
 
 `"muon"` builds `BatchedMuon` (2D+ params get Muon; 1D params get AdamW),
 `"schedulefree"` builds `AdamWScheduleFree`. `"warmup_cosine"` builds a
 `SequentialLR(LinearLR → CosineAnnealingLR)`; under a Trainer `configure_optimizers`
-sets its `total_steps` to `trainer.estimated_stepping_batches`. Pass a class
+sets its `total_steps` to `trainer.estimated_stepping_batches`. `"warmup_constant"`
+(warmup-stable-decay) warms up linearly over `warmup_steps` (default 2000), holds the peak LR, and from
+`cooldown_start` (default never) decays it as `1 - sqrt` to zero over `cooldown_steps` (arXiv:2405.18392); a cooldown
+branch resumes (`run.resume_ckpt`) a run without one and takes its cooldown from its own config. Pass a class
 directly to bypass the registry.
 
 ### `odeint_conf` — inference-time ODE solve
@@ -438,7 +442,7 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/main/generate.py` | `GenerateOut`: chain `MultModel` + `LEGOLtng` for end-to-end sampling; counts -> slots (`fit_counts`, `slot_species`) -> the flow's tokens. Superseded: `energy_balance`, `exit_consistency`, `GenerateIn` (`legofmt/legacy/generate.py`). |
 | `legofmt/base/` | The flow's base distribution: its three distributions (`base_dists.py`), the sampler `GenerateBase` (`gen_base.py`), the per-event base head and its likelihood fit (`nn.py`, `nn_fit.py`), the `BaseDist` mixin (`interface.py`), the E_dep token's unit (`edep_whiten.py`) and OT coupling (`ot_coupling.py`). Superseded options (`iso` / `iso_pos`, other `scale_dist`, the moment head) are in `legofmt/legacy/`. |
 | `legofmt/cfm/flow_map.py` | Flow-map self-distillation loss. Superseded: the reflow teacher and the one-step `LEGOLtngDirect` / `GenerateOutDirect` models (`legofmt/legacy/reflow.py`). |
-| `legofmt/config.py`, `legofmt/optimizers.py` | Config resolution (`Resolved*Config`, manifold building, version stamps) and the optimizer registry (`BatchedMuon`, `"schedulefree"`, `"warmup_cosine"`). Superseded: schedule-free AdamW and its train/eval switch (`legofmt/legacy/optimizers.py`). |
+| `legofmt/config.py`, `legofmt/optimizers.py` | Config resolution (`Resolved*Config`, manifold building, version stamps) and the optimizer registry (`BatchedMuon`, `"schedulefree"`, `"warmup_cosine"`, `"warmup_constant"`). Superseded: schedule-free AdamW and its train/eval switch (`legofmt/legacy/optimizers.py`). |
 | `legofmt/multiplicity/model.py` | `MultModel`: autoregressive Decoder over PDG-id slots producing per-type particle counts, with the pass-through head on the trunk; `MultLoader`, its dataset. Superseded: `InvModel`, the residual and `in_embd` pass-through heads (`legofmt/legacy/mult_model.py`). |
 | `legofmt/data/write/` | Raw particles → a dataset file (`scripts/gen_data.py`). `cut.py`: `GetLEGOData`, energy cutoff, compaction and NaN padding. `norm.py`: `DataPrep`, energy normalisation, `CubeTrace` ray projection, `manifold.projx`, the per-event scalar tokens, `norm_e`, and the E_dep token's scales (log scale, margin token). `pack.py`: `pack` / `concat`, padded tensors → `PackedData`. Superseded: the linear E_dep scale and hand-set margins (`legofmt/legacy/norm.py`), `energy_kin: false`, `proj_ray: false`. |
 | `legofmt/data/load/` | A dataset file → batches (training). `packed.py`: `PackedData`, the dataset without padding, read a batch of indices at a time as a `DataStruct`; `load_dataset`, which reads it from its file; `without`, the view without pass-through or absorbed events. `loader.py`: the length-bucket batch sampler, `event_lengths` and `make_loader`. Superseded: padded tensors and raw dicts as dataset inputs (`legofmt/legacy/dataset.py`, `PaddedData`), `make_loader`'s per-item path. |

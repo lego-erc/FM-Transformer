@@ -1,15 +1,15 @@
 """Optimizer construction, and ``BatchedMuon``.
 
 Both models' training steps are bound by kernel launches; ``BatchedMuon`` is ``pytorch_optimizer.Muon``'s update with
-~5x fewer of them. The recipe is ``muon`` with the ``warmup_cosine`` schedule; schedule-free AdamW is
-:mod:`legofmt.legacy.optimizers`.
+~5x fewer of them. The recipe is ``muon`` with the ``warmup_cosine`` schedule, or ``warmup_constant`` with cooldown
+branches for annealed points along one run; schedule-free AdamW is :mod:`legofmt.legacy.optimizers`.
 """
 
 from collections import defaultdict
 
 import torch
 from pytorch_optimizer.optimizer.shampoo_utils import zero_power_via_newton_schulz_5
-from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
+from torch.optim.lr_scheduler import LambdaLR, LinearLR, CosineAnnealingLR, SequentialLR
 
 from legofmt.legacy.optimizers import schedulefree_adamw
 
@@ -174,8 +174,32 @@ def warmup_cosine(opt, total_steps, warmup_frac=0.05, eta_min=1e-6):
     ])
 
 
+def warmup_constant(opt, total_steps=None, warmup_steps=2000, cooldown_start=None, cooldown_steps=0):
+    """Constructs a linear warmup over ``warmup_steps``, then the peak LR held; from ``cooldown_start`` on, a
+    ``1 - sqrt`` cooldown to zero over ``cooldown_steps`` (warmup-stable-decay, arXiv:2405.18392).
+
+    ```
+    factor(s) = 1e-3 + (1 - 1e-3) s / warmup_steps              s < warmup_steps
+              = 1                                                s < cooldown_start (None: always)
+              = 1 - sqrt(min(1, (s - cooldown_start) / cooldown_steps))
+    ```
+
+    Without a cooldown a checkpoint is a point of the run at any step; an annealed point is a branch that resumes
+    (``run.resume_ckpt``) the checkpoint of step ``b`` with ``cooldown_start: b``. ``factor`` is a plain
+    function, which ``LambdaLR`` leaves out of its state, so a resumed schedule takes these arguments from the config.
+    ``total_steps`` is not used.
+    """
+    def factor(s):
+        if s < warmup_steps:
+            return 1e-3 + (1 - 1e-3) * s / warmup_steps
+        if cooldown_start is None or s < cooldown_start:
+            return 1.0
+        return 1 - min(1.0, (s - cooldown_start) / max(1, cooldown_steps)) ** 0.5
+    return LambdaLR(opt, factor)
+
+
 OPTIMIZERS = {"muon": muon_factory, "schedulefree": schedulefree_adamw}   # schedulefree: legacy
-SCHEDULERS = {"warmup_cosine": warmup_cosine}
+SCHEDULERS = {"warmup_cosine": warmup_cosine, "warmup_constant": warmup_constant}
 
 
 def build_optimizer(params, opt_conf):
