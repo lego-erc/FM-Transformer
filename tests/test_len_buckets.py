@@ -455,6 +455,16 @@ def test_merge_sparse_fills_every_bucket_in_use(counts, need, to) -> None:
     assert need == 0 or counts.sum() < need or bool((held[held > 0] >= need).all())
 
 
+def test_the_pack_bucket_is_never_merged() -> None:
+    """``len_buckets: auto`` merges sparse buckets into longer ones, but not the pack bucket: merged into the sparse
+    buckets above it, every short event was batched unpacked (P4, 09.12: 665 events per batch, no pack batch)."""
+    lengths = torch.cat((torch.randint(4, 9, (1000,), generator=torch.Generator().manual_seed(0)),
+                         torch.tensor([10, 15])))
+    s = LengthBucketBatchSampler(lengths, (8, 12, 16), bs=4, max_tokens=64, min_batches=16, pack_delta=-1)
+    assert (s.bucket_of[:1000] == 0).all() and s.pack[2] > 0
+    assert s.bucket_of[1000:].tolist() == [2, 2]   # the longer buckets still merge among themselves
+
+
 def test_group_sampler_merges_buckets_too_sparse_for_min_batches() -> None:
     """A bucket with fewer than ``min_batches`` batches is merged into a longer one. With fine buckets the few longest
     events do not fill a batch of their own; skipped, they would never be trained on."""

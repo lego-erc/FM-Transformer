@@ -39,8 +39,8 @@ class LengthBucketBatchSampler(DistributedSampler):
         world_size:  the number of DDP processes.
         max_tokens:  a bucket of length ``b`` takes ``max_tokens // b`` events per batch (at least one) instead of
             ``bs``.
-        min_batches: a bucket with fewer batches per epoch is merged into a longer one (``merge_sparse``). 0: no
-            merging; a bucket with too few events for one batch is never sampled.
+        min_batches: a bucket with fewer batches per epoch is merged into a longer one (``merge_sparse``); the pack
+            bucket never is. 0: no merging; a bucket with too few events for one batch is never sampled.
         pack_delta:  ``len_mode: pack`` (``cfm/packing.py``): the first bucket, of length ``L``, is packed. Its batch
             holds random events of it until their sequence tokens (``lengths + pack_delta``) reach ``budget``, so
             that they fill at most ``PACK_FILL`` of ``max_tokens // L`` rows of L slots. None: no packing.
@@ -51,7 +51,9 @@ class LengthBucketBatchSampler(DistributedSampler):
         buckets = torch.as_tensor(buckets)
         self.bs_of = torch.full_like(buckets, bs) if max_tokens is None else (max_tokens // buckets).clamp(min=1)
         bucket_of = torch.searchsorted(buckets, torch.as_tensor(lengths), out_int32=True)
-        merged = merge_sparse(torch.bincount(bucket_of, minlength=len(buckets)), min_batches * self.bs_of * world_size)
+        counts, need = torch.bincount(bucket_of, minlength=len(buckets)), min_batches * self.bs_of * world_size
+        k = int(pack_delta is not None)   # the pack bucket stays its own: merged, its events would be batched unpacked
+        merged = torch.cat((torch.arange(k), merge_sparse(counts[k:], need[k:]) + k))
         self.bucket_of = merged.int()[bucket_of]
         self.counts = torch.bincount(self.bucket_of, minlength=len(buckets))
         self.seed, self.rank, self.world_size, self.epoch = seed, rank, world_size, 0
