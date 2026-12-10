@@ -184,8 +184,8 @@ def warmup_constant(opt, total_steps=None, warmup_steps=2000, cooldown_start=Non
               = 1 - sqrt(min(1, (s - cooldown_start) / cooldown_steps))
     ```
 
-    Without a cooldown a checkpoint is a point of the run at any step; an annealed point is a branch that resumes
-    (``run.resume_ckpt``) the checkpoint of step ``b`` with ``cooldown_start: b``. ``factor`` is a plain
+    Without a cooldown a checkpoint is usable at any step (with ``run.ema_decay``); an annealed point is a branch that
+    resumes (``run.resume_ckpt``) the checkpoint of step ``b`` with ``cooldown_start: b``. ``factor`` is a plain
     function, which ``LambdaLR`` leaves out of its state, so a resumed schedule takes these arguments from the config.
     ``total_steps`` is not used.
     """

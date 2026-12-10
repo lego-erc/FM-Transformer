@@ -86,6 +86,15 @@ exact step count (`run.dataset_size` only sizes a construction placeholder); an 
 training after that many optimizer steps if `run.epochs` has not, and the schedule then spans exactly those steps.
 `run.ckpt_every_n_steps: N` keeps a Lightning checkpoint every N optimizer steps; `scripts/ckpt_to_pt.py RUN.ckpt
 OUT.pt` turns one into the flow's `.pt` (the checkpoints carry the config).
+`run.ema_decay` (Lightning >= 2.6) keeps a weight EMA: its checkpoints hold the average as `state_dict` and the trained
+weights as `current_model_state`, validation sees the average, and the run saves the trained weights as `<name>.pt`
+and the average as `<name>_ema.pt` (`ckpt_to_pt.py --ema`: the average). A run that resumes such a checkpoint without
+`ema_decay` continues from the trained weights. The average has no bias correction: after n steps it still holds
+`decay^n` of the initial weights (8 % at 25k steps with 0.9999), so use it from about `4.6 / (1 - decay)` steps on.
+With `warmup_constant` (below) this is the scaling study's protocol: one constant-LR run whose checkpoints are usable
+as they are (EMA 0.9993: test MSE 1.098 against 1.143 raw at 38.7k steps on P4), and cooldown branches, each a run
+that resumes the checkpoint of step `b` with `cooldown_start: b`, for annealed points (1.082 after the cooldown at
+38.7k; the EMA adds nothing there, so score a branch's trained weights).
 `run.accumulate_grad_batches > 1` compiles the flow without CUDA graphs: a backward read a graph output that the next
 micro-batch's replay had overwritten.
 `scripts/preflight.py <config> [--build]` checks data, devices, `ckpt_dir` and config resolution on CPU before you

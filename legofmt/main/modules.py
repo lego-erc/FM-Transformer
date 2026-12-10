@@ -353,6 +353,16 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         (``flow_checkpoint``, ``scripts/ckpt_to_pt.py``)."""
         checkpoint["legofmt_config"] = self.rc.config
 
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Resumes the trained weights from a ``run.ema_decay`` run's checkpoint when this run has no EMA (a cooldown
+        branch without one, say): such a checkpoint holds the average as ``state_dict`` and the trained weights as
+        ``current_model_state``, and Lightning would load the average."""
+        if "current_model_state" not in checkpoint:
+            return
+        from lightning.pytorch.callbacks import WeightAveraging   # Lightning >= 2.6, as such a checkpoint
+        if not any(isinstance(cb, WeightAveraging) for cb in self.trainer.callbacks):
+            checkpoint["state_dict"] = checkpoint["current_model_state"]
+
     # ---- plumbing ---------------------------------------------------------------------------------------------------
 
     def _lv_floor(self, rc) -> Tensor:

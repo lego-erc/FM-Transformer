@@ -3,7 +3,7 @@
     python scripts/train.py <config>
 
 Rank 0 saves ``{"state_dict", "config"}`` as ``<run.name>.pt``; a flow's config carries the fitted base head and the
-learned loss weights.
+learned loss weights. With ``run.ema_decay`` that is the trained weights, and ``<run.name>_ema.pt`` the weight average.
 """
 
 import argparse
@@ -115,12 +115,19 @@ if log_conf["comet"]:
     logger.experiment.log_asset(str(cfg_path), file_name=cfg_path.name)
 
 # run.ckpt_every_n_steps: a Lightning checkpoint every N optimizer steps, all kept (scripts/ckpt_to_pt.py: one as a .pt)
-callbacks = []
+# run.ema_decay: a weight EMA (Lightning >= 2.6), the average in those checkpoints' state_dict
+callbacks, trained = [], {}
 if run.get("ckpt_every_n_steps"):
     from lightning.pytorch.callbacks import ModelCheckpoint
 
     callbacks.append(ModelCheckpoint(save_top_k=-1, every_n_train_steps=int(run["ckpt_every_n_steps"]),
                                      filename="{epoch}-{step}"))
+if run.get("ema_decay"):   # fit ends by copying the average into the model: the trained weights are kept first
+    from lightning.pytorch.callbacks import EMAWeightAveraging, LambdaCallback
+
+    callbacks += [LambdaCallback(on_train_end=lambda _, m: trained.update(
+                      {k: v.detach().clone() for k, v in m.state_dict().items()})),
+                  EMAWeightAveraging(decay=float(run["ema_decay"]))]
 
 trainer = ltng.Trainer(
     max_epochs=epochs * (shards or 1),   # epochs: passes over the dataset, all of its shards
@@ -205,4 +212,7 @@ def save(file: str) -> None:
     torch.save(pt, os.path.join(ckpt_dir, file))
 
 
+if trained:   # run.ema_decay: the model holds the average now
+    save(f"{name}_ema.pt")
+    model.load_state_dict({k.replace("_orig_mod.", ""): v for k, v in trained.items()})
 save(f"{name}.pt")
