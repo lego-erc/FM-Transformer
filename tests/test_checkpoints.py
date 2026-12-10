@@ -1,5 +1,5 @@
-"""A flow run's checkpoints: ``flow_checkpoint`` (scripts/train.py's .pt, scripts/ckpt_to_pt.py) and the Lightning
-checkpoints of a run with a weight EMA (``run.ema_decay``)."""
+"""A flow run's checkpoints: ``flow_checkpoint`` (scripts/train.py's .pt, scripts/ckpt_to_pt.py), a base head shared
+from a file (``base_conf.base_head``), and the Lightning checkpoints of a run with a weight EMA (``run.ema_decay``)."""
 
 import json
 
@@ -29,6 +29,17 @@ def test_flow_checkpoint_is_the_field_with_its_head_and_loss_weights_in_the_conf
     compiled = {"model._orig_mod." + k[6:] if k.startswith("model.") else k: v for k, v in m.state_dict().items()}
     assert _same(flow_checkpoint(compiled, m.rc.config)["state_dict"], vf)   # through torch.compile's wrapper
     assert _same(LEGOLtng(pt).model.vf.state_dict(), vf)
+
+
+@pytest.mark.parametrize("as_flow", [False, True], ids=["head", "flow_checkpoint"])
+def test_a_base_head_loads_frozen_from_a_file(tmp_path, as_flow):
+    """``base_conf.base_head`` names a file: a head's state dict, or a flow checkpoint whose config carries one."""
+    m = _shaken(LEGOLtng(_lik_config()))
+    f = tmp_path / "head.pt"
+    torch.save(flow_checkpoint(m.state_dict(), m.rc.config) if as_flow else m.base_head.state_dict(), f)
+    shared = LEGOLtng(_lik_config(base_head=str(f)))
+    assert not any(p.requires_grad for p in shared.base_head.parameters())
+    assert _same(shared.base_head.state_dict(), m.base_head.state_dict())
 
 
 def _model(pk) -> LEGOLtng:

@@ -175,6 +175,10 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     migrate_loss_weight_keys(model_conf)
     migrate_psd_keys(model_conf)
     _cube_symmetry_off(model_conf, model_conf.get("cuboid_dim"))
+    base_conf = config.get("base_conf") or {}
+    if isinstance(base_conf.get("base_head"), str):   # a file: a head's state dict, or a flow checkpoint carrying one
+        saved = torch.load(base_conf["base_head"], map_location="cpu", weights_only=False)
+        base_conf["base_head"] = saved["config"]["base_conf"]["base_head"] if "config" in saved else saved
     c = {f.name: model_conf.get(f.name, f.default) for f in fields(ResolvedLEGOConfig) if f.default is not MISSING}
     if c["ot_coupling"] is True:   # older configs and checkpoints: the exact coupling
         c["ot_coupling"] = "exact"
