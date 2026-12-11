@@ -25,8 +25,8 @@ output    the species stay vocabulary indices (pdgids_of: the PDG ids); the E_de
 ```
 
 The momentum in ``cond`` must be energy-scaled, not unit-norm, or the event is conditioned on a ~1 MeV particle. The
-output stays on the model's scales; ``dp.denorm_out_energy`` decodes an outgoing energy to MeV, with ``pdgids_of``'s
-ids.
+output stays on the model's scales; ``physical=True`` returns it instead as a dict of named quantities in MeV and mm
+(``DataPrep.decode``), which needs no knowledge of the scales or of the token layout.
 ``gen_model_w_g4_args`` takes Geant4-shaped arguments instead. The energy balance and exit consistency
 (``odeint_conf``) and ``GenerateIn``, the reverse direction, are :mod:`legofmt.legacy.generate`.
 """
@@ -215,7 +215,7 @@ class GenerateOut(torch.nn.Module):
         self.cuboid_dim = self.proj_ray.cuboid_dim
 
     def __call__(self, cond: torch.Tensor, prepped: bool = False, passthrough: bool = True, rng=None,
-                 gt_mult: torch.Tensor | None = None):
+                 gt_mult: torch.Tensor | None = None, physical: bool = False):
         """Generates the outgoing particles and E_dep of a batch of incoming particles.
 
         Args:
@@ -230,6 +230,7 @@ class GenerateOut(torch.nn.Module):
             gt_mult:     (B, S), each event's counts per species of the multiplicity model's ``ptypes``, e.g. the
                 data's: the flow generates them, and the multiplicity model is not sampled (``gen_batch``). None: the
                 sampled counts.
+            physical:    return the events as named quantities in MeV and mm instead of the tokens.
 
         Returns:
             ``(sols, mask, attn_mask)``: the tokens (B, L, 8) on the model's scales, the species index in the last
@@ -237,8 +238,23 @@ class GenerateOut(torch.nn.Module):
             the loss mask (B, L), 1 on the generated tokens; the attention mask (B, L), True on the real tokens.
             With ``model_conf.edep_ae`` the E_dep layers [MeV] are left in ``self.edep_layers`` (None without).
 
+            With ``physical``, a dict (``DataPrep.decode``), N the outgoing slots:
+
+            ```
+            E_dep          (B,)          MeV, deposited in the volume
+            E_dep_layers   (B, n_layers) MeV, only with model_conf.edep_ae
+            passthrough    (B,)          the incoming particle crossed without interacting
+            E_in           (B,)          MeV;  pdgid_in (B,): its PDG id;  each conditioning value by name, as given
+            mask           (B, N)        True on a real outgoing particle
+            pdgid          (B, N)        int64 PDG id, 0 on the other slots
+            E_kin          (B, N)        MeV, kinetic; NaN on the other slots, like the two below
+            direction      (B, N, 3)     the unit momentum direction
+            position       (B, N, 3)     mm, the exit point on the surface, the volume centred at 0
+            ```
+
         Raises:
-            ValueError: ``rng`` does not hold one key per event, or ``gt_mult`` is not (B, S).
+            ValueError: ``rng`` does not hold one key per event, ``gt_mult`` is not (B, S), or ``physical`` without
+                ``Size`` among the conditioning values.
         """
         rng       = rng_on(rng, cond)
         raw, cond = cond, self._model_cond(cond, prepped)
@@ -258,6 +274,10 @@ class GenerateOut(torch.nn.Module):
             size, dirs = _F(sols).cond("Size"), sols[:, self.n_prefix:, 1:7]   # its edges, its particles' directions
             size.copy_(permute_axes(size, back))
             dirs.copy_(permute_axes(dirs, back))
+        if physical:
+            out = self.dp.decode(sols, attn_mask, pid_in, self.pdgids_of(_F(sols).out_pid))
+            layers = {} if self.edep_layers is None else {"E_dep_layers": self.edep_layers}
+            return {**out, **layers, "passthrough": pt_mask}
         return sols, mask, attn_mask
 
     def _model_cond(self, cond: torch.Tensor, prepped: bool) -> torch.Tensor:
@@ -388,7 +408,7 @@ class GenerateOut(torch.nn.Module):
     # ---- Geant4-shaped arguments ------------------------------------------------------------------------------------
 
     def gen_model_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, passthrough=True,
-                            rng=None, gt_mult=None, **scalars):
+                            rng=None, gt_mult=None, physical=False, **scalars):
         """Generates events from Geant4-shaped arguments.
 
         Each argument has 1 or B rows. Row b is generated ``n`` times: ``B * n`` events, ordered by row
@@ -409,6 +429,7 @@ class GenerateOut(torch.nn.Module):
             passthrough: as in ``__call__``.
             rng:         as in ``__call__``, with ``B * n`` keys in the events' order.
             gt_mult:     as in ``__call__``, with ``B * n`` rows in the events' order.
+            physical:    as in ``__call__``: the dict of named quantities in MeV and mm, in place of the one below.
             scalars:     (1 or B,) each, any other conditioning scalar by name, e.g. the material descriptors
                 ``ZoverA``, ``X0``, ``LambdaI``, ``wH`` of pyg4lego's NIST materials.
 
@@ -428,6 +449,8 @@ class GenerateOut(torch.nn.Module):
             and the event's incoming energy and pdgid.
         """
         cond = self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, scalars)
+        if physical:
+            return self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult, physical=True)
         sols, _, _ = self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult)
         s = _F(sols)
         e_in = self.dp.pen.from_scalar(s.in_mom, s.in_energy).norm(dim=-1)

@@ -2,7 +2,8 @@
 
 A raw particle is ``[E_kin, p (3), x (3), pdgid]`` (MeV, mm). ``prep`` converts it to what a dataset file stores, every
 energy in MeV. ``norm_e`` puts the energies on the model scale when the file is loaded, so a dataset holds no
-parameter of a model (``max_energy``, the margins).
+parameter of a model (``max_energy``, the margins). ``decode`` turns tokens on the model scale back into named
+quantities in MeV and mm (``GenerateOut(..., physical=True)``).
 
 ```
 energy     incoming   e_in [MeV]   --norm_e-->  log(e_in / cutoff) / log(max_energy / cutoff)
@@ -53,8 +54,8 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from legofmt.compat import dataset_already_normalised, edep_margin_keys
-from legofmt.data.struct import (_F, cond_dim, cond_positions, cond_scalars, n_prefix, set_layout, species_values,
-                                 vocab_index)
+from legofmt.data.struct import (_F, _M, cond_dim, cond_positions, cond_scalars, n_prefix, set_layout,
+                                 species_values, vocab_index)
 from legofmt.geometry.energy_proj import EnergyProjections
 from legofmt.geometry.geom_trafos import AngleZoom, permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace
@@ -352,6 +353,54 @@ class DataPrep:
         s.edep.copy_(self.norm_edep_margin(s.edep, s.in_energy[..., 0], s.in_pid))   # reads e_in in MeV: first
         s.in_energy.copy_(self.pen.to_scalar_e(s.in_energy))
         return (s.full, m, am, *map(self.norm_edep_layer, edep_layers))
+
+    # ---- the model scale -> named quantities in MeV and mm --------------------------------------------------------
+
+    def decode(self, f: Tensor, am: Tensor, pid_in: Tensor, pid: Tensor) -> dict[str, Tensor]:
+        """Returns the tokens as named quantities in MeV and mm: ``prep`` and ``norm_e`` turned round.
+
+        ```
+        E_in        |from_scalar(dir, e)|                                                  MeV
+        E_dep       denorm_edep_margin(edep, E_in, pdgid_in)                               MeV
+        E_kin       denorm_out_energy(e, E_in, pdgid_in, pdgid)                            MeV
+        direction   the momentum's direction, as stored
+        position    Size / 2 * u / |u|_inf,   u the stored direction of x / d              mm, the volume centred at 0
+        ```
+
+        Each conditioning value comes back by its name, as the tokens hold it. ``mask`` is True on a real outgoing
+        particle; on the other slots the values are NaN and ``pdgid`` is 0. A real particle whose values came out NaN
+        keeps its mask. The graph is kept: the density design differentiates through it.
+
+        Args:
+            f:      (B, L, 8), the tokens on the model scale.
+            am:     (B, L), True on the real tokens.
+            pid_in: (B,), the incoming PDG id.
+            pid:    (B, N), the outgoing PDG ids, int64: exact for a nucleus too, so the tokens' species channel is not
+                read.
+
+        Raises:
+            ValueError: ``Size`` is not a conditioning value, or a legacy ``cuboid_dim`` cuboid has one Size value:
+                the exit point has no scale in mm.
+        """
+        if "Size" not in cond_scalars():
+            raise ValueError("decode needs Size among the cond_scalars: the exit point in mm is Size / 2 * u / |u|_inf")
+        if cond_dim("Size") == 1 and (self.ppa.cuboid_dim != 1).any():   # legacy
+            raise ValueError("decode: a model_conf.cuboid_dim cuboid with one Size value has no fixed edge in mm")
+        s    = _F(f)
+        e_in = self.pen.from_scalar(s.in_mom, s.in_energy).norm(dim=-1)
+        mask = _M(am).out_p & (pid != 0)
+        u    = s.out_pos
+        half = s.cond("Size").reshape(len(f), 1, -1) / 2   # a cube's half edge, or a cuboid's three
+        e    = self.denorm_out_energy(s.out_energy, e_in[:, None], pid_in[:, None], pid)
+        return {"E_dep":     self.denorm_edep_margin(s.edep, e_in, pid_in),
+                "E_in":      e_in,
+                "pdgid_in":  pid_in,
+                **{n: s.cond(n) for n in cond_scalars()},
+                "mask":      mask,
+                "pdgid":     torch.where(mask, pid, 0),
+                "E_kin":     e.masked_fill(~mask, torch.nan),
+                "direction": s.out_mom.masked_fill(~mask[..., None], torch.nan),
+                "position":  (half * u / u.abs().amax(-1, keepdim=True)).masked_fill(~mask[..., None], torch.nan)}
 
     # ---- the outgoing energy: the margin scale, turned round -----------------------------------------------------
 
