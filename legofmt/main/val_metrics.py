@@ -219,7 +219,7 @@ WASS_SPECIES = (22, 11, -11, 2112, 2212, 211, -211)   # one class each; any othe
 WASS_WMIN, WASS_WSPLIT, WASS_NNULL, WASS_NPROJ = 2000, 4, 40, 128   # the study's defaults
 # the sliced W2's fixed projections: of the 8-D joint state (seed 0) and of a direction (seed 1)
 _PROJ8, _PROJ3 = (F.normalize(torch.randn(WASS_NPROJ, d, generator=torch.Generator().manual_seed(seed),
-                                           dtype=torch.float64), dim=-1) for d, seed in ((8, 0), (3, 1)))
+                                           dtype=torch.float64, device="cpu"), dim=-1) for d, seed in ((8, 0), (3, 1)))
 
 
 def wass_features(e_in, edep, beam, e_out, mom, pos, pid_out, active, cut: float, n_dec: int) -> dict:

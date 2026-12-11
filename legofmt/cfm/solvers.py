@@ -364,10 +364,11 @@ class Solvers:
         if spec is None:
             return self._solve(ds_t, x_init=base, rng=rng, **kw)
         lengths, order = ds_t.am.full.sum(1).sort()
-        buckets = torch.tensor(resolve_len_buckets(spec, L_max))
+        buckets = torch.tensor(resolve_len_buckets(spec, L_max), device="cpu")
         counts  = torch.bincount(torch.searchsorted(buckets.to(lengths.device), lengths), minlength=len(buckets)).cpu()
         buckets, counts = buckets[counts > 0], counts[counts > 0]
-        tops    = cheapest_groups(counts, buckets, SOLVE_COST) if spec == "auto" else torch.arange(len(buckets))
+        tops    = (cheapest_groups(counts, buckets, SOLVE_COST) if spec == "auto"
+                   else torch.arange(len(buckets), device="cpu"))
         ds_t, base = ds_t[order], base[order]
         sols, lats, a = [], [], 0
         for L, b in zip(buckets[tops].tolist(), counts.cumsum(0)[tops].tolist()):
@@ -488,14 +489,14 @@ def cheapest_groups(counts: Tensor, buckets: Tensor, solve_cost: int) -> Tensor:
         index, up to its own.
     """
     K, cum = len(counts), F.pad(counts.cumsum(0), (1, 0))
-    best, start = torch.zeros(2, K + 1, dtype=torch.long)
+    best, start = torch.zeros(2, K + 1, dtype=torch.long, device=counts.device)
     for j in range(1, K + 1):   # the cheapest way to solve buckets 0 .. j-1 ends in a group start[j] .. j-1
         best[j], start[j] = (best[:j] + solve_cost + buckets[j - 1] * (cum[j] - cum[:j])).min(0)
     tops, j = [], K
     while j > 0:
         tops.append(j - 1)
         j = int(start[j])
-    return torch.tensor(tops[::-1])
+    return torch.tensor(tops[::-1], device=counts.device)
 
 
 def _time_grid(time_grid, step_size: float, method: str, reverse: bool, like: Tensor) -> Tensor:
