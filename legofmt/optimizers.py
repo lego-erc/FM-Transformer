@@ -5,6 +5,7 @@ Both models' training steps are bound by kernel launches; ``BatchedMuon`` is ``p
 branches for annealed points along one run; schedule-free AdamW is :mod:`legofmt.legacy.optimizers`.
 """
 
+import functools
 from collections import defaultdict
 
 import torch
@@ -229,7 +230,8 @@ def _ns_stacked(xs, steps):
     return [zero_power_via_newton_schulz_5(x, num_steps=steps) for x in xs]
 
 
-_NS_GRAPHED = torch.compile(_ns_stacked, dynamic=False, mode="reduce-overhead")   # every group in one CUDA graph
+# every group in one CUDA graph; built at the first CUDA step, so importing legofmt does not load inductor
+_NS_GRAPHED = functools.cache(lambda: torch.compile(_ns_stacked, dynamic=False, mode="reduce-overhead"))
 
 
 def _newton_schulz(upd, groups, ps, steps):
@@ -239,7 +241,7 @@ def _newton_schulz(upd, groups, ps, steps):
     A group is one batched NS call; on CUDA all groups are one CUDA graph: one launch instead of ~25 per group.
     """
     xs   = [torch.stack([upd[i].flatten(1) for i in idx]) for idx in groups]
-    outs = (_NS_GRAPHED if xs[0].is_cuda else _ns_stacked)(xs, steps)
+    outs = (_NS_GRAPHED() if xs[0].is_cuda else _ns_stacked)(xs, steps)
     # one cast per group; unbind/view are free
     return [[oi.reshape(ps[i].shape) for i, oi in zip(idx, o.contiguous().to(ps[idx[0]].dtype).unbind(0))]
             for idx, o in zip(groups, outs)]
