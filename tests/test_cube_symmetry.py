@@ -18,7 +18,7 @@ def test_round_trip_and_canonical_face() -> None:
     torch.manual_seed(0)
     dirs = torch.nn.functional.normalize(torch.randn(500, 5, 3), dim=-1)
     pos = torch.nn.functional.normalize(torch.randn(500, 3), dim=-1)
-    face, g = cs.face_of(pos), torch.randint(8, (500,))
+    face, g = cs.pick_map(pos), torch.randint(8, (500,))
     assert torch.allclose(cs.uncanonicalize(cs.canonicalize(dirs, face, g), face, g), dirs, atol=1e-6)
     assert torch.allclose(cs.uncanonicalize(cs.canonicalize(dirs, face), face), dirs, atol=1e-6)
     pc = cs.canonicalize(pos.unsqueeze(1), face, g).squeeze(1)

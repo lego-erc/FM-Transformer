@@ -20,6 +20,7 @@ from legofmt.data.struct import DataStruct, _F, _M
 from legofmt.geometry.geom_trafos import GeomTrafos
 from legofmt.geometry.material import x0_gcm2
 from legofmt.geometry.raytracing_proj import CubeTrace
+from legofmt.geometry.symmetry_projections import CubeSymmetry, CuboidSymmetry
 from legofmt.legacy.dataset import PaddedData
 from legofmt.data.write.pack import concat, pack
 from legofmt.main.generate import GenerateOut
@@ -339,13 +340,15 @@ def test_base_head_reads_a_cuboids_edges(edges, chord) -> None:
     assert torch.allclose(log_t, want.expand(2), atol=1e-5)
 
 
-def _gen(tmp_path, cuboid: bool = True, **model_conf) -> GenerateOut:
+def _gen(tmp_path, cuboid: bool = True, mult: dict | None = None, **model_conf) -> GenerateOut:
+    """Returns a generator of a tiny flow on ``_token_config`` (``model_conf`` keys set) and a multiplicity model of
+    the config ``mult`` (None: ``_mult_config``)."""
     torch.manual_seed(0)
     cfg = _token_config(cuboid)
     cfg["model_conf"].update(model_conf)
     m = LEGOLtng({"state_dict": {}, "config": cfg})
     torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, tmp_path / "flow.pt")
-    return GenerateOut(str(tmp_path / "flow.pt"), str(_save_mult_ckpt(tmp_path)), device="cpu")
+    return GenerateOut(str(tmp_path / "flow.pt"), str(_save_mult_ckpt(tmp_path, mult)), device="cpu")
 
 
 def _g4(gen: GenerateOut, size: torch.Tensor, **scalars) -> dict:
@@ -396,11 +399,63 @@ def test_a_cube_model_takes_three_equal_edges_only(tmp_path) -> None:
         _g4(gen, torch.tensor([SLAB]))
 
 
-def test_canon_sym_stays_for_a_cube_and_is_turned_off_for_a_cuboid() -> None:
-    assert LEGOLtng({"state_dict": {}, "config": _token_config(False, canon_sym=True)}).rc.canon_sym
-    with pytest.warns(UserWarning, match="canon_sym turned off"):
-        m = LEGOLtng({"state_dict": {}, "config": _token_config(True, canon_sym=True)})
-    assert not m.rc.canon_sym and m.sym is None
+def test_canon_sym_takes_a_cubes_symmetry_or_a_cuboids() -> None:
+    cube   = LEGOLtng({"state_dict": {}, "config": _token_config(False, canon_sym=True)})
+    cuboid = LEGOLtng({"state_dict": {}, "config": _token_config(True, canon_sym=True)})
+    assert type(cube.sym) is CubeSymmetry and type(cuboid.sym) is CuboidSymmetry and cuboid.rc.canon_sym
+
+
+def test_the_flow_works_in_a_cuboids_canonical_frame() -> None:
+    """``canon_sym`` on a cuboid: in the flow's frame the incoming position is in the (+, +) quadrant of the +x face
+    and the Size token's numbers are swapped like the axes (the slab is left through its thin axis: 10 first);
+    leaving the frame gives the stored tokens back."""
+    batch, _, _ = _raw([SLAB, CUBE])
+    prep = _prep_tokens()
+    m = LEGOLtng({"state_dict": {}, "config": _token_config(canon_sym=True)})
+    stored = pack(*prep(batch), n_prefix=4)[torch.arange(2)]
+    ds_t, frame = m._enter_frame(stored)
+    assert (ds_t.f.in_pos >= 0).all() and (ds_t.f.in_pos.argmax(-1) == 0).all()
+    assert torch.equal(ds_t.f.cond("Size"), torch.tensor([[10.0, 100.0, 100.0], CUBE]))
+    assert torch.equal(m._leave_frame(ds_t.f.full, ds_t, frame), stored.f.full)
+
+
+def test_the_multiplicity_model_reads_a_cuboid_in_its_canonical_frame() -> None:
+    """``mm_conf.canon_sym`` on a cuboid: an incoming particle whose position is on the +y face enters the input
+    projection with y first, mirrored in x and z, the cuboid's edges in that order."""
+    torch.manual_seed(0)
+    m = MultModel({"state_dict": {}, "config": _pt_mult_config(cond_scalars=TOKENS, cond_dims={"Size": 3},
+                                                               canon_sym=True)})
+    mom, pos = F.normalize(torch.tensor([[0.2, 1.0, 0.3], [-0.4, 1.0, -0.2]]), dim=-1)
+    x    = torch.cat((torch.tensor([1.0, 18.0, 39.95, 100.0, 50.0, 10.0, 0.5]), mom, pos)).unsqueeze(0)
+    want = torch.cat((torch.tensor([1.0, 18.0, 39.95, 50.0, 100.0, 10.0, 0.5]),
+                      mom[[1, 0, 2]] * torch.tensor([1, -1, -1]),
+                      torch.tensor([50.0, 20.0, 10.0]))).unsqueeze(0)   # the position on the cube of half-edge 50
+    assert torch.allclose(m.proj_in(x), m.proj_in_(want), atol=1e-6)
+
+
+def test_generate_mirrors_the_events_of_a_mirrored_gun(tmp_path) -> None:
+    """``canon_sym`` on a cuboid: a gun mirrored in x, y and z (which no rotation does) generates the mirrored
+    events. The flow's frame decides that; the untrained multiplicity model samples the same counts for both guns
+    with or without its own ``canon_sym``, which only runs here."""
+    gen = _gen(tmp_path, canon_sym=True,
+               mult=_pt_mult_config(cond_scalars=TOKENS, cond_dims={"Size": 3}, canon_sym=True))
+
+    def run(mirror):
+        torch.manual_seed(0)
+        with torch.no_grad():
+            return gen.gen_model_w_g4_args(4, pos=torch.tensor([[-5.0, 30.0, 10.0]]) * mirror,
+                                           mom=torch.tensor([[1.0, 0.3, 0.2]]) * mirror, energy=torch.tensor([150.0]),
+                                           density=torch.tensor([1.0]), size=torch.tensor([SLAB]),
+                                           pdgids=torch.tensor([22]), Z=torch.tensor([18.0]), A=torch.tensor([39.95]))
+
+    mirror = torch.tensor([-1.0, -1.0, -1.0])
+    a, b = run(torch.ones(3)), run(mirror)
+    assert torch.equal(b["per_event"]["E_dep"], a["per_event"]["E_dep"])
+    assert torch.equal(b["per_event"]["Size"], torch.tensor([SLAB]).expand(4, 3))   # on the caller's axes again
+    assert torch.isfinite(a["per_particle"]["Outgoing"]).any()
+    for k in ("Incoming", "Outgoing"):
+        want = a["per_particle"][k] * torch.cat((torch.ones(1), mirror, mirror, torch.ones(1)))
+        assert torch.allclose(b["per_particle"][k], want, atol=1e-5, equal_nan=True)
 
 
 def test_a_training_step_and_the_count_model_run_on_the_token_layout() -> None:

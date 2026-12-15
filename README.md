@@ -286,7 +286,7 @@ Top-level FM options:
 | `overflow_delta` | `0.0` | Legacy (`legofmt/legacy/train_step.py`). Sentinel offset: zero-valued outgoing-energy cells (the full-energy atom, `E_out >= E_in`) and zero-deposit E_dep targets are written to `-overflow_delta`, so the flow can separate the atom from the continuum. |
 | `energy_border` | `False` | The field is evaluated with the energy of the generated outgoing particles held in `[0, 1]`, and an energy outside moves on the straight line that reaches the border at `t = 1`: `v = (border - e) / (1 - t)`. No training path leaves `[0, 1]`, so the field is untrained outside (`legofmt/cfm/project_model.py`). Needs `overflow_delta: 0`. |
 | `proj_ray` | `True` (read by `DataPrep` only) | At prep-time, ray-trace the incoming position onto the unit-cube surface via `CubeTrace`. |
-| `canon_sym` | `False` | Canonicalise directions onto a reference cube face before the flow and undo it after (`CubeSymmetry`). Cube only: a cuboid (a three-edge `Size`, or a `cuboid_dim` with unequal sides) turns it off with a warning. |
+| `canon_sym` | `False` | Canonicalise directions onto a reference cube face before the flow and undo it after (`CubeSymmetry`). A cuboid with a three-edge `Size` is also mirrored into the (+, +) quadrant of that face, the three numbers of its `Size` swapped like the axes (`CuboidSymmetry`). A `cuboid_dim` with unequal sides (legacy) turns it off with a warning. |
 | `sym_aug` | `False` | With `canon_sym`: a random in-face symmetry per event on top of the canonicalisation (training and generation). |
 | `cuboid_dim` | from `meta.json`, else a cube | Legacy (the plate and stack datasets): one fixed shape for every event, for the ray trace and the position direction (that of `x / cuboid_dim`). A three-edge `Size` replaces it; the two together raise. |
 | `exclude_passthrough` | `False` | Train only on events where the primary interacted (`E_dep > 0` or `n_out != 1`); the count model's pass-through token emits the rest. |
@@ -353,7 +353,7 @@ reproduces exactly, while fresh configs use the library default of 10.
 |---|---|---|
 | `cond_scalars` | from `meta.json`, else `("Density",)` | Per-event conditioning scalars prepended to the incoming token; the input width is derived as `len(cond_scalars) + 7`. |
 | `max_energy`, `edep_log_min` | from `meta.json`, `None` | Normalisation of the incoming energy scalar (`GenerateOut` rebases the input when the flow's ceiling differs) and of E_dep, as for the flow. |
-| `canon_sym` | `False` | Canonicalise the incoming direction onto a reference cube face (`proj_in`). |
+| `canon_sym` | `False` | Canonicalise the incoming direction onto a reference cube face (`proj_in`); a cuboid as in `model_conf.canon_sym`. |
 | `train_inverse` | `False` | Also train `InvModel` (incoming PID from the outgoing set), needed by `GenerateIn`; `inv_h_dim`, `inv_n_layers`, `inv_n_heads`, `inv_model_args` default to the count model's. |
 | `h_dim` | `512` | Hidden dim of the Decoder. |
 | `n_layers`, `n_heads` | `6`, `8` | Decoder depth and heads. |
@@ -456,7 +456,7 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/data/write/` | Raw particles → a dataset file (`scripts/gen_data.py`). `cut.py`: `GetLEGOData`, energy cutoff, compaction and NaN padding. `norm.py`: `DataPrep`, energy normalisation, `CubeTrace` ray projection, `manifold.projx`, the per-event scalar tokens, `norm_e`, and the E_dep token's scales (log scale, margin token). `pack.py`: `pack` / `concat`, padded tensors → `PackedData`. Superseded: the linear E_dep scale and hand-set margins (`legofmt/legacy/norm.py`), `energy_kin: false`, `proj_ray: false`. |
 | `legofmt/data/load/` | A dataset file → batches (training). `packed.py`: `PackedData`, the dataset without padding, read a batch of indices at a time as a `DataStruct`; `load_dataset`, which reads it from its file; `without`, the view without pass-through or absorbed events. `loader.py`: the length-bucket batch sampler, `event_lengths` and `make_loader`. Superseded: padded tensors and raw dicts as dataset inputs (`legofmt/legacy/dataset.py`, `PaddedData`), `make_loader`'s per-item path. |
 | `legofmt/data/struct.py` | The token layout: `DataStruct(f, m, am)`, the `_F` / `_M` views, and the process-global `set_layout`. |
-| `legofmt/geometry/*` | `ProductManifold`, `GeomTrafos` (direction sampling, cartesian↔spherical, `to_cuboid`), `CubeTrace`, `EnergyProjections`, `CubeSymmetry`. |
+| `legofmt/geometry/*` | `ProductManifold`, `GeomTrafos` (direction sampling, cartesian↔spherical, `to_cuboid`), `CubeTrace`, `EnergyProjections`, `CubeSymmetry`, `CuboidSymmetry`. |
 | `legofmt/main/val_metrics.py` | `ShowerValMetrics`: MMD and per-feature W1 on particle kinematics and event summaries (vendored from `lego-eval`). |
 | `legofmt/compat.py` | Loading older checkpoints: parameter renames, qk-norm scale, fp32 attention, legacy manifold strings; the dynamic-shape attention patch. |
 | `legofmt/viz/*` | Corner plots and cube plots (not used at train time). |

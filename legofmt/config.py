@@ -174,7 +174,7 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     model_args = model_conf["model_args"]
     migrate_loss_weight_keys(model_conf)
     migrate_psd_keys(model_conf)
-    _cube_symmetry_off(model_conf, model_conf.get("cuboid_dim"))
+    _cube_symmetry_off(model_conf)
     base_conf = config.get("base_conf") or {}
     if isinstance(base_conf.get("base_head"), str):   # a file: a head's state dict, or a flow checkpoint carrying one
         saved = torch.load(base_conf["base_head"], map_location="cpu", weights_only=False)
@@ -337,7 +337,6 @@ def _resolve_from_checkpoint_mult(config: dict, state_dict: dict) -> ResolvedMul
 
 def _build_resolved_mult(config: dict, state_dict: dict | None, data=None) -> ResolvedMultConfig:
     mm_conf = config["mm_conf"]
-    _cube_symmetry_off(mm_conf)
     c = {f.name: mm_conf.get(f.name, f.default) for f in fields(ResolvedMultConfig) if f.default is not MISSING}
     ptypes, ptypes_in = torch.as_tensor(mm_conf["ptypes"]), torch.as_tensor(mm_conf["ptypes_in"])
     set_layout(tuple(mm_conf.get("cond_scalars", ("Density",))), mm_conf.get("cond_dims"))
@@ -592,17 +591,13 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
                              "prototype (feat/edep-latents) is not supported.")
 
 
-def _cube_symmetry_off(conf: dict, cuboid_dim=None) -> None:
-    """Turns ``canon_sym`` off in ``conf`` (a model_conf or mm_conf), with a warning, for a cuboid: a cuboid's Size
-    (cond_dims) or a non-cube cuboid_dim.
-
-    ``canon_sym`` rotates every face onto +x, a symmetry of a cube only.
-    """
-    cuboid = (conf.get("cond_dims") or {}).get("Size") == 3 or bool(cuboid_dim and len(set(cuboid_dim)) > 1)
-    if conf.get("canon_sym") and cuboid:
-        warnings.warn("canon_sym is a cube symmetry and this is a cuboid (a three-edge Size or a non-cube cuboid_dim): "
-                      "canon_sym turned off", UserWarning, stacklevel=3)
-        conf["canon_sym"] = False
+def _cube_symmetry_off(model_conf: dict) -> None:
+    """Turns ``canon_sym`` off in ``model_conf``, with a warning, for a non-cube cuboid_dim (legacy)."""
+    cuboid_dim = model_conf.get("cuboid_dim")
+    if model_conf.get("canon_sym") and cuboid_dim and len(set(cuboid_dim)) > 1:
+        warnings.warn("canon_sym rotates every face onto +x, and the fixed edges of a non-cube cuboid_dim cannot be "
+                      "swapped like the axes (a three-edge Size can): canon_sym turned off", UserWarning, stacklevel=3)
+        model_conf["canon_sym"] = False
 
 
 def _check_mult(mm_conf: dict, dl_conf: dict, meta: dict) -> None:

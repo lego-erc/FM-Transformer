@@ -14,8 +14,8 @@ This file builds the parts, and holds the Lightning hooks and the token maps the
 ```
 convert_pdgids                 raw pdgid -> vocabulary index
 species_idx                    the same, for tokens that may already hold indices
-_enter_frame, _leave_frame     into and out of the frame the flow works in: the canonical cube frame
-                               (_canon_dirs) and the zoomed polar angle (_zoom_dirs)
+_enter_frame, _leave_frame     into and out of the frame the flow works in: the canonical frame of the cube or
+                               cuboid (_canon_dirs) and the zoomed polar angle (_zoom_dirs)
 ```
 
 ``flow_checkpoint`` turns the module's weights (its own, or a Lightning checkpoint's) into the flow's checkpoint.
@@ -60,7 +60,7 @@ from legofmt.data.write.norm import DataPrep, EnergyZoom
 from legofmt.cfm.path_sampler import ProductPathSampler
 from legofmt.geometry.geom_trafos import AngleZoom, zoom_polar
 from legofmt.geometry.raytracing_proj import CubeTrace
-from legofmt.geometry.symmetry_projections import CubeSymmetry
+from legofmt.geometry.symmetry_projections import canon_symmetry
 
 from legofmt.config import resolve_legoltng_config
 from legofmt.optimizers import build_optimizer
@@ -91,7 +91,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         # the parts; reordering them changes the initial weights a seed gives
         self.model       = self._build_model(rc)
         self.gen_base    = GenerateBase(rc.config)
-        self.sym         = CubeSymmetry() if rc.canon_sym else None
+        self.sym         = canon_symmetry() if rc.canon_sym else None
         self.val_metrics = ShowerValMetrics()
         self._val_batches, self._val_cursor = None, 0   # val_conf.val_data: its batches, rotated after every check
         self.ps          = ProductPathSampler(rc.manifold)
@@ -159,8 +159,8 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         """Returns the batch in the frame the flow works in, and the frame, for ``_leave_frame``.
 
         ```
-        canon_sym     every forward event rotated onto the canonical cube face; aug: a random symmetry g of that face
-                      on top
+        canon_sym     every forward event in the canonical frame of its cube or cuboid (``_canon_dirs``); aug: a
+                      random symmetry g of the canonical face on top
         dir_zoom      the outgoing polar angles zoomed about the incoming direction (only with zoom)
         energy_zoom   the outgoing energies zoomed at their E_in end (only with zoom)
         ```
@@ -175,13 +175,13 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
 
         Returns:
             ``(ds_t, (face, g, fwd))``: the batch in the frame (without its ``edep_layers`` once it is rotated or
-            zoomed); (B,), each event's entry face (None without ``canon_sym``); (B,), each event's ``g`` in 0..7
-            (None without ``aug``); (B,), the forward events.
+            zoomed); (B,), ``pick_map`` of each event's incoming position (None without ``canon_sym``); (B,), each
+            event's ``g`` in 0..7 (None without ``aug``); (B,), the forward events.
         """
         fwd = ds_t.m.fwd
         face = g = None
         if self.sym is not None:
-            face = self.sym.face_of(ds_t.f.in_pos)
+            face = self.sym.pick_map(ds_t.f.in_pos)
             g    = randint_like(8, face, rng, stream) if aug else None
             ds_t = DataStruct(self._canon_dirs(ds_t.f.full, face, fwd, g=g), ds_t.m.full, ds_t.am.full)
         if zoom and self.rc.dir_zoom:
@@ -208,11 +208,12 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
                     g: Tensor | None = None) -> Tensor:
         """Rotates the momentum and position directions onto the canonical cube face (``canon_sym``), or back.
 
-        Only the incoming and outgoing tokens of forward events are rotated.
+        Only the incoming and outgoing tokens of forward events are rotated. A cuboid's Size token has its three
+        numbers swapped like the axes (``CuboidSymmetry``).
 
         Args:
             x:       (B, L, 7 or 8), the tokens, with or without the pdgid channel.
-            face:    (B,), the face each event enters through (``CubeSymmetry.face_of``).
+            face:    (B,), ``pick_map`` of each event's incoming position.
             fwd:     (B,), the forward events.
             inverse: rotate back from the canonical frame.
             g:       (B,), each event's symmetry of the canonical face, in 0..7 (``sym_aug``), or None.
@@ -223,7 +224,11 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         rot = self.sym.uncanonicalize if inverse else self.sym.canonicalize
         mom, pos = rot(torch.stack((_F(x).mom, _F(x).pos), dim=-2), face, g).unbind(-2)
         particles = torch.arange(x.shape[-2], device=x.device) >= self.rc.n_prefix
-        return with_dirs(x, particles & fwd.unsqueeze(1), mom, pos)
+        x = with_dirs(x, particles & fwd.unsqueeze(1), mom, pos)
+        if self.sym.cuboid:
+            size = _F(x).cond("Size")
+            size.copy_(torch.where(fwd.unsqueeze(1), self.sym.permute_size(size, face, g, inverse), size))
+        return x
 
     def _zoom_energy(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False) -> Tensor:
         """Zooms each outgoing energy ``u`` at its E_in end, ``u = 0`` (``energy_zoom``), or back.

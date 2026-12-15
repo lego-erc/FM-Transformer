@@ -4,7 +4,8 @@
 sequence       S slots, one per outgoing species s = 0 .. S-1 in ptypes order; the tokens are
                [incoming, n_0, ..., n_{S-2}], and slot s reads the incoming token and the counts before n_s
 incoming       h_in = proj_in([scalars, e, mom, pos on the cuboid]) + embd_pp[incoming species]
-               the directions in the canonical cube frame (canon_sym; sym_aug: a random symmetry of that face on top)
+               the directions in the canonical cube frame (canon_sym; sym_aug: a random symmetry of that face on top),
+               a cuboid's Size swapped like the axes
 count token    embd_in[s, n_s]: the count of species s, read by the slots after it
 trunk          a causal Decoder over the sequence, h_in also its adaptive-norm condition;  out_s at slot s
 counts         P(n_s | n_<s, incoming) = softmax(out_s W_s + b_s)             one linear head per slot
@@ -42,9 +43,9 @@ from legofmt.compat import fp32_attention, needs_fp32_attention
 from legofmt.data.load.packed import load_dataset
 from legofmt.data.load.loader import loader_seed, make_loader, split_val
 from legofmt.data.write.norm import DataPrep
-from legofmt.data.struct import cond_scalars, vocab_index
+from legofmt.data.struct import cond_dim, cond_scalars, vocab_index
 from legofmt.geometry.geom_trafos import GeomTrafos
-from legofmt.geometry.symmetry_projections import CubeSymmetry
+from legofmt.geometry.symmetry_projections import canon_symmetry
 from legofmt.legacy.mult_model import InvModel, ResidualHead, inverse_pid, inverse_tensors
 from legofmt.legacy.optimizers import ScheduleFreeSwitch, default_schedulefree, opt_is_schedulefree
 from legofmt.config import resolve_mult_config
@@ -133,7 +134,11 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         self.register_buffer("ptypes_in", rc.ptypes_in)
         self.geom_trafos = GeomTrafos()
         self.register_buffer("pos_scale", rc.pos_scale, persistent=False)
-        self.sym = CubeSymmetry() if rc.canon_sym else None
+        self.sym = canon_symmetry() if rc.canon_sym else None
+        cols = [n for n in cond_scalars() for _ in range(cond_dim(n))]   # each conditioning value's name
+        # a cuboid's Size: the columns of its 3 edges among the conditioning values
+        size_cols = torch.tensor([i for i, n in enumerate(cols) if n == "Size"])
+        self.register_buffer("size_cols", size_cols, persistent=False)
 
         # the trunk
         self.model = ContinuousTransformerWrapper(
@@ -173,7 +178,8 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
     # ---- the network ------------------------------------------------------------------------------------------------
 
     def proj_in(self, x: Tensor, rng=None, stream: int = SYM_COUNT) -> Tensor:
-        """Embeds the incoming token: its directions in the canonical cube frame, its position on the cuboid.
+        """Embeds the incoming token: its directions in the canonical cube frame, its position on the cuboid; a
+        cuboid's Size swapped like the axes (``CuboidSymmetry``).
 
         Without the species, which ``embd_pp_`` adds. Out of place throughout: ``log_prob`` differentiates through it.
 
@@ -187,9 +193,12 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         """
         scalars, mom, pos = x.split((x.shape[-1] - 6, 3, 3), dim=-1)
         if self.sym is not None:   # the canonical cube frame; sym_aug: a random symmetry of that face on top
-            face = self.sym.face_of(pos)
+            face = self.sym.pick_map(pos)
             g    = randint_like(8, face, rng, stream) if self.rc.sym_aug else None
             mom, pos = self.sym.canonicalize(torch.stack((mom, pos), dim=-2), face, g).unbind(-2)
+            if self.sym.cuboid:
+                size    = self.sym.permute_size(scalars[:, self.size_cols], face, g)
+                scalars = scalars.index_copy(-1, self.size_cols, size)
         on_cuboid = self.geom_trafos.to_cuboid(torch.cat((mom, pos), dim=-1), d=self.pos_scale)
         return self.proj_in_(torch.cat((scalars, on_cuboid), dim=-1))
 
