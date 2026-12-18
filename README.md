@@ -415,6 +415,7 @@ Used by `LEGOLtng.forward` / `LEGOLtng.solve`:
 | `time_grid` | `None` | Explicit grid (list or tensor), used as given. |
 | `amp` | `additional.precision` | Autocast dtype of the solve (`"bf16"`, `"32"`, ...). |
 | `len_buckets` | `"auto"` | Solve events grouped by length at their bucket's padded length. `"auto"`: the buckets of `dl_conf.len_buckets: auto`, neighbours run as one group wherever a solve of their own would cost more than their padding (`solvers.cheapest_groups`); a list: taken as given (`max_seq_l` is always one); `null`: one solve at full length. |
+| `len_mode`, `len_pack` | `None`, `64` | `"pack"`: the events of at most `len_pack` tokens are solved several to a row of `len_pack` slots, with attention only within an event (`legofmt/cfm/packing.py`, as `dl_conf.len_mode: pack`), in pieces of at most `solvers.GEN_SLOTS` slots (`split_size` rows if fewer); the longer events by `len_buckets` (no packing with `null`). The same events up to rounding; P4, 2^16 events a `GenerateOut` call, H100, compiled and bf16: +9 / +18 / +20 % events per second at 1 / 4 / 8 Euler steps, peak memory 48.6 -> 36.1 GiB. Not with `edep_ae`, `geom_encoder`, `compile_dynamic: false` or `compile_buckets`. |
 | `compile_buckets` | `None` | Pad chunk row counts to these sizes, so a field compiled per shape (`compile_dynamic: false`) sees few of them. |
 | `sym_rand` | `False` | With `canon_sym`: random in-face symmetry at generation even without `sym_aug`. |
 | `split_size` | `None` | Chunk the batch dim when solving to bound memory. |

@@ -297,13 +297,14 @@ class CFMTrafo_x(LegacyField):
         ```
         slots     event b's sequence tokens take the slots at[b], at[b] + 1, ... of the R L slots (``packing.Packer``);
                   slot R L, past the rows, takes the padding tokens and every token of an event with at[b] = R L
-        embed     forward's, per slot: each token's inputs (x, one-hot, generated, event, energy z) are copied to its
-                  slot first, as R L is well below B L
+        embed     forward's, per slot: each token's inputs (x, mask / type / species index, event, energy z) are copied
+                  to its slot first and the one-hot is built there, as R L is well below B L
         encoder   attention only within an event; a slot's condition is its event's emb(t, d) on a generated token,
                   emb(1, 0) on a conditioning one (``event_cond.slot_condition``)
         read-out  forward's, per slot, copied back to (B, L, in_dim); 0 on the tokens outside the sequence
         ```
-        Arguments as ``forward``'s; not with ``geom_encoder`` or ``lat_dim`` (``config._check_lego``).
+        Arguments as ``forward``'s; not with ``geom_encoder`` or ``lat_dim`` (``config._check_lego``; generation:
+        ``Solvers._solve_by_length``).
         """
         B, L = mask.shape
         gen, end = mask == 1, R * L
@@ -313,15 +314,14 @@ class CFMTrafo_x(LegacyField):
             seq, pooled = attn_mask & ((col == 1) | (col >= self.n_prefix)), 1
         slot = torch.where(seq & (at < end).unsqueeze(1), (at + pooled).unsqueeze(1) + seq.cumsum(1) - 1, end).flatten()
         to_slots = lambda q: q.new_zeros(end + 1, q.shape[-1]).index_copy(0, slot, q.flatten(0, 1))   # (B, L, C)
-        oh   = self._one_hot(mask, types, pdgids)
-        ev   = torch.arange(1, B + 1, device=x.device).view(B, 1, 1).expand(B, L, 1)    # 0 marks an empty slot
-        cols = torch.cat((x, oh.to(x.dtype), gen.unsqueeze(-1).to(x.dtype), ev.to(x.dtype)), dim=-1)
-        x_s, oh_s, gen_s, ev_s = to_slots(cols).split((x.shape[-1], oh.shape[-1], 1, 1), dim=-1)
-        gen_s, ev_s = gen_s[:, 0] > 0.5, ev_s[:, 0].long()
+        ev   = torch.arange(1, B + 1, device=x.device).view(B, 1).expand(B, L)    # 0 marks an empty slot
+        ids  = torch.stack((mask.long(), types.expand(B, L), pdgids[..., 0].long(), ev), dim=-1)
+        x_s, (m_s, ty_s, pd_s, ev_s) = to_slots(x), to_slots(ids).unbind(-1)
+        oh_s = self._one_hot(m_s[None], ty_s, pd_s[None])[0] * (ev_s > 0).unsqueeze(-1)   # 0 on empty slots: 2 % faster
 
         c_con, c_gen = self._time_conditions(t, d, B)
         table = torch.cat((c_con[:1, 0], c_gen[:, 0]))          # entry 0: emb(1, 0); entry b: event b's emb(t, d)
-        pick  = torch.where(gen_s, ev_s, 0)
+        pick  = torch.where(m_s == 1, ev_s, 0)
         emb   = table.index_select(0, pick)
         h     = self._embed(x_s, oh_s) + emb
         if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen, to_slots)
@@ -334,7 +334,7 @@ class CFMTrafo_x(LegacyField):
         block = (ev_r.unsqueeze(2) == ev_r.unsqueeze(1)) & (ev_r > 0).unsqueeze(1)    # (R, L, L): one event, real key
         condition = slot_condition(table, pick[:end]) if self._per_event_cond else rows(emb)
         h = self.vf.attn_layers(self.vf.emb_dropout(rows(h)), attn_mask=block.unsqueeze(1), condition=condition)
-        v = self._project_out(h, rows(gen_s), rows(oh_s))
+        v = self._project_out(h, rows(m_s), rows(oh_s))
         return torch.cat((v.flatten(0, 1), v.new_zeros(1, v.shape[-1]))).index_select(0, slot).view(B, L, -1)
 
     @property

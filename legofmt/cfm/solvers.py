@@ -44,6 +44,7 @@ from flow_matching.solver import ODESolver
 from legofmt.rng import LATENT, normal_like, rng_sub
 from legofmt.data.struct import DataStruct, _F, keep_wide_cond
 
+from legofmt.cfm.packing import Packer, ffd
 from legofmt.cfm.project_model import is_compiled, uncompiled
 from legofmt.cfm.state import LatentManifold, State, moved, no_latent, state_field
 from legofmt.compat import dynamic_shape_attention
@@ -54,6 +55,9 @@ from legofmt.config import amp_dtype, resolve_len_buckets
 # ``len_buckets: auto``: the fixed cost of one more solve, in the tokens it could have processed instead
 # (``cheapest_groups``). On the 256 x 6 field, generation time is flat for values from 2000 to 8000, eager and compiled.
 SOLVE_COST = 4_000
+# ``len_mode: pack``: the most slots of one packed solve. They bound its memory, which the float64 embedding sets
+# (``CFMTrafo_x._embed``: 7 values per one-hot entry and slot); 2 ** 17 ran 1 % slower (P4, 2 ** 16 events a call).
+GEN_SLOTS = 2 ** 18
 
 
 # ---- one step ----------------------------------------------------------------------------------------------------
@@ -161,6 +165,7 @@ class Solvers:
         return_intermediates: bool = False,
         buckets: list[int] | None = None,
         rng=None,
+        model=None,
     ) -> Tensor:
         """Integrates the flow along a time grid.
 
@@ -177,6 +182,8 @@ class Solvers:
             return_intermediates: return the state at every grid point.
             buckets:              tile every chunk up to one of these batch sizes (``chunked``).
             rng:                  keys the base and the latent on the event (``legofmt.rng.EventRNG``).
+            model:                the field to call: a ``packing.Packer`` placed for this batch, which ``split_size``
+                and ``buckets`` must leave whole; None: ``self.model``.
 
         Returns:
             The state at the grid's end (B, L, 7), or at every grid point (T, B, L, 7); E_dep is a deposit. With
@@ -189,11 +196,11 @@ class Solvers:
         if grid[0] > 0:                                          # a start past t = 0 is a deposit: to the flow's unit
             x0 = self._edep_whiten(x0, ds_t)
         x1 = self._solve_in_chunks(ds_t, pdgids_idx, x0, z0, grid, step_size, method, return_intermediates,
-                                   split_size, buckets)
+                                   split_size, buckets, model)
         return self._edep_whiten(x1, ds_t, inverse=True)
 
     def _steps(self, method: str, x: Tensor, time_grid: Tensor, return_intermediates: bool = False,
-               z: Tensor | None = None, **extras):
+               z: Tensor | None = None, model=None, **extras):
         """Integrates ``x`` along ``time_grid`` with manifold ``euler`` / ``midpoint`` / ``rk4`` steps.
 
         Only the generated tokens (``mask == 1``) move; the ``model_conf.edep_ae`` latent ``z`` is integrated
@@ -205,6 +212,7 @@ class Solvers:
             time_grid:            (T,), the times to step through.
             return_intermediates: return every grid point's state.
             z:                    (B, K), the latent's start; None: no latent.
+            model:                the field to call; None: ``self.model``.
             extras:               the field's keyword inputs: ``mask``, ``attn_mask``, ``types``, ``pdgids``.
 
         Returns:
@@ -213,7 +221,7 @@ class Solvers:
         """
         step  = _STEPPED[method]
         man   = LatentManifold(self.model.manifold)
-        field = state_field(self.model, extras, clone=method == "rk4")
+        field = state_field(self.model if model is None else model, extras, clone=method == "rk4")
         gen   = (extras["mask"] == 1).unsqueeze(-1)
         s     = State(x, no_latent(x) if z is None else z)
         path  = [s]
@@ -356,29 +364,54 @@ class Solvers:
             a list    these buckets, one solve for each that holds events
             None      one ``_solve`` at the batch's full length
 
+        With ``odeint_conf.len_mode: pack`` (not with ``len_buckets: null``) the events of at most ``len_pack`` (default
+        64) tokens are solved in rows of that many slots instead (``packing.Packer``, as in training), in pieces of at
+        most ``GEN_SLOTS`` slots (``split_size`` rows if fewer). A piece takes every k-th event in length order: its
+        short events fill the rows that its events of over ``len_pack / 2`` tokens leave half empty.
+
         ``base`` (B, L, 7) is the ``x_init`` of ``_solve``; ``rng`` and ``kw`` go to ``_solve`` too. Returns the
         solutions in the batch's order, padded back to its length ``L``.
         """
         L_max = ds_t.am.full.shape[1]
-        spec = self.rc.odeint_conf.get("len_buckets", "auto")   # read per call: lego_eval sets it after construction
+        cfg  = self.rc.odeint_conf                         # read per call: lego_eval sets it after construction
+        spec = cfg.get("len_buckets", "auto")
         if spec is None:
             return self._solve(ds_t, x_init=base, rng=rng, **kw)
         lengths, order = ds_t.am.full.sum(1).sort()
-        buckets = torch.tensor(resolve_len_buckets(spec, L_max), device="cpu")
-        counts  = torch.bincount(torch.searchsorted(buckets.to(lengths.device), lengths), minlength=len(buckets)).cpu()
-        buckets, counts = buckets[counts > 0], counts[counts > 0]
-        tops    = (cheapest_groups(counts, buckets, SOLVE_COST) if spec == "auto"
-                   else torch.arange(len(buckets), device="cpu"))
+        n = lengths.cpu()
+        groups, a = [], 0                     # (events in length order, the length they are solved at, _solve's kw)
+        if cfg.get("len_mode") == "pack":
+            if self.rc.n_lat or self.model.vf.geom is not None or (cfg.get("fwd_compile") and (
+                    not cfg.get("compile_dynamic", True) or cfg.get("compile_buckets"))):
+                raise ValueError("odeint_conf.len_mode pack: packed rows hold no edep_ae latent and no geom_encoder "
+                                 "tokens, and their shapes change from call to call, which a static or CUDA-graph "
+                                 "compile (compile_dynamic: false, compile_buckets) recompiles or records anew.")
+            L = min(cfg.get("len_pack", 64), L_max)
+            a = int((n <= L).sum())                        # the events of at most L tokens lead the length order
+            seq = n[:a].numpy() + self.model.vf.seq_delta
+            slots = min(GEN_SLOTS, (kw.get("split_size") or GEN_SLOTS) * L)
+            k = -(-ffd(seq, L)[2] * L // slots) if a else 0   # ffd's rows, not tokens: 33-token events fill rows half
+            groups += [(slice(i, a, k), L, dict(model=Packer(self.model, seq[i::k], L, base.device), split_size=None,
+                                                buckets=None)) for i in range(k)]
+        if a < len(n):
+            buckets = torch.tensor(resolve_len_buckets(spec, L_max), device="cpu")
+            counts  = torch.bincount(torch.searchsorted(buckets, n[a:]), minlength=len(buckets))
+            buckets, counts = buckets[counts > 0], counts[counts > 0]
+            tops    = (cheapest_groups(counts, buckets, SOLVE_COST) if spec == "auto"
+                       else torch.arange(len(buckets), device="cpu"))
+            for L, b in zip(buckets[tops].tolist(), (a + counts.cumsum(0)[tops]).tolist()):
+                groups.append((slice(a, b), L, {}))
+                a = b
         ds_t, base = ds_t[order], base[order]
-        sols, lats, a = [], [], 0
-        for L, b in zip(buckets[tops].tolist(), counts.cumsum(0)[tops].tolist()):
-            sol = self._solve(ds_t[a:b].trim(L), x_init=base[a:b, :L], rng=rng_sub(rng, order[a:b]), **kw)
+        sols, lats = [], []
+        for ev, L, extra in groups:
+            sol = self._solve(ds_t[ev].trim(L), x_init=base[ev, :L], rng=rng_sub(rng, order[ev]), **(kw | extra))
             sols.append(F.pad(sol, (0, 0, 0, L_max - L)))
             lats.append(self._edep_latents)
-            a = b
+        back = torch.cat([order[ev] for ev, _, _ in groups]).argsort()
         if self.rc.n_lat:
-            self._edep_latents = torch.cat(lats).index_select(0, order.argsort())
-        return torch.cat(sols, dim=-3).index_select(-3, order.argsort())
+            self._edep_latents = torch.cat(lats).index_select(0, back)
+        return torch.cat(sols, dim=-3).index_select(-3, back)
 
     def _x_start(self, ds_t: DataStruct, x_init: Tensor | None, rng) -> Tensor:
         """Returns ``x_init``, or a sample of the base when it is None; padding holds the incoming token's values."""
@@ -398,7 +431,7 @@ class Solvers:
 
     def _solve_in_chunks(self, ds_t: DataStruct, pdgids_idx: Tensor, x0: Tensor, z0: tuple, grid: Tensor,
                          step_size: float, method: str, return_intermediates: bool, split_size: int | None,
-                         buckets: list[int] | None) -> Tensor:
+                         buckets: list[int] | None, model=None) -> Tensor:
         """Runs ``_steps`` (any other method: the legacy ODESolver) on chunks of the batch (``chunked``).
 
         The field sees ``x`` with its graph. The latent passes through ``chunked`` as extra tokens of the solution
@@ -411,7 +444,7 @@ class Solvers:
                           pdgids=pdgids_idx)
             if method not in _STEPPED: return odesolver_sample(self.model, x, grid, step_size, method,   # legacy
                                                                return_intermediates, z, **extras)
-            out = self._steps(method, x, grid, return_intermediates, *z, **extras)
+            out = self._steps(method, x, grid, return_intermediates, *z, model=model, **extras)
             return _pack_latent(*out) if z else out
 
         with _field_sees_graph(uncompiled(self.model)):

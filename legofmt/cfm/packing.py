@@ -11,6 +11,8 @@ place    first-fit decreasing of the events' sequence lengths into the rows (``f
 field    each event's tokens are copied into its slots, embedded there, the encoder runs on the rows with attention
          only within an event, the velocities are copied back (``CFMTrafo_x._packed``)
 shapes   rows and events are padded up to multiples of ROW_STEP and EVENT_STEP: a few compiled graphs
+generate odeint_conf.len_mode pack: a batch's events of at most len_pack tokens, in pieces of at most
+         ``solvers.GEN_SLOTS`` slots (``Solvers._solve_by_length``); the longer ones by length bucket
 ```
 
 A sequence token is a token the encoder runs on: with ``cond_pool`` the conditioning scalars are one pooled token

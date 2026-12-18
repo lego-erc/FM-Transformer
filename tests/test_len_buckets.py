@@ -20,6 +20,7 @@ from legofmt.main.modules import LEGOLtng
 from legofmt.config import resolve_legoltng_config, resolve_len_buckets
 from legofmt.multiplicity.model import MultModel
 
+from test_geom_encoder import _model as _geom_model
 from test_helpers import _fake_batch, _mult_config, _tiny_config
 
 L_MAX = 8          # n_prefix 2 (Density, E_dep) + incoming + 5 outgoing slots
@@ -371,6 +372,42 @@ def test_bucketed_generation_matches_unbucketed(timesteps: bool) -> None:
     assert seen[id(plain)] == {L_MAX} and seen[id(bucketed)] == {4, 6, 8}
     for a, b in zip(out_b, out_p):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6, equal_nan=True)
+
+
+@pytest.mark.parametrize("ode, len_pack, solves", [
+    ({}, 6, {(True, 6): 2 * 4, (False, 8): 4}),                    # 5 events in 2 pieces, the 8-token one by bucket
+    ({"method": "rk4"}, 6, {(True, 6): 2 * 16, (False, 8): 16}),   # 4 field calls a step
+    ({"split_size": 2}, 6, {(True, 6): 3 * 4, (False, 8): 4}),     # pieces of 2 rows: 3
+    ({}, 8, {(True, 8): 2 * 4}),                                   # all packed
+    ({}, 3, {(False, 8): 4}),                                      # none short enough: the one auto bucket
+], ids=["euler", "rk4", "split_size", "all_packed", "none_packed"])
+def test_packed_generation_matches_unbucketed(monkeypatch, ode, len_pack, solves) -> None:
+    """``odeint_conf.len_mode: pack`` solves the events of at most ``len_pack`` tokens in packed rows, in pieces of at
+    most ``GEN_SLOTS`` slots, the longer ones by bucket; the generated events are those of the unbucketed solve."""
+    import legofmt.cfm.solvers as solvers
+    monkeypatch.setattr(solvers, "GEN_SLOTS", 24)      # the short events fill 5 rows: 2 pieces
+    ode = {"method": "euler", "step_size": 0.25, **ode}
+    plain = _model(_config(odeint=dict(ode), step_cond=True))
+    packed = _model(_config(odeint=dict(ode, len_mode="pack", len_pack=len_pack), step_cond=True))
+    ds = _ragged_batch()                               # lengths 4, 5, 8, 6, 4, 5
+    calls = []
+    packed.model.register_forward_pre_hook(lambda mod, args, kwargs: calls.append(("pack" in kwargs, args[0].shape[1])),
+                                           with_kwargs=True)
+    torch.manual_seed(2)
+    out_p = plain(ds)
+    torch.manual_seed(2)
+    out_k = packed(ds)
+    assert {c: calls.count(c) for c in set(calls)} == solves
+    for a, b in zip(out_k, out_p):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6, equal_nan=True)
+
+
+def test_packed_generation_refuses_geom_encoder() -> None:
+    """Packed rows hold no ``geom_encoder`` tokens: ``len_mode: pack`` raises also when lego_eval sets it later."""
+    model = _geom_model()
+    model.rc.odeint_conf.update(method="euler", step_size=0.25, len_mode="pack")
+    with pytest.raises(ValueError, match="len_mode pack"):
+        model(_fake_batch())
 
 
 def test_cheapest_groups_minimise_tokens_plus_a_cost_per_solve() -> None:
