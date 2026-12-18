@@ -190,12 +190,13 @@ def test_keyed_counts_couple_two_count_models(generator: GenerateOut) -> None:
 
 @torch.no_grad()
 def test_keyed_counts_do_not_depend_on_the_decode_chunks(generator: GenerateOut, monkeypatch) -> None:
-    """The multiplicity model decodes at most ``DECODE_CHUNK`` events at once: keyed, every event keeps its counts."""
+    """The multiplicity model decodes at most ``DECODE_SLOTS`` events x slots at once: keyed, every event keeps its
+    counts."""
     import legofmt.multiplicity.model as mm
     mult_in, pidx = generator._mult_in(generator._model_cond(_mixed_cond(50), False))
     keys = torch.arange(len(pidx))
     whole = generator.gen_mult((mult_in, None, pidx), rng=EventRNG(keys))
-    monkeypatch.setattr(mm, "DECODE_CHUNK", 7)
+    monkeypatch.setattr(mm, "DECODE_SLOTS", 7 * generator.gen_mult.rc.max_seq_len)   # 7 events at once
     assert torch.equal(generator.gen_mult((mult_in, None, pidx), rng=EventRNG(keys)), whole)
 
 
