@@ -84,7 +84,7 @@ def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, ab
     out.out_pos.copy_(dp.ppa.exit_across_edge(out.out_mom, out.out_pos))   # no exit point across an edge
 
 
-def fit_counts(counts: torch.Tensor, max_particles: int, refill) -> torch.Tensor:
+def fit_counts(counts: torch.Tensor, max_particles: int, rng=None) -> torch.Tensor:
     """Fits each event's per-species counts into ``max_particles`` slots (module docstring, ``slots``).
 
     ```
@@ -92,23 +92,26 @@ def fit_counts(counts: torch.Tensor, max_particles: int, refill) -> torch.Tensor
     when C > M, the M - sum_s n_s slots the rounding frees take species sampled ~ c_s
     ```
 
-    An event without particles (C = 0) hands ``refill`` uniform weights, only so that it has weights to sample
-    from: none of its samples count.
+    Only the events with C > M sample the refill, and the rounding frees at most one slot per species: min(M, S)
+    samples each. A refill for every event and slot would take (M, S) uniforms an event, ~1 TB for 2 ** 16 events of
+    1646 slots and 1317 species.
 
     Args:
         counts:        (B, S), the sampled counts.
         max_particles: the slots per event.
-        refill:        a function that samples (B, max_particles) species indices from (B, S) weights.
+        rng:           keys the refill on the event (``legofmt.rng.EventRNG``), or None.
 
     Returns:
         (B, S), the fitted counts.
     """
-    total   = counts.sum(-1, keepdim=True)                                 # C
-    weights = counts.float() + (total == 0)                                # ~ c_s; uniform when C = 0
-    fitted  = (counts * (max_particles / total).clamp(max=1.0)).long()     # n_s
-    freed   = ((total > max_particles) * (max_particles - fitted.sum(-1, keepdim=True))).clamp(min=0)
-    slots   = torch.arange(max_particles, device=counts.device)
-    return fitted.scatter_add_(-1, refill(weights), (slots < freed).long())   # the first `freed` samples count
+    total  = counts.sum(-1, keepdim=True)                                  # C
+    fitted = (counts * (max_particles / total).clamp(max=1.0)).long()      # n_s
+    over   = total[:, 0] > max_particles
+    if over.any():
+        n, slots = fitted[over], torch.arange(min(max_particles, counts.shape[-1]), device=counts.device)
+        refill   = categorical(counts[over].float(), rng_sub(rng, over), REFILL, slots)   # ~ c_s
+        fitted[over] = n.scatter_add_(-1, refill, (slots < max_particles - n.sum(-1, keepdim=True)).long())
+    return fitted
 
 
 def slot_species(counts: torch.Tensor, max_particles: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -390,9 +393,7 @@ class GenerateOut(torch.nn.Module):
             ``(cond_fm, mask, attn_mask)``: the tokens (B, max_seq_l, 8) and the two masks (B, max_seq_l).
         """
         n_slots = self.max_seq_l - (self.n_prefix + 1)
-        slots   = torch.arange(n_slots, device=counts.device)
-        counts  = fit_counts(counts[:, self.ptype_idx] * self.ptype_in_mask,      # per species of the flow
-                             n_slots, lambda w: categorical(w, rng, REFILL, slots))
+        counts  = fit_counts(counts[:, self.ptype_idx] * self.ptype_in_mask, n_slots, rng)   # per species of the flow
         occupied, species = slot_species(counts, n_slots)
 
         tok = _F(self._tokens(cond, n_slots))   # [prefix, incoming, a copy of the incoming token per slot]

@@ -55,6 +55,8 @@ from legofmt.rng import COUNT, PASSTHROUGH, SYM_COUNT, SYM_PT, categorical, rand
 
 # the species the pass-through head covers unless mm_conf.passthrough_pdgids says otherwise: the neutrals
 _NEUTRAL_PDGIDS = (22, 2112, 130, 310, 12, -12, 14, -14, 3122)
+# the most events ``MultModel._decode`` samples at once: its KV cache takes ~2 MB an event (70 slots)
+DECODE_CHUNK = 2 ** 14
 
 
 def count_log_prob(logits: Tensor, counts: Tensor) -> Tensor:
@@ -320,7 +322,13 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         return counts
 
     def _decode(self, in_tok: Tensor, pdgid_in_idx: Tensor, rng=None) -> Tensor:
-        """Samples the counts slot by slot, each fed back as the next token; the trunk runs with a KV cache."""
+        """Samples the counts slot by slot, each fed back as the next token; the trunk runs with a KV cache.
+
+        Decodes at most ``DECODE_CHUNK`` events at once, to bound the KV cache; keyed counts do not depend on chunks.
+        """
+        if len(in_tok) > DECODE_CHUNK:
+            parts = (slice(a, a + DECODE_CHUNK) for a in range(0, len(in_tok), DECODE_CHUNK))
+            return torch.cat([self._decode(in_tok[p], pdgid_in_idx[p], rng_sub(rng, p)) for p in parts])
         h_in   = self.proj_in(in_tok, rng) + self.embd_pp_(pdgid_in_idx)
         counts = in_tok.new_zeros(in_tok.shape[0], self.rc.max_seq_len, dtype=torch.long)
         x, cache = h_in.unsqueeze(1), None   # the incoming token first
