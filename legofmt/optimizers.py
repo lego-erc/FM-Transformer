@@ -199,8 +199,27 @@ def warmup_constant(opt, total_steps=None, warmup_steps=2000, cooldown_start=Non
     return LambdaLR(opt, factor)
 
 
+def warmup_linear(opt, total_steps, warmup_steps=2000):
+    """Constructs a linear warmup over ``warmup_steps``, then a linear decay to zero at the run's last step
+    (decay-to-zero, arXiv:2502.15938).
+
+    ```
+    factor(s) = 1e-3 + (1 - 1e-3) s / warmup_steps              s < warmup_steps
+              = (total_steps - s) / (total_steps - warmup_steps)
+    ```
+
+    Only the last checkpoint is annealed, so every training length is its own run (``warmup_constant`` branches them
+    from one). ``total_steps`` is the trainer's exact step count (``configure_optimizers`` sets it).
+    """
+    def factor(s):
+        if s < warmup_steps:
+            return 1e-3 + (1 - 1e-3) * s / warmup_steps
+        return max(0.0, (total_steps - s) / max(1, total_steps - warmup_steps))
+    return LambdaLR(opt, factor)
+
+
 OPTIMIZERS = {"muon": muon_factory, "schedulefree": schedulefree_adamw}   # schedulefree: legacy
-SCHEDULERS = {"warmup_cosine": warmup_cosine, "warmup_constant": warmup_constant}
+SCHEDULERS = {"warmup_cosine": warmup_cosine, "warmup_constant": warmup_constant, "warmup_linear": warmup_linear}
 
 
 def build_optimizer(params, opt_conf):
