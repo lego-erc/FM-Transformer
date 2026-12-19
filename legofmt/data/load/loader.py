@@ -1,5 +1,6 @@
 """Batches of a dataset: the length-bucket sampler and the DataLoader factory.
 
+    epoch_seed                 the shuffle seed of an epoch
     LengthBucketBatchSampler   batches of events of similar length
     merge_sparse               the buckets the sampler merges because they hold too few events
     smallest_bucket            the bucket a length falls in
@@ -9,6 +10,7 @@
     make_loader                the DataLoader of both LightningModules
 """
 
+import hashlib
 import os
 
 import torch
@@ -21,12 +23,19 @@ from legofmt.cfm.packing import PACK_FILL
 from legofmt.data.load.packed import EventView
 
 
+def epoch_seed(seed: int, epoch: int) -> int:
+    """Returns the shuffle seed of ``epoch``: a hash of ``seed:epoch``, so that ``(seed, epoch + 1)`` and
+    ``(seed + 1, epoch)`` draw different shuffles, as ``seed + epoch`` would not. It has 63 bits; a CPU generator's
+    ``manual_seed`` keeps the low 32."""
+    return int.from_bytes(hashlib.blake2b(f"{seed}:{epoch}".encode(), digest_size=8).digest(), "big") >> 1
+
+
 class LengthBucketBatchSampler(DistributedSampler):
     """A batch sampler whose batches hold events of one length bucket, so that a batch can be trimmed to that length.
 
     Each epoch the events are shuffled, every bucket is cut into batches, and the batches are shuffled. The events of
     a bucket that do not fill one more batch per DDP rank are left out of that epoch. The order depends on
-    ``seed + epoch`` only, so every rank cuts the same batches and takes its own one of every ``world_size``
+    ``epoch_seed(seed, epoch)`` only, so every rank cuts the same batches and takes its own one of every ``world_size``
     consecutive batches. It is a ``DistributedSampler`` so that Lightning does not wrap it.
 
     Args:
@@ -73,7 +82,7 @@ class LengthBucketBatchSampler(DistributedSampler):
         return self.n_batches
 
     def __iter__(self):
-        gen = torch.Generator().manual_seed(self.seed + self.epoch)
+        gen = torch.Generator().manual_seed(epoch_seed(self.seed, self.epoch))
         perm = torch.randperm(len(self.bucket_of), generator=gen)
         perm = perm[self.bucket_of[perm].argsort(stable=True)]   # the shuffled events, bucket by bucket
         per_bucket, batches = perm.split(self.counts.tolist()), []   # batches: this rank's of each world_size ones
