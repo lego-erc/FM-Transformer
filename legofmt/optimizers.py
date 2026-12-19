@@ -150,16 +150,21 @@ class BatchedMuon(torch.optim.Optimizer):
         return self._shape_groups[key]
 
 
-def muon_factory(params, **kw):
-    """Constructs a ``BatchedMuon``: Muon for the weights with ``dim() >= 2``, AdamW for the rest.
+def muon_factory(params, no_decay=(), **kw):
+    """Constructs a ``BatchedMuon``: Muon for the weights with ``dim() >= 2``, AdamW for the rest; the parameters in
+    ``no_decay`` get AdamW without weight decay, in a group of their own.
 
     1-D gates and log-variances must not be orthogonalised: that would discard their magnitude.
     """
-    ps = list(params)
-    return BatchedMuon([
-        {"params": [p for p in ps if p.dim() >= 2], "use_muon": True},
-        {"params": [p for p in ps if p.dim() <  2], "use_muon": False},
-    ], **kw)
+    ps, nd = list(params), {id(p) for p in no_decay}
+    rest, nd = [p for p in ps if id(p) not in nd], [p for p in ps if id(p) in nd]
+    groups = [
+        {"params": [p for p in rest if p.dim() >= 2], "use_muon": True},
+        {"params": [p for p in rest if p.dim() <  2], "use_muon": False},
+    ]
+    if nd:
+        groups.append({"params": nd, "use_muon": False, "weight_decay": 0.0})
+    return BatchedMuon(groups, **kw)
 
 
 def warmup_cosine(opt, total_steps, warmup_frac=0.05, eta_min=1e-6):

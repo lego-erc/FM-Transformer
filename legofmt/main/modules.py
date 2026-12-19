@@ -112,7 +112,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
                 self.lv_flow = nn.Parameter(torch.zeros(1))
 
         self._opt_params = self._trained_params(head)
-        self.opt, self._lr_sched = build_optimizer(self._opt_params, rc.opt_conf)
+        self.opt, self._lr_sched = build_optimizer(self._opt_params, self._opt_conf(rc.opt_conf))
         self._opt_is_sf = opt_is_schedulefree(self.opt)  # read by lego_eval
 
         if rc.state_dict is not None:
@@ -339,7 +339,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         """Returns the optimizer, its schedule rebuilt on the trainer's exact step count."""
         if self._lr_sched is not None:  # the trainer's exact count, not scripts/train.py's dataset_size estimate
             self.rc.opt_conf["scheduler"]["total_steps"] = int(self.trainer.estimated_stepping_batches)
-            self.opt, self._lr_sched = build_optimizer(self._opt_params, self.rc.opt_conf)
+            self.opt, self._lr_sched = build_optimizer(self._opt_params, self._opt_conf(self.rc.opt_conf))
         if self._lr_sched is None:
             return self.opt
         return {"optimizer": self.opt, "lr_scheduler": self._lr_sched}
@@ -379,6 +379,14 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         if rc.edep_cell:
             floor[3] = rc.max_loss_weight_edep
         return floor
+
+    def _opt_conf(self, opt_conf: dict) -> dict:
+        """Returns ``opt_conf`` with ``lv``, ``lv_flow`` and ``step_gain`` excluded from weight decay, which would pull
+        the learned loss weights and the step gain toward 0 (``opt: muon`` only)."""
+        if opt_conf["opt"] != "muon":
+            return opt_conf
+        names = ("lv", "lv_flow", "step_gain")
+        return {**opt_conf, "no_decay": [p for n, p in self.named_parameters() if n.split(".")[-1] in names]}
 
     def _trained_params(self, head: nn.Module | None) -> list:
         """Returns the parameters the optimizer trains, in order: the field's, the base head's, the loss weights."""

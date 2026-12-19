@@ -396,7 +396,8 @@ Resolved by `build_optimizer`. Two shapes are accepted:
 # or "scheduler": {"cls": "warmup_linear", "warmup_steps": 2000}
 ```
 
-`"muon"` builds `BatchedMuon` (2D+ params get Muon; 1D params get AdamW),
+`"muon"` builds `BatchedMuon` (2D+ params get Muon; 1D params get AdamW; the flow's learned loss weights `lv`,
+`lv_flow` and its `step_gain` get AdamW without weight decay, which would pull them toward 0),
 `"schedulefree"` builds `AdamWScheduleFree`. `"warmup_cosine"` builds a
 `SequentialLR(LinearLR → CosineAnnealingLR)`; under a Trainer `configure_optimizers`
 sets its `total_steps` to `trainer.estimated_stepping_batches`. `"warmup_constant"`
