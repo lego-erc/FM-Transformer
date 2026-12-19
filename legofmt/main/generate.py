@@ -176,6 +176,7 @@ class GenerateOut(torch.nn.Module):
     """
 
     flow_cls = LEGOLtng
+    cond_pid_is_idx = False   # True: ``cond``'s pdgid column holds vocabulary indices (float32 merges d and t)
 
     def __init__(self, flow_conf_path: str, mult_conf_path: str, device="cpu", couple_in_out_pdgids=False):
         super().__init__()
@@ -223,7 +224,7 @@ class GenerateOut(torch.nn.Module):
 
         Args:
             cond:        (B, n_cond + 7), ``[*cond_scalars, mom * E_MeV (3), pos (3), pdgid]``; the momentum must be
-                energy-scaled.
+                energy-scaled. With ``cond_pid_is_idx`` the pdgid column holds the species' vocabulary index.
             prepped:     ``cond`` is on the model's scales already, (B, n_cond + 8) (``_model_cond``): no ray trace
                 and no energy split.
             passthrough: False: no event is sampled as a pass-through. For a caller that sampled the pass-through
@@ -369,7 +370,8 @@ class GenerateOut(torch.nn.Module):
             ValueError: an incoming species the multiplicity model was not trained on.
         """
         scalars, e, dirs, pid = cond.split((self.n_cond, 1, 6, 1), dim=-1)
-        pdgid_in_idx = self._mult_species(pid[:, 0].long())
+        pid = pid[:, 0].long()
+        pdgid_in_idx = self._mult_species(self.pdgids_of(pid) if self.cond_pid_is_idx else pid)
         if self.mult_e_scale != 1.0:
             e = (e * self.mult_e_scale).clamp(0.0, 1.0)
         return torch.cat((scalars[:, :self.n_mult_cond], e, dirs), dim=-1), pdgid_in_idx
@@ -424,7 +426,7 @@ class GenerateOut(torch.nn.Module):
             size:        (1 or B,), the conditioning scalar ``Size``, a cube's edge; (1 or B, 3) a cuboid's edges.
                 A cuboid model takes a cube's edge as three equal ones; a cube model takes three edges only when
                 they are equal.
-            pdgids:      (1 or B,), the incoming species.
+            pdgids:      (1 or B,), the incoming species; vocabulary indices with ``cond_pid_is_idx``.
             Z, A:        (1 or B,), the conditioning scalars ``Z`` and ``A``; None unless the checkpoint's
                 ``cond_scalars`` name them.
             passthrough: as in ``__call__``.
@@ -484,7 +486,8 @@ class GenerateOut(torch.nn.Module):
     def _incoming_energy_pid(self, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the incoming particle's energy [MeV] and pdgid, (B,) each, from ``cond`` on the model's scales."""
         _, e, dir_, _, pid = cond.split((self.n_cond, 1, 3, 3, 1), dim=-1)
-        return self.pen.from_scalar(dir_, e).norm(dim=-1), pid[:, 0].long()
+        pid = pid[:, 0].long()
+        return self.pen.from_scalar(dir_, e).norm(dim=-1), (self.pdgids_of(pid) if self.cond_pid_is_idx else pid)
 
     def _on_cube(self, mom: torch.Tensor, pos: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
         """Returns the incoming position ray-traced onto the cuboid along ``mom``, as the direction of x / d.
@@ -551,7 +554,8 @@ class GenerateOut(torch.nn.Module):
         slot.
         """
         scalars, incoming = cond[:, :self.n_cond], cond[:, self.n_cond:].clone()
-        incoming[:, -1] = self.model.convert_pdgids(incoming[:, -1])
+        if not self.cond_pid_is_idx:
+            incoming[:, -1] = self.model.convert_pdgids(incoming[:, -1])
         tok = F.pad(incoming.unsqueeze(1).expand(-1, 1 + n_slots, -1), (0, 0, self.n_prefix, 0))
         _F(tok).non_p[..., 1:-1] = 1
         slots, chans = cond_positions()

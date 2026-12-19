@@ -314,7 +314,7 @@ class DataPrep:
     # ---- stored tokens -> the model scale -----------------------------------------------------------------------
 
     @torch.no_grad()
-    def norm_e(self, batch: tuple, inplace: bool = False, out_mev: bool = True) -> tuple:
+    def norm_e(self, batch: tuple, inplace: bool = False, out_mev: bool = True, pid_in: Tensor | None = None) -> tuple:
         """Converts the energies from MeV to the model scale.
 
         ```
@@ -333,6 +333,8 @@ class DataPrep:
                 the load).
             out_mev: the outgoing energy is in MeV, as ``prep`` writes it. False (legacy): a file from before, which
                 stores it on the legacy log scale; it stays as it is.
+            pid_in:  (B,) the incoming pdgids, e.g. a packed file's int32 ones, which keep apart two nuclei that the
+                batch's float32 channel 7 merges (d and t); None: the batch's own channel 7.
 
         Returns:
             ``(f, m, am[, edep_layers])`` on the model scale.
@@ -347,10 +349,11 @@ class DataPrep:
         if dataset_already_normalised(f, self.pen.max_energy):
             return batch
         s = _F(f if inplace else f.clone())
+        pid_in = s.in_pid if pid_in is None else pid_in
         if out_mev:   # reads e_in in MeV: first
-            e_out = self.norm_out_energy(s.out_energy, s.in_p[..., 0], s.in_p[..., -1], s.out_pid)
+            e_out = self.norm_out_energy(s.out_energy, s.in_p[..., 0], pid_in.unsqueeze(-1), s.out_pid)
             s.out_energy.copy_(torch.where(s.out_pid != 0, e_out, s.out_energy))
-        s.edep.copy_(self.norm_edep_margin(s.edep, s.in_energy[..., 0], s.in_pid))   # reads e_in in MeV: first
+        s.edep.copy_(self.norm_edep_margin(s.edep, s.in_energy[..., 0], pid_in))   # reads e_in in MeV: first
         s.in_energy.copy_(self.pen.to_scalar_e(s.in_energy))
         return (s.full, m, am, *map(self.norm_edep_layer, edep_layers))
 

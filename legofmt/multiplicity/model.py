@@ -40,7 +40,7 @@ from x_transformers import ContinuousTransformerWrapper, Decoder
 
 from legofmt.compat import fp32_attention, needs_fp32_attention
 
-from legofmt.data.load.packed import load_dataset
+from legofmt.data.load.packed import PackedData, load_dataset
 from legofmt.data.load.loader import loader_seed, make_loader, split_val
 from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import cond_dim, cond_scalars, vocab_index
@@ -100,7 +100,12 @@ class MultLoader(torch.utils.data.Dataset):
 
         self.in_tok       = torch.cat((conds, incoming[:, :7]), dim=-1)
         self.counts       = lds.species_counts(ptypes).clamp(max=mm_conf.get("max_out_particles") - 1)
-        self.pdgid_in_idx = vocab_index(ptypes_in, incoming[:, -1].contiguous())[0]
+        # exact (int32): float32 merges d and t, and rounds alpha; a legacy padded file has the float channel only
+        pid_in = (lds.pdgids[lds.offsets[:-1]] if isinstance(lds, PackedData) else incoming[:, -1]).long()
+        self.pdgid_in_idx, known = vocab_index(ptypes_in, pid_in)
+        if not known.all():
+            raise ValueError(f"incoming pdgids {pid_in[~known].unique().tolist()} not in ptypes_in "
+                             f"{ptypes_in.tolist()}")
         self.pt_target    = None
         if mm_conf.get("passthrough_head", False):
             self.pt_target = ((lds.edep.flatten() <= 0) & (lds.n_out == 1)).float()

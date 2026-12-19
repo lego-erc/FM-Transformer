@@ -201,7 +201,9 @@ class PackedData:
         incoming energy is written back: it reads it in MeV.
         """
         P, W = self.n_prefix, self.prefix_values.shape[-1]
-        f, _, _, *edep_layers = prep.norm_e(self._prefix_and_incoming(), inplace=True, out_mev=self.out_energy_mev)
+        pid_in = self.pdgids[self.offsets[:-1]]   # int32: exact (float32 merges d and t); a file without it: channel 7
+        f, _, _, *edep_layers = prep.norm_e(self._prefix_and_incoming(), inplace=True, out_mev=self.out_energy_mev,
+                                            pid_in=pid_in)
         if self.out_energy_mev:
             self._norm_out_energy(prep)
         self.prefix = f[:, :P, :W].reshape(self.prefix.shape).clone()
@@ -233,7 +235,7 @@ class PackedData:
         """Puts every outgoing token's energy on the model scale, in place (``prep.norm_out_energy``)."""
         out = torch.ones(self.tokens.shape[0], dtype=torch.bool)
         out[self.offsets[:-1]] = False   # an event's first token is its incoming particle
-        e_in, pid_in = (self.incoming[:, c].repeat_interleave(self.n_out) for c in (0, -1))
+        e_in, pid_in = (v.repeat_interleave(self.n_out) for v in (self.incoming[:, 0], self.pdgids[self.offsets[:-1]]))
         self.tokens[out, 0] = prep.norm_out_energy(self.tokens[out, 0], e_in, pid_in, self.pdgids[out])
         self.out_energy_mev = False
 

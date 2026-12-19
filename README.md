@@ -131,6 +131,7 @@ gen = GenerateOut("flow.pt", "mult.pt", device="cuda",
                                                # the multiplicity model's incoming species (filter_pdgid)
 
 # Raw call: cond is [B, n_cond + 7] = [*cond_scalars, px,py,pz (energy-scaled), x,y,z, pdgid_raw]
+# (gen.cond_pid_is_idx = True: the last column is the species' vocabulary index; float32 merges d and t)
 sols, mask, attn_mask = gen(cond)              # gen(cond, prepped=False, passthrough=True)
 # sols : [B, ntokens, 8]  in the model layout: [energy scalar, mom dir(3), pos dir(3), pdgid_raw]
 # mask / attn_mask : [B, ntokens]
