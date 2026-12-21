@@ -99,3 +99,25 @@ def test_generate_reads_cond_pid_as_index(tmp_path) -> None:
             outs.append(gen(c, prepped=True))
     for a, b in zip(*outs):
         torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)   # NaN: padding
+
+
+def test_norm_out_energy_block_by_block() -> None:
+    """``_norm_out_energy`` 7 events or 1 event at a time is bit-identical to one block: events of 0 to 5 outgoing
+    particles, ion guns, a margin per pair of species."""
+    g, n = torch.Generator().manual_seed(0), 101
+    offsets = torch.nn.functional.pad((torch.randint(0, 6, (n,), generator=g) + 1).cumsum(0), (1, 0))
+    pid = torch.full((int(offsets[-1]),), 22)
+    pid[offsets[:-1]] = torch.tensor([D, T, ALPHA, 22, 2212, 11])[torch.randint(0, 6, (n,), generator=g)]
+    tokens = torch.ones(len(pid), 8)
+    tokens[:, 0] = 1 + 60 * torch.rand(len(pid), generator=g)   # outgoing energies, MeV
+    tokens[offsets[:-1], 0] = 100.0                              # incoming energies
+    P = len(PACKED_COND) + 1
+    pk = PackedData(prefix=torch.ones(n, P), tokens=tokens, offsets=offsets, pad_e0=torch.full((n,), float("nan")),
+                    pad_token=torch.ones(8), prefix_token=torch.ones(8), n_prefix=P, L=P + 6, out_energy_mev=True,
+                    pdgid=pid.int())
+    prep, out = _prep(), []
+    for kw in ({}, {"block": 7}, {"block": 1}):
+        b = copy.deepcopy(pk)
+        b._norm_out_energy(prep, **kw)
+        out.append(b.tokens)
+    assert not torch.equal(out[0], tokens) and torch.equal(out[0], out[1]) and torch.equal(out[0], out[2])

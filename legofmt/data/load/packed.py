@@ -235,12 +235,17 @@ class PackedData:
 
     # ---- plumbing ------------------------------------------------------------------------------------------------
 
-    def _norm_out_energy(self, prep) -> None:
-        """Puts every outgoing token's energy on the model scale, in place (``prep.norm_out_energy``)."""
-        out = torch.ones(self.tokens.shape[0], dtype=torch.bool)
-        out[self.offsets[:-1]] = False   # an event's first token is its incoming particle
-        e_in, pid_in = (v.repeat_interleave(self.n_out) for v in (self.incoming[:, 0], self.pdgids[self.offsets[:-1]]))
-        self.tokens[out, 0] = prep.norm_out_energy(self.tokens[out, 0], e_in, pid_in, self.pdgids[out])
+    def _norm_out_energy(self, prep, block: int = 1 << 22) -> None:
+        """Puts every outgoing token's energy on the model scale, in place (``prep.norm_out_energy``), ``block`` events
+        at a time: its float64 temporaries stay a few GB for a 100M-event file."""
+        for a in range(0, len(self), block):
+            off = self.offsets[a:a + block + 1]
+            lo, hi = int(off[0]), int(off[-1])
+            tok, pid, first = self.tokens[lo:hi], self.pdgids[lo:hi], off[:-1] - lo   # views of this block's tokens
+            out = torch.ones(hi - lo, dtype=torch.bool)
+            out[first] = False   # an event's first token is its incoming particle
+            e_in, pid_in = (v.repeat_interleave(off.diff() - 1) for v in (tok[first, 0], pid[first]))
+            tok[out, 0] = prep.norm_out_energy(tok[out, 0], e_in, pid_in, pid[out])
         self.out_energy_mev = False
 
     def _outgoing(self) -> tuple[Tensor, Tensor]:
