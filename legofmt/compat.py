@@ -105,6 +105,29 @@ def legacy_param_rename(state_dict, prefix, *_) -> None:
         state_dict[new] = state_dict.pop(old)
 
 
+def split_no_decay_group(checkpoint: dict, opt, params: list) -> None:
+    """Moves the loss weights of a checkpoint from before the no-decay group into that group; in place.
+
+    Such a checkpoint holds ``lv``, ``lv_flow`` and ``step_gain`` in the AdamW group (``muon_factory`` before
+    ``no_decay``): they move to a group of their own, without weight decay, their moments kept, their schedule the AdamW
+    group's. ``opt`` is the run's optimizer and ``params`` its parameters in group order (``_opt_params``). Any other
+    checkpoint or run is left as it is.
+    """
+    old = [st["param_groups"] for st in checkpoint.get("optimizer_states", ()) if len(st["param_groups"]) == 2]
+    if not old or len(opt.param_groups) != 3:
+        return
+    nd = {id(p) for p in opt.param_groups[2]["params"]}
+    moved = [id(p) in nd for p in params if p.dim() < 2]   # over the old AdamW group, in its order
+    for g in old:
+        g[1:] = [{**g[1], "params": [i for i, m in zip(g[1]["params"], moved) if not m]},
+                 {**g[1], "params": [i for i, m in zip(g[1]["params"], moved) if m], "weight_decay": 0.0}]
+    for sc in checkpoint.get("lr_schedulers", ()):   # a list per group: the new group's entry the AdamW group's
+        for s in (sc, *sc.get("_schedulers", ())):    # SequentialLR: its schedules' too
+            for k in ("base_lrs", "_last_lr"):
+                if k in s:
+                    s[k] = [*s[k], s[k][1]]
+
+
 # ---------------------------------------------------------------------------
 # 2. runtime switches: they act for as long as the model is loaded
 # ---------------------------------------------------------------------------

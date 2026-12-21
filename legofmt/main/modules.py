@@ -38,6 +38,7 @@ import lightning as ltng
 from legofmt.base.ot_coupling import require_lap
 from legofmt.base.interface import BaseDist, build_base_head
 from legofmt.base.gen_base import GenerateBase
+from legofmt.compat import split_no_decay_group
 from legofmt.legacy.base_nn import LegacyBaseDist
 from legofmt.legacy.edep_token import LegacyEdepToken
 from legofmt.legacy.optimizers import ScheduleFreeSwitch, opt_is_schedulefree
@@ -362,6 +363,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         """Resumes the trained weights from a ``run.ema_decay`` run's checkpoint when this run has no EMA (a cooldown
         branch without one, say): such a checkpoint holds the average as ``state_dict`` and the trained weights as
         ``current_model_state``, and Lightning would load the average."""
+        split_no_decay_group(checkpoint, self.opt, self._opt_params)   # legacy: from before the no-decay group
         if "current_model_state" not in checkpoint:
             return
         from lightning.pytorch.callbacks import WeightAveraging   # Lightning >= 2.6, as such a checkpoint
