@@ -148,13 +148,17 @@ class PackedData:
         offsets'[k + 1]           = offsets'[k] + lens[k]
         tokens'[offsets'[k] + r]  = tokens[offsets[idx[k]] + r]                   r < lens[k]
         ```
+
+        Every tensor is a copy, the two template tokens too: none keeps a mapped file (``load_dataset``'s ``frac``) in
+        use.
         """
         idx = torch.as_tensor(idx, dtype=torch.long)
         lens = self.offsets[idx + 1] - self.offsets[idx]
         offsets = F.pad(lens.cumsum(0), (1, 0))
         src = (self.offsets[idx] - offsets[:-1]).repeat_interleave(lens) + torch.arange(int(offsets[-1]))
         return PackedData(prefix=self.prefix[idx], tokens=self.tokens[src], offsets=offsets, pad_e0=self.pad_e0[idx],
-                          pad_token=self.pad_token, prefix_token=self.prefix_token, n_prefix=self.n_prefix, L=self.L,
+                          pad_token=self.pad_token.clone(), prefix_token=self.prefix_token.clone(),
+                          n_prefix=self.n_prefix, L=self.L,
                           edep_layers=None if self.edep_layers is None else self.edep_layers[idx],
                           out_energy_mev=self.out_energy_mev, pdgid=None if self.pdgid is None else self.pdgid[src])
 
@@ -320,18 +324,19 @@ def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu"
     Raises:
         TypeError: a packed dataset not read from its file, or a ``prep`` without ``norm_e``.
     """
-    from_file = isinstance(data, str)
+    from_file, subset = isinstance(data, str), bool(frac and frac < 1.0)
     if from_file:
-        data = torch.load(_dataset_file(data, shard), map_location="cpu", weights_only=False)
+        data = torch.load(_dataset_file(data, shard), map_location="cpu", weights_only=False, mmap=subset)
     if not is_packed(data):   # legacy: padded tensors, raw particles
         return PaddedData.read(data, prep, frac, device, inplace=from_file, **cut_args)
 
     _check_packed_args(from_file, prep)
     events = PackedData.from_dict(data)
+    if subset:   # before norm_e, which writes in place: the subset's tensors are copies
+        s, order = _fixed_subset(len(events), frac, device).sort()   # read the mapped pages in file order,
+        events = events.select(s).select(order.argsort())            # then put the events in the subset's order
     if prep is not None:
         events.norm_e(prep)   # MeV -> the model scale
-    if frac and frac < 1.0:
-        events = events.select(_fixed_subset(len(events), frac, device))
     return events
 
 
