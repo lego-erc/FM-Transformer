@@ -159,6 +159,9 @@ for path, kp in zip(paths, keep.split(sizes)):
 
 packed = concat(chunks)
 del chunks
+# the events in random order (they come by chunk and density point): load_dataset's frac reads the first ones
+packed = packed.select(torch.randperm(len(packed), generator=torch.Generator().manual_seed(0)))
+packed.shuffled = True   # a legofmt from before this field cannot read the file
 torch.save(packed.to_dict(), f"{out_dir}/data_packed.pt")
 ntokens, pids = packed.L, packed.pdgids
 

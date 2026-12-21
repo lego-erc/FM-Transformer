@@ -237,7 +237,7 @@ Any key not listed defaults to the value shown in the source.
 | `lds_args.data` | — | Folder with `data_packed.pt` + `meta.json` (fresh training requires the folder; `load_dataset` also loads a bare `.pt` path). A sharded folder (`meta.json` `shards: N`, files `data_packed_00.pt` ...; each shard a random share of the events) trains on shard `epoch % N` in each epoch, one shard in memory; `run.epochs` then counts passes over all shards. |
 | `lds_args.cutoff_mev` | from `meta.json` | Lower bound of the energy normalisation (`log(E/cutoff)/log(max_energy/cutoff)`); the file's value wins. The cut itself is applied at prep time (kinetic energy when `energy_kin`, else `\|p\|`, incoming token included). |
 | `lds_args.min_particles` | `0` | Prep time (raw-dict path): drop events with fewer valid outgoing particles. |
-| `lds_args.frac` | `1.0` | Keep a seeded random fraction of the events. |
+| `lds_args.frac` | `1.0` | Keep a seeded random fraction of the events; of a file written shuffled (`scripts/gen_data.py`, `scripts/shuffle_packed.py`), its first events, read from the start of each stored tensor only. |
 | `lds_args.dtype` | `torch.float32` | Prep time (raw-dict path): cast features to this dtype. |
 | `bs` | `2**12` | Batch size. |
 | `num_workers` | `4` | `DataLoader` workers (uses `fork` start method if >0). |
@@ -466,4 +466,4 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/main/val_metrics.py` | `ShowerValMetrics`: MMD and per-feature W1 on particle kinematics and event summaries (vendored from `lego-eval`). |
 | `legofmt/compat.py` | Loading older checkpoints: parameter renames, qk-norm scale, fp32 attention, legacy manifold strings; the dynamic-shape attention patch. |
 | `legofmt/viz/*` | Corner plots and cube plots (not used at train time). |
-| `scripts/` | `train.py`, `preflight.py`, `submit_slrm.sh`, `gen_data.py` (Geant4 via `pyg4lego`), `train_edep_ae.py`, `ckpt_to_pt.py` (a Lightning checkpoint → the flow's `.pt`). |
+| `scripts/` | `train.py`, `preflight.py`, `submit_slrm.sh`, `gen_data.py` (Geant4 via `pyg4lego`), `train_edep_ae.py`, `ckpt_to_pt.py` (a Lightning checkpoint → the flow's `.pt`), `shuffle_packed.py` (a packed file → its events in random order). |

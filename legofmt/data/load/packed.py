@@ -69,6 +69,7 @@ class PackedData:
     edep_layers: Tensor | None = None   # (N, n_layers) the per-layer E_dep, when the dataset carries it
     out_energy_mev: bool = False        # the outgoing energy is in MeV, until norm_e; false: a file from before
     pdgid: Tensor | None = None         # (R,) int32 every token's exact PDG id (float32 rounds a nucleus' 10 digits)
+    shuffled: bool = False              # the events are in random order, so its first events are a random subset
     # The training's length buckets (``dl_conf.len_buckets``), set by the LightningModule; no field, so no file stores
     # it. ``unpack`` pads a batch to the shortest of them that holds its longest event, the length the training trims
     # it to, instead of to L. None: to L.
@@ -217,7 +218,8 @@ class PackedData:
 
     def to_dict(self) -> dict:
         """Returns the fields plus format and version: what a packed file stores."""
-        stored = {f.name: getattr(self, f.name) for f in fields(self)}   # not the cached ``data``
+        stored = {f.name: getattr(self, f.name) for f in fields(self)   # not the cached ``data``; ``shuffled`` only
+                  if f.name != "shuffled" or self.shuffled}               # when true, so older checkouts read the rest
         return {"format": PACKED_FORMAT, "version": PACKED_VERSION, **stored}
 
     @classmethod
@@ -318,7 +320,8 @@ def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu"
         data:     a dataset directory (its packed file) or a ``.pt`` file, stored in MeV. Legacy: a padded file, the
             padded tensors in memory, or a raw dict (cut with ``cut_args``).
         prep:     the ``DataPrep`` whose ``norm_e`` puts the MeV values on the model scale; None: read as stored.
-        frac:     the fraction of the events to keep, the same random subset every run; None: all of them.
+        frac:     the fraction of the events to keep, the same random subset every run (a ``shuffled`` file: its first
+            events, read in one piece); None: all of them.
         device:   of ``frac``'s generator.
         shard:    of a sharded directory (meta.json ``shards``: files ``data_packed_00.pt`` ...), the shard to load.
         cut_args: ``GetLEGOData``'s arguments, for a legacy raw dict; a packed file ignores them.
@@ -337,7 +340,9 @@ def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu"
 
     _check_packed_args(from_file, prep)
     events = PackedData.from_dict(data)
-    if subset:   # before norm_e, which writes in place: the subset's tensors are copies
+    if subset and events.shuffled:   # before norm_e, which writes in place: the subset's tensors are copies
+        events = events.select(torch.arange(int(len(events) * frac)))   # the start of each mapped tensor only
+    elif subset:
         s, order = _fixed_subset(len(events), frac, device).sort()   # read the mapped pages in file order,
         events = events.select(s).select(order.argsort())            # then put the events in the subset's order
     if prep is not None:
