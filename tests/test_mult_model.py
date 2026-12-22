@@ -1,5 +1,5 @@
 """Tests for ``MultModel``: the schedule-free optimizer's train mode across validation, the warning for missing
-checkpoint keys, the per-species count range and the count heads' optimizer group."""
+checkpoint keys, the per-species count range, the sampling tail cut and the count heads' optimizer group."""
 
 from __future__ import annotations
 
@@ -48,6 +48,14 @@ def test_counts_above_count_max_are_never_drawn() -> None:
     assert (counts <= torch.tensor([1, 0, 2])).all()
     logits = m._teacher_logits(in_tok, counts, idx)[0]
     assert torch.isinf(logits[:, 0, 2:]).all() and torch.isfinite(logits[:, 0, :2]).all()
+
+
+def test_sample_tail_drops_the_least_likely_counts() -> None:
+    """With ``sample_tail`` just below 1 only each slot's most probable count is left: the sample is the argmax."""
+    m = _pt_mult_model(sample_tail=1 - 1e-6)
+    in_tok, _, idx = _in(64)
+    counts = m((in_tok, None, idx))
+    assert torch.equal(counts, m._teacher_logits(in_tok, counts, idx)[0].argmax(-1))
 
 
 def test_muon_trains_the_count_heads_on_adamw_without_decay() -> None:

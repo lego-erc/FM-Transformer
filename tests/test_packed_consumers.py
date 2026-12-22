@@ -85,7 +85,7 @@ def test_fresh_count_model_reads_the_dataset_once(tmp_path, monkeypatch) -> None
     model.setup("fit")
     assert len(built) == 1 and len(model._train_ds) + len(model._val_ds) == 6
     assert model.rc.max_particles == int(model._train_ds.ds.counts.max()) + 1
-    assert model.rc.count_max == model._train_ds.ds.counts.amax(0).tolist()
+    assert model.rc.count_max == model._train_ds.ds.counts.amax(0).tolist() and model.rc.sample_tail == 1e-3
 
 
 def test_training_step_identical(tmp_path) -> None:

@@ -255,6 +255,8 @@ class ResolvedMultConfig:
     train_inverse: bool = False
     count_max: list | None = None      # each species' largest count in the training data: the count head's classes
                                        # above it are masked. Fresh: from the dataset; None: no mask
+    sample_tail: float = 0.0           # at sampling, each slot's least likely counts that together hold at most this
+                                       # probability are never drawn. Fresh: 1e-3; 0: off
 
     # ---- derived -------------------------------------------------------------------------------------------------
     max_seq_len: int                   # len(ptypes)
@@ -310,6 +312,8 @@ def _resolve_fresh_mult(config: dict) -> ResolvedMultConfig:
     mm_conf.setdefault("max_out_particles", meta["ntokens"] - (n_prefix + 1))
     mm_conf.setdefault("ptypes", torch.tensor(meta["particles"]).sort().values)
     mm_conf.setdefault("ptypes_in", torch.tensor(meta["particles_in"]).sort().values)
+
+    mm_conf.setdefault("sample_tail", 1e-3)
 
     data = None
     if "max_count" not in mm_conf or "count_max" not in mm_conf:
