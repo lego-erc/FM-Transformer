@@ -49,3 +49,14 @@ def test_exact_guns_match_the_float32_expression(monkeypatch) -> None:
 def test_unknown_incoming_raises(monkeypatch) -> None:
     with pytest.raises(ValueError, match="not in ptypes_in"):
         _loader(monkeypatch, [D, T], [22, D])
+
+
+def test_listed_shards_are_joined(monkeypatch) -> None:
+    """``lds_args.shard`` listing several shards: their events joined, in the listed order."""
+    shards = {0: [22, 2212], 1: [11]}
+    monkeypatch.setattr(mm, "load_dataset", lambda shard=None, **kw: _packed(shards[shard]))
+    cfg = _mult_config()
+    cfg["mm_conf"].update(ptypes=torch.tensor([22]), ptypes_in=torch.tensor([11, 22, 2212]), max_out_particles=4,
+                          max_energy=300.0, train_inverse=False)
+    cfg["dl_conf"]["lds_args"]["shard"] = [0, 1]
+    assert MultLoader(cfg).pdgid_in_idx[::2].tolist() == [1, 2, 0]

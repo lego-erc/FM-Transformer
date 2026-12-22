@@ -88,7 +88,8 @@ class MultLoader(torch.utils.data.Dataset):
     pt_target      1 for a pass-through event: no deposit and one outgoing particle (passthrough_head)
     ```
 
-    With the legacy ``train_inverse``, ``InvModel``'s four tensors come before ``pt_target``.
+    With the legacy ``train_inverse``, ``InvModel``'s four tensors come before ``pt_target``. ``lds_args.shard`` may
+    list several shards of a sharded directory: their events are joined.
 
     Args:
         config: the multiplicity model's config, with the defaults ``resolve_mult_config`` fills in. The token layout
@@ -98,6 +99,14 @@ class MultLoader(torch.utils.data.Dataset):
 
     def __init__(self, config: dict):
         mm_conf, lds_conf = config["mm_conf"], config["dl_conf"]["lds_args"]
+        if isinstance(lds_conf.get("shard"), list):
+            parts = [MultLoader({**config, "dl_conf": {**config["dl_conf"], "lds_args": {**lds_conf, "shard": s}}})
+                     for s in lds_conf["shard"]]
+            self.train_inverse = False
+            for k in ("in_tok", "counts", "pdgid_in_idx", "pt_target"):   # popped: each part's copy freed once joined
+                vs = [vars(p).pop(k) for p in parts]
+                setattr(self, k, None if vs[0] is None else torch.cat(vs))
+            return
         ptypes    = mm_conf.get("ptypes", torch.tensor([11, 22]))
         ptypes_in = mm_conf.get("ptypes_in", torch.tensor([11, 22]))
         lds = load_dataset(**lds_conf, prep=DataPrep(_prep_config(mm_conf, lds_conf)))
