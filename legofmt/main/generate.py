@@ -46,7 +46,7 @@ from legofmt.geometry.geom_trafos import permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
 from legofmt.main.modules import LEGOLtng
-from legofmt.multiplicity.model import MultModel
+from legofmt.multiplicity.count_flow import mult_model
 from legofmt.rng import REFILL, rng_on, rng_sub, uniform_like
 
 # an absorbed e+ annihilates at rest, and its two photons' 2 m_e [MeV] are deposited too
@@ -200,7 +200,7 @@ class GenerateOut(torch.nn.Module):
 
         # the multiplicity model; its conditioning scalars are the first of the flow's, its energy scalar is rescaled
         mult_conf     = torch.load(mult_conf_path, map_location=device, weights_only=False)
-        self.gen_mult = MultModel(mult_conf).to(device).eval()   # in training mode its dropout enters the samples
+        self.gen_mult = mult_model(mult_conf).to(device).eval()   # in training mode its dropout enters the samples
         mm = mult_conf["config"]["mm_conf"]
         self._compile_mult(mm)
         self.pdgid_in     = mm["ptypes_in"].to(device)
@@ -480,8 +480,9 @@ class GenerateOut(torch.nn.Module):
     def _compile_mult(self, mm: dict) -> None:
         """Compiles the multiplicity model's trunk when ``mm_conf.fwd_compile`` asks for it.
 
-        With ``dynamic=True``: the KV-cache decode grows the cache at every slot, so a static graph recompiles per slot
-        until the recompile limit sends it to eager (115 ms per 8192 events, against 68 ms for the dynamic graph).
+        With ``dynamic=True``: the autoregressive decode grows its KV cache at every slot, so a static graph recompiles
+        per slot until the recompile limit sends it to eager (115 ms per 8192 events, against 68 ms for the dynamic
+        graph); the count flow's batches change their size.
         """
         if mm.get("fwd_compile", False) and not is_compiled(self.gen_mult.model):
             dynamic_shape_attention()

@@ -165,6 +165,19 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         size_cols = torch.tensor([i for i, n in enumerate(cols) if n == "Size"])
         self.register_buffer("size_cols", size_cols, persistent=False)
 
+        self._build()
+
+        if rc.state_dict:
+            self._load_checkpoint(rc.state_dict)
+        if rc.opt_conf is None: self.opt, self._sched = default_schedulefree(self.parameters(), mm), None   # legacy
+        else: self.opt, self._sched = build_optimizer(self.parameters(), self._opt_conf())
+        self._opt_is_sf = opt_is_schedulefree(self.opt)   # read by lego_eval
+
+    # ---- the network ------------------------------------------------------------------------------------------------
+
+    def _build(self) -> None:
+        """Builds the network (module docstring): the trunk, the tokens, the pass-through head and the count heads."""
+        rc = self.rc
         # the trunk
         self.model = ContinuousTransformerWrapper(
             max_seq_len=rc.max_seq_len, emb_dropout=rc.dropout, use_abs_pos_emb=rc.use_abs_pos_emb,
@@ -182,12 +195,7 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         self.register_buffer("_in_offsets", torch.arange(rc.max_seq_len - 1, dtype=torch.long) * rc.max_particles,
                              persistent=False)
 
-        # the pass-through head, and the incoming species it covers
-        self.pt_head     = _pt_head(rc, mm)
-        self.pt_on_trunk = mm.get("passthrough_on", "in_embd") == "trunk"   # in_embd: legacy
-        self.register_buffer("_pt_pdgid_allowed", _pt_covered(mm, rc.ptypes_in), persistent=False)
-        if self.pt_head is not None and not torch.isin(rc.ptypes_in[self._pt_pdgid_allowed], rc.ptypes).all():
-            raise ValueError("a pass-through species is missing from ptypes: its event could not keep its particle")
+        self._build_passthrough()
 
         # the count heads: one Linear(h_dim, max_particles) per slot, stacked in one tensor, each with nn.Linear's init
         self.proj_out_w = nn.Parameter(torch.empty(rc.max_seq_len, rc.h_dim, rc.max_particles))
@@ -200,13 +208,14 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
 
         self.inv = InvModel(rc) if rc.train_inverse else None   # legacy: its own parameters, trained on every step
 
-        if rc.state_dict:
-            self._load_checkpoint(rc.state_dict)
-        if rc.opt_conf is None: self.opt, self._sched = default_schedulefree(self.parameters(), mm), None   # legacy
-        else: self.opt, self._sched = build_optimizer(self.parameters(), self._opt_conf())
-        self._opt_is_sf = opt_is_schedulefree(self.opt)   # read by lego_eval
-
-    # ---- the network ------------------------------------------------------------------------------------------------
+    def _build_passthrough(self) -> None:
+        """Builds the pass-through head (``mm_conf.passthrough_head``) and the incoming species it covers."""
+        rc, mm = self.rc, self.rc.mm_conf
+        self.pt_head     = _pt_head(rc, mm)
+        self.pt_on_trunk = mm.get("passthrough_on", "in_embd") == "trunk"   # in_embd: legacy
+        self.register_buffer("_pt_pdgid_allowed", _pt_covered(mm, rc.ptypes_in), persistent=False)
+        if self.pt_head is not None and not torch.isin(rc.ptypes_in[self._pt_pdgid_allowed], rc.ptypes).all():
+            raise ValueError("a pass-through species is missing from ptypes: its event could not keep its particle")
 
     def proj_in(self, x: Tensor, rng=None, stream: int = SYM_COUNT) -> Tensor:
         """Embeds the incoming token: its directions in the canonical cube frame, its position on the cuboid; a
@@ -245,6 +254,11 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         out    = self.model(torch.cat((h_in.unsqueeze(1), tokens), dim=1), mask=None, condition=h_in)
         b      = self.proj_out_b.masked_fill(~self._count_ok, float("-inf"))
         return torch.einsum("bsh,shp->bsp", out, self.proj_out_w) + b, out, h_in
+
+    def _counts_log_prob(self, in_tok: Tensor, counts: Tensor, pdgid_in_idx: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Returns log P(counts | incoming), (B,), and the pass-through head's inputs ``out_0``, ``h_in`` (B, h_dim)."""
+        logits, out, h_in = self._teacher_logits(in_tok, counts, pdgid_in_idx)
+        return count_log_prob(logits, counts).sum(-1), out[:, 0], h_in
 
     def _pt_logit(self, out_0: Tensor, h_in: Tensor) -> Tensor:
         """Returns the pass-through head's logit, (B,), from the trunk's output at slot 0.
@@ -294,12 +308,11 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         """
         self._check_scorable()
         self._eval_mode()
-        logits, out, h_in = self._teacher_logits(in_tok, counts, pdgid_in_idx)
-        lp = count_log_prob(logits, counts).sum(-1)
+        lp, out_0, h_in = self._counts_log_prob(in_tok, counts, pdgid_in_idx)
         if self.pt_head is None:
             return lp
         pt   = torch.zeros_like(lp, dtype=torch.bool) if pt_mask is None else pt_mask
-        bern = bernoulli_log_prob(self._pt_logit(out[:, 0], h_in), pt) * self._pt_pdgid_allowed[pdgid_in_idx]
+        bern = bernoulli_log_prob(self._pt_logit(out_0, h_in), pt) * self._pt_pdgid_allowed[pdgid_in_idx]
         return torch.where(pt, bern, lp + bern)   # a pass-through event has no counts to score
 
     # ---- sampling ----------------------------------------------------------------------------------------------------
@@ -467,7 +480,11 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         orthogonalised steps and the decay toward 0 keep the counts a species never reaches at a floor."""
         if self.rc.opt_conf["opt"] != "muon":
             return self.rc.opt_conf
-        return {**self.rc.opt_conf, "no_decay": [self.proj_out_w, self.proj_out_b]}
+        return {**self.rc.opt_conf, "no_decay": self._count_params()}
+
+    def _count_params(self) -> list[nn.Parameter]:
+        """Returns the parameters that map to and from the counts: the count heads."""
+        return [self.proj_out_w, self.proj_out_b]
 
     def _load_checkpoint(self, state_dict: dict) -> None:
         """Loads ``state_dict``, warning about the parameters it lacks (they keep their random init)."""

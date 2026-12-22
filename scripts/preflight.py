@@ -188,8 +188,8 @@ if not FAIL:
             ok(f"resolved: species={rc.max_seq_len} max_particles={rc.max_particles} "
                f"in_dim={rc.in_dim} ptypes_in={rc.ptypes_in.tolist()}")
             if args.build:
-                from legofmt.multiplicity.model import MultModel
-                m = MultModel({"config": config})
+                from legofmt.multiplicity.count_flow import mult_model
+                m = mult_model({"config": config})
                 ok(f"model built on CPU: {sum(p.numel() for p in m.parameters()):,} params")
     except Exception as e:
         bad(f"{type(e).__name__}: {e}")
