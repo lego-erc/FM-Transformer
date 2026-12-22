@@ -161,9 +161,12 @@ if resume_from:
     sd = {k.replace("_orig_mod.", ""): v for k, v in prev["state_dict"].items()}
     incompat = target.load_state_dict(sd, strict=False)
     assert not incompat.unexpected_keys, f"resume_from arch mismatch: {incompat}"
-    if is_ltng and hasattr(model, "base_head"):  # keep the head it was trained with: setup does not refit a frozen head
+    head = prev.get("config", {}).get("base_conf", {}).get("base_head")   # a flow's .pt holds its head in the config
+    if hasattr(model, "base_head") and (is_ltng or head) and not config["base_conf"].get("base_head"):
+        if head:   # keep the head the field was trained with: setup does not refit a frozen one
+            model.base_head.load_state_dict(head)
         model.base_head.requires_grad_(False)
-    prev_mc = migrate_loss_weight_keys(prev["config"]["model_conf"]) if "config" in prev else {}
+    prev_mc = migrate_loss_weight_keys(prev.get("config", {}).get("model_conf", {}))   # a multiplicity model has none
     for k, v in prev_mc.get("loss_weights", {}).items():
         if hasattr(model, k):
             getattr(model, k).data.copy_(v)
