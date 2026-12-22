@@ -228,7 +228,7 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
             mom, pos = self.sym.canonicalize(torch.stack((mom, pos), dim=-2), face, g).unbind(-2)
             if self.sym.cuboid:
                 size    = self.sym.permute_size(scalars[:, self.size_cols], face, g)
-                scalars = scalars.index_copy(-1, self.size_cols, size)
+                scalars = scalars.index_copy(-1, self.size_cols, size.to(scalars))   # bf16 under autocast
         on_cuboid = self.geom_trafos.to_cuboid(torch.cat((mom, pos), dim=-1), d=self.pos_scale)
         return self.proj_in_(torch.cat((scalars, on_cuboid), dim=-1))
 
