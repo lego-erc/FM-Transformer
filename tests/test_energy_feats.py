@@ -86,25 +86,3 @@ def test_only_outgoing_tokens_get_the_branch() -> None:
     emb = vf._energy_embed(ds.f.model_in, m.convert_pdgids(ds.f.pdgids), ds.m.full == 1)
     n = m.rc.n_prefix
     assert emb[:, :n + 1].abs().sum() == 0 and (emb[:, n + 1:].abs().sum(-1) > 0).all()
-
-
-def test_the_embedding_is_computed_in_float64() -> None:
-    """The input embedding runs in float64 whatever the matmul precision (27.11: TF32 noise, ~1e-3 of the input, is the
-    size of the field's resolution floor). Inputs that cancel (+-1e4 on two channels with equal weights) lose their
-    small part in a float32 sum; the embedding must keep it."""
-    m = _model()
-    vf = m.model.vf
-    with torch.no_grad():
-        for w in (vf.cond_w_mask, vf.cond_w_types, vf.cond_w_pdgids):
-            w[:, 0, :, 1] = w[:, 0, :, 0]
-    ds = _fake_batch(B=2, L=5, edep_generated=True)
-    x = ds.f.model_in.clone()
-    x[..., 0], x[..., 1] = 1e4, -1e4 + 0.5
-    oh = vf._one_hot(ds.m.full, m.types_embd[:, :5], m.convert_pdgids(ds.f.pdgids))
-    w = torch.cat((vf.cond_w_mask[:, 0], vf.cond_w_types[:, 0], vf.cond_w_pdgids[:, 0])).double()
-    b = torch.cat((vf.cond_bi_mask, vf.cond_bi_types, vf.cond_bi_pdgids)).double()
-    xo = (oh.double().unsqueeze(-1) * x.double().unsqueeze(-2)).flatten(-2)
-    ref = (xo @ w.transpose(1, 2).flatten(0, 1) + oh.double() @ b) / 3
-    out = vf._embed(x, oh)
-    assert out.dtype == x.dtype
-    assert (out.double() - ref).abs().max() < 1e-5

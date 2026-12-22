@@ -5,9 +5,9 @@ tokens     [z | g_1 .. g_K | c | x_1 .. x_L]           x: the event's tokens; op
                                                        g, the geometry tokens, and c, the pooled conditioning scalars
 
 embed      h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])     c_ik: token i's mask value, type and species index (k = 1, 2, 3);
-                                                       W_k and b_k hold one linear map per value; in float64, as the
-                                                       energy branch's map: TF32 matmul noise (~1e-3 of the input) is
-                                                       the size of the field's resolution floor (27.11)
+                                                       W_k and b_k hold one linear map per value. No matmul here nor in
+                                                       the read-out: its TF32 or bf16 noise (~1e-3 of the input) is the
+                                                       size of the field's resolution floor
            h_i = h_i + P [z_i, sin(f z_i), cos(f z_i)]  energy_feats, outgoing tokens: z_i its ln(E / cutoff), scaled;
                                                        f log-spaced frequencies
            h_z = lat_in z,   h_g = GeomEncoder(),   h_c = CondPool(conditioning scalars)
@@ -183,17 +183,14 @@ class CFMTrafo_x(LegacyField):
 
         self._init_legacy(time_cond, dim_in_out, grad_ckpt)
 
-    def _embed(self, x: Tensor, oh: Tensor) -> Tensor:
-        """Embeds the tokens ``x`` (B, L, in_dim): ``h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])``, (B, L, h_dim).
+    def _embed(self, x: Tensor, c: Tensor) -> Tensor:
+        """Embeds the tokens ``x`` (..., in_dim): ``h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])``, (..., h_dim).
 
-        ``oh`` is the tokens' one-hot (``_one_hot``). The sum is one matmul of the Kronecker product ``oh (x) x``
-        with the stacked maps. Selecting a map per token instead builds a ``(B, L, h_dim, in_dim)`` intermediate,
-        whose index backward is 60% of an eager step.
+        ``c`` (...) is the tokens' vocabulary entry (``_vocab``).
         """
-        w  = torch.cat((self.cond_w_mask[:, 0], self.cond_w_types[:, 0], self.cond_w_pdgids[:, 0]))
-        b  = torch.cat((self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids))
-        xo = (oh.unsqueeze(-1) * x.unsqueeze(-2)).flatten(-2)  # (B, L, (nvtypes + ntypes + npdgids) * in_dim)
-        return ((xo.double() @ w.transpose(1, 2).flatten(0, 1).double() + oh.double() @ b.double()) / 3).to(x.dtype)
+        W = self._maps(c, self.cond_w_mask[:, 0], self.cond_w_types[:, 0], self.cond_w_pdgids[:, 0])
+        b = self._maps(c, self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids)
+        return ((W * x.unsqueeze(-2)).sum(-1) + b) / 3
 
     def _energy_embed(self, x: Tensor, pdgids: Tensor, gen: Tensor, to_slots=None) -> Tensor:
         """Embeds ln(E / cutoff) of the outgoing tokens, 0 on the others: (B, L, h_dim).
@@ -226,16 +223,14 @@ class CFMTrafo_x(LegacyField):
         emb   = F.linear(feats, self.energy.weight.double(), self.energy.bias.double()).to(z.dtype)
         return torch.where(out, emb, 0.0)
 
-    def _project_out(self, h: Tensor, mask: Tensor, oh: Tensor) -> Tensor:
-        """Reads the velocity out of ``h``: ``v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])``, zero on conditioning tokens.
+    def _project_out(self, h: Tensor, gen: Tensor, c: Tensor) -> Tensor:
+        """Reads the velocity out of ``h`` (..., h_dim): ``v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])``, (..., in_dim).
 
-        ``h`` is (B, L, h_dim), ``mask`` (B, L) and ``oh`` the tokens' one-hot (``_one_hot``); returns (B, L, in_dim).
+        Zero outside ``gen`` (...), the generated tokens; ``c`` as in ``_embed``.
         """
-        w   = torch.cat((self.cond_w_mask[:, 1], self.cond_w_types[:, 1], self.cond_w_pdgids[:, 1]))
-        b   = torch.cat((self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids))
-        out = (h @ w.transpose(0, 1).flatten(1)).unflatten(-1, (-1, self.in_dim))
-        out = (out * oh.unsqueeze(-1)).sum(-2) + oh @ b        # an einsum's backward: a batched GEMM of inner size 1, 2x slower
-        return (mask == 1).unsqueeze(-1) * out / 3
+        V = self._maps(c, self.cond_w_mask[:, 1], self.cond_w_types[:, 1], self.cond_w_pdgids[:, 1])
+        a = self._maps(c, self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids)
+        return gen.unsqueeze(-1) * ((V * h.unsqueeze(-1)).sum(-2) + a) / 3
 
     def _time_emb(self, t: Tensor, d: Tensor | None) -> Tensor:
         """Computes ``emb(t, d) = sinusoid(t) + step_gain sin(d freqs_d)``: (..., h_dim) for ``t`` and ``d`` (...).
@@ -281,13 +276,13 @@ class CFMTrafo_x(LegacyField):
         if pack is not None: return self._packed(x, mask, attn_mask, types, pdgids, t, d, *pack)
         gen          = mask == 1
         c_con, c_gen = self._time_conditions(t, d, len(x))     # emb(1, 0), emb(t, d)
-        oh           = self._one_hot(mask, types, pdgids)
+        c            = self._vocab(mask, types, pdgids)
         emb          = torch.where(gen.unsqueeze(-1), c_gen, c_con)
-        h            = self._embed(x, oh) + emb
+        h            = self._embed(x, c) + emb
         if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen)
         h, emb, gen, attn_mask = self._with_extra_tokens(h, emb, gen, attn_mask, c_con, c_gen, z, x)   # [z | g | c | x]
         h            = self._encode(h, emb, gen, attn_mask, c_con, c_gen)
-        v            = self._project_out(self._token_states(h, x.shape[1]), mask, oh)
+        v            = self._project_out(self._token_states(h, x.shape[1]), mask == 1, c)
         return (v, self.lat_out(h[:, 0])) if self.lat_dim else v
 
     def _packed(self, x: Tensor, mask: Tensor, attn_mask: Tensor, types: Tensor, pdgids: Tensor, t: Tensor,
@@ -298,7 +293,7 @@ class CFMTrafo_x(LegacyField):
         slots     event b's sequence tokens take the slots at[b], at[b] + 1, ... of the R L slots (``packing.Packer``);
                   slot R L, past the rows, takes the padding tokens and every token of an event with at[b] = R L
         embed     forward's, per slot: each token's inputs (x, mask / type / species index, event, energy z) are copied
-                  to its slot first and the one-hot is built there, as R L is well below B L
+                  to its slot first, as R L is well below B L
         encoder   attention only within an event; a slot's condition is its event's emb(t, d) on a generated token,
                   emb(1, 0) on a conditioning one (``event_cond.slot_condition``)
         read-out  forward's, per slot, copied back to (B, L, in_dim); 0 on the tokens outside the sequence
@@ -315,15 +310,13 @@ class CFMTrafo_x(LegacyField):
         slot = torch.where(seq & (at < end).unsqueeze(1), (at + pooled).unsqueeze(1) + seq.cumsum(1) - 1, end).flatten()
         to_slots = lambda q: q.new_zeros(end + 1, q.shape[-1]).index_copy(0, slot, q.flatten(0, 1))   # (B, L, C)
         ev   = torch.arange(1, B + 1, device=x.device).view(B, 1).expand(B, L)    # 0 marks an empty slot
-        ids  = torch.stack((mask.long(), types.expand(B, L), pdgids[..., 0].long(), ev), dim=-1)
-        x_s, (m_s, ty_s, pd_s, ev_s) = to_slots(x), to_slots(ids).unbind(-1)
-        oh_s = self._one_hot(m_s[None], ty_s, pd_s[None])[0] * (ev_s > 0).unsqueeze(-1)   # 0 on empty slots: 2 % faster
+        ids  = torch.stack((self._vocab(mask, types, pdgids), ev, torch.where(gen, ev, 0)), dim=-1)
+        x_s, (c_s, ev_s, pick) = to_slots(x), to_slots(ids).unbind(-1)
 
         c_con, c_gen = self._time_conditions(t, d, B)
         table = torch.cat((c_con[:1, 0], c_gen[:, 0]))          # entry 0: emb(1, 0); entry b: event b's emb(t, d)
-        pick  = torch.where(m_s == 1, ev_s, 0)
-        emb   = table.index_select(0, pick)
-        h     = self._embed(x_s, oh_s) + emb
+        emb   = table.index_select(0, pick)                     # pick: a generated token's event, else 0
+        h     = self._embed(x_s, c_s) + emb
         if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen, to_slots)
         if self.cond_pool is not None:
             values = torch.cat((x[:, :1, 0], x[:, 2:self.n_prefix, 0]), dim=1)
@@ -334,7 +327,7 @@ class CFMTrafo_x(LegacyField):
         block = (ev_r.unsqueeze(2) == ev_r.unsqueeze(1)) & (ev_r > 0).unsqueeze(1)    # (R, L, L): one event, real key
         condition = slot_condition(table, pick[:end]) if self._per_event_cond else rows(emb)
         h = self.vf.attn_layers(self.vf.emb_dropout(rows(h)), attn_mask=block.unsqueeze(1), condition=condition)
-        v = self._project_out(h, rows(m_s), rows(oh_s))
+        v = self._project_out(h, rows(pick > 0), rows(c_s))
         return torch.cat((v.flatten(0, 1), v.new_zeros(1, v.shape[-1]))).index_select(0, slot).view(B, L, -1)
 
     @property
@@ -368,10 +361,17 @@ class CFMTrafo_x(LegacyField):
             fp32_attention(self.vf)
         return time_cond and per_event_gammas(self.vf.attn_layers)
 
-    def _one_hot(self, mask: Tensor, types: Tensor, pdgids: Tensor) -> Tensor:
-        """Builds each token's one-hot over the three vocabularies: its mask value, its type, its species index.
+    def _maps(self, c: Tensor, mask: Tensor, types: Tensor, pdgids: Tensor) -> Tensor:
+        """Returns each token's sum of its three entries in the tables ``mask``, ``types``, ``pdgids`` (K_k, ...).
 
-        ``_embed`` and ``_project_out`` select a token's linear maps by one matmul with it.
+        One lookup in the table of every combination. With a lookup per table the backward adds thousands of tokens'
+        gradients to the 2 rows of ``mask``, which serialises them on the GPU.
+        """
+        table = (mask[:, None, None] + types[:, None] + pdgids).flatten(0, 2)
+        return F.embedding(c, table.flatten(1)).unflatten(-1, table.shape[1:])
+
+    def _vocab(self, mask: Tensor, types: Tensor, pdgids: Tensor) -> Tensor:
+        """Returns each token's entry in the table of all (mask value, type, species) combinations (``_maps``).
 
         Args:
             mask:   (B, L), 1 on generated tokens.
@@ -379,14 +379,9 @@ class CFMTrafo_x(LegacyField):
             pdgids: (B, L, 1), each token's species index (``LEGOLtng.species_idx``); 0: unknown or padding.
 
         Returns:
-            (B, L, nvtypes + ntypes + npdgids).
+            (B, L), int64.
         """
-        B, L = mask.shape[:2]
-        return torch.cat((
-            F.one_hot(mask.reshape(B, L).long(), self.nvtypes),
-            F.one_hot(types.flatten()[:L], self.ntypes).expand(B, -1, -1),
-            F.one_hot(pdgids.reshape(B, L).long(), self.npdgids),
-        ), dim=-1).to(self.cond_w_mask.dtype)
+        return (mask.long() * self.ntypes + types.long()) * self.npdgids + pdgids.reshape(mask.shape).long()
 
     def _time_conditions(self, t: Tensor, d: Tensor | None, B: int) -> tuple[Tensor, Tensor]:
         """Returns ``(c_con, c_gen)``: ``emb(1, 0)`` for conditioning tokens, ``emb(t, d)`` for generated ones.

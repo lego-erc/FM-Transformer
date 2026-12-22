@@ -1,10 +1,7 @@
-"""The conditional token embedding equals its definition as an einsum over gathered weights.
+"""The conditional token embedding and read-out equal their definition as an einsum over gathered weights.
 
-``CFMTrafo_x`` embeds every token with the sum of three index-selected linear
-maps (mask, type, pdgid). The reference below builds the summed
-``(B, L, h_dim, in_dim)`` weight and contracts it. The module must match the
-reference to float32 rounding (outputs and parameter gradients) without ever
-building that tensor.
+``CFMTrafo_x`` maps every token with the mean of three index-selected linear maps (mask, type, pdgid). The module must
+match the einsum reference to float32 rounding (outputs and parameter gradients), under bf16 autocast too.
 """
 
 import torch
@@ -31,8 +28,8 @@ def _reference(vf, x, mask, types, pdgids, h):
 
 def _module(vf, x, mask, types, pdgids, h):
     """Returns (embedding, output projection) as the module computes them."""
-    oh = vf._one_hot(mask, types, pdgids)
-    return vf._embed(x, oh), vf._project_out(h, mask, oh)
+    c = vf._vocab(mask, types, pdgids)
+    return vf._embed(x, c), vf._project_out(h, mask == 1, c)
 
 
 def _setup(B=5, L=9, npdgids=6):
@@ -57,6 +54,17 @@ def test_embedding_matches_the_einsum_reference():
     embd, out = _module(vf, x, mask, types, pdgids, h)
     assert torch.allclose(embd, embd_ref, atol=1e-6), (embd - embd_ref).abs().max()
     assert torch.allclose(out, out_ref, atol=1e-6), (out - out_ref).abs().max()
+
+
+def test_autocast_leaves_the_embedding_and_the_read_out_in_fp32():
+    """Both are free of matmuls, so no autocast or matmul precision rounds them: the noise of a bf16 or TF32 matmul
+    (~1e-3 of the input) is the size of the field's resolution floor."""
+    vf, x, mask, types, pdgids = _setup()
+    h = torch.randn(x.shape[0], x.shape[1], vf.h_dim)
+    plain = _module(vf, x, mask, types, pdgids, h)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        cast = _module(vf, x, mask, types, pdgids, h)
+    assert all(torch.equal(a, b) for a, b in zip(plain, cast))
 
 
 def test_embedding_gradients_match_the_reference():

@@ -10,7 +10,7 @@ checkpoints still run unchanged:
 ``CFMTrafo_x`` derives from ``LegacyField``: its ``__init__`` ends with ``_init_legacy``, and its ``forward`` hands
 a call to ``_legacy_forward`` when the field has ``time_cond: false`` or ``dim_in_out``, or the call's times come
 per token. ``grad_ckpt`` only wraps the encoder blocks. The methods read what ``CFMTrafo_x`` builds (``vf``,
-``geom``, ``lat_in`` / ``lat_out``, ``_one_hot`` / ``_embed`` / ``_project_out`` / ``_time_emb``).
+``geom``, ``lat_in`` / ``lat_out``, ``_vocab`` / ``_embed`` / ``_project_out`` / ``_time_emb``).
 """
 
 from functools import partial
@@ -100,8 +100,8 @@ class LegacyField(nn.Module):
             else:
                 cond = self._time_emb(t, d)
 
-        oh   = self._one_hot(mask, types, pdgids)
-        embd = self._embed(x, oh)
+        c    = self._vocab(mask, types, pdgids)
+        embd = self._embed(x, c)
         if self.time_cond:
             embd = embd + cond
         if self.geom is not None:
@@ -133,5 +133,5 @@ class LegacyField(nn.Module):
         embd = self.vf.emb_dropout(self.vf.project_in(embd))
         h = self.vf.project_out(self.vf.attn_layers(
             embd, mask=attn_mask, condition=cond if cond_attn is None else cond_attn))
-        v = self._project_out(h[:, n_pre:], mask, oh)
+        v = self._project_out(h[:, n_pre:], mask == 1, c)
         return (v, self.lat_out(h[:, 0])) if n_lat else v

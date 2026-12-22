@@ -55,8 +55,7 @@ from legofmt.config import amp_dtype, resolve_len_buckets
 # ``len_buckets: auto``: the fixed cost of one more solve, in the tokens it could have processed instead
 # (``cheapest_groups``). On the 256 x 6 field, generation time is flat for values from 2000 to 8000, eager and compiled.
 SOLVE_COST = 4_000
-# ``len_mode: pack``: the most slots of one packed solve. They bound its memory, which the float64 embedding sets
-# (``CFMTrafo_x._embed``: 7 values per one-hot entry and slot); 2 ** 17 ran 1 % slower (P4, 2 ** 16 events a call).
+# ``len_mode: pack``: the most slots of one packed solve, which bound its memory.
 GEN_SLOTS = 2 ** 18
 
 
