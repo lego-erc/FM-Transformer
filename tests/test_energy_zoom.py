@@ -21,9 +21,9 @@ ZOOM = {"energy_zoom": 3e-3, "energy_zoom_mag": 10.0}
 ENERGY = {"energy_feats": {"n_freq": 4, "f_max": 64.0}}
 
 
-def _model() -> LEGOLtng:
+def _model(**conf) -> LEGOLtng:
     torch.manual_seed(0)
-    return LEGOLtng(_tiny_config(ENERGY, **ZOOM))
+    return LEGOLtng(_tiny_config(ENERGY, **ZOOM, **conf))
 
 
 def _batch():
@@ -56,9 +56,10 @@ def test_only_outgoing_energies_of_forward_events_change_and_round_trip() -> Non
     torch.testing.assert_close(m._zoom_energy(z, am, fwd, inverse=True), x, rtol=0, atol=1e-6)
 
 
-def test_the_field_reads_the_unzoomed_energy() -> None:
+@pytest.mark.parametrize("zoom_fn", ["atan", "sinh"])
+def test_the_field_reads_the_unzoomed_energy(zoom_fn) -> None:
     """The field's energy branch sees the same ln E for a zoomed generated token as the plain branch for the token."""
-    m = _model()
+    m = _model(zoom_fn=zoom_fn)
     vf = m.model.vf
     torch.nn.init.normal_(vf.energy.weight)
     ds, fwd = _batch()
@@ -66,6 +67,16 @@ def test_the_field_reads_the_unzoomed_energy() -> None:
     zoomed = m._zoom_energy(ds.f.full, ds.am.full, torch.ones_like(fwd))[..., :7]
     ref = vf._energy_embed(ds.f.model_in, pid, gen & False)                          # no generated token: no unzoom
     torch.testing.assert_close(vf._energy_embed(zoomed, pid, gen), ref, rtol=0, atol=1e-4)
+
+
+def test_zoom_fn_sets_the_energy_and_the_direction_zoom() -> None:
+    atan, sinh = (_model(dir_zoom=3e-3, dir_zoom_mag=10.0, zoom_fn=fn) for fn in ("atan", "sinh"))
+    ds, fwd = _batch()
+    x, am = ds.f.full, ds.am.full
+    for zoom in ("_zoom_energy", "_zoom_dirs"):
+        z = getattr(sinh, zoom)(x, am, fwd)
+        assert not torch.allclose(z, getattr(atan, zoom)(x, am, fwd), rtol=0, atol=1e-5)
+        torch.testing.assert_close(getattr(sinh, zoom)(z, am, fwd, inverse=True), x, rtol=0, atol=1e-5)
 
 
 def test_training_step_learns_the_zoomed_targets() -> None:

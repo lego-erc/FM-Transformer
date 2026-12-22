@@ -133,7 +133,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             dp, pid = DataPrep(rc.config), rc.pdgids_template.double()
             vf.energy_lrange.fill_(dp.pen.log_range)
             vf.energy_margin[1:, 1:] = (dp.out_margin_mev(pid[:, None], pid[None, :]) / dp.pen.cutoff).float()
-            vf.energy_zoom = EnergyZoom(rc.energy_zoom, rc.energy_zoom_mag) if rc.energy_zoom else None
+            vf.energy_zoom = EnergyZoom(rc.energy_zoom, rc.energy_zoom_mag, rc.zoom_fn) if rc.energy_zoom else None
         return ProjectModel(vf, rc.manifold, energy_border=rc.energy_border)
 
     # ---- token maps the mixins share ------------------------------------------------------------------------------
@@ -235,10 +235,11 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
     def _zoom_energy(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False) -> Tensor:
         """Zooms each outgoing energy ``u`` at its E_in end, ``u = 0`` (``energy_zoom``), or back.
 
-        ``norm.EnergyZoom`` with ``u_s = energy_zoom`` and ``m = energy_zoom_mag``: its ``fwd``, or its ``inv`` back.
+        ``norm.EnergyZoom`` with ``u_s = energy_zoom``, ``m = energy_zoom_mag`` and ``fn = zoom_fn``: its ``fwd``, or its
+        ``inv`` back.
         Only the real outgoing tokens of forward events change; the arguments are ``_zoom_dirs``'s.
         """
-        zoom     = EnergyZoom(self.rc.energy_zoom, self.rc.energy_zoom_mag)
+        zoom     = EnergyZoom(self.rc.energy_zoom, self.rc.energy_zoom_mag, self.rc.zoom_fn)
         u        = (zoom.inv if inverse else zoom.fwd)(x[..., :1])
         outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix) & fwd.unsqueeze(1)
         return torch.where(outgoing.unsqueeze(-1), torch.cat((u, x[..., 1:]), dim=-1), x)
@@ -260,7 +261,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         Returns:
             The zoomed tokens.
         """
-        zoom     = AngleZoom(self.rc.dir_zoom, self.rc.dir_zoom_mix, self.rc.dir_zoom_mag)
+        zoom     = AngleZoom(self.rc.dir_zoom, self.rc.dir_zoom_mix, self.rc.dir_zoom_mag, self.rc.zoom_fn)
         zoomed   = zoom_polar(_F(x).mom, _F(x).in_p[..., 1:4], zoom.inv if inverse else zoom.fwd)
         outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix)
         if self.rc.dir_zoom_nucleons_max is not None:

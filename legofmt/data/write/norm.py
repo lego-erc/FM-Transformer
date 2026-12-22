@@ -156,20 +156,21 @@ class EnergyZoom(NamedTuple):
     """The zoom of the outgoing energy ``u`` at its E_in end, ``u = 0`` (``model_conf.energy_zoom``).
 
     ```
-    fwd   u' = zoom(pi u) / pi            zoom: ``AngleZoom``'s local zoom with theta_s = pi u_s and m = mag
+    fwd   u' = zoom(pi u) / pi            zoom: ``AngleZoom``'s local zoom ``fn`` with theta_s = pi u_s and m = mag
     inv   u  = zoom^-1(pi u') / pi
     ```
     """
     u_s: float
     mag: float
+    fn:  str = "atan"
 
     def fwd(self, u):
-        u_s, mag = self
-        return AngleZoom(torch.pi * u_s, 0.0, mag).fwd(torch.pi * u) / torch.pi
+        u_s, mag, fn = self
+        return AngleZoom(torch.pi * u_s, 0.0, mag, fn).fwd(torch.pi * u) / torch.pi
 
     def inv(self, u):
-        u_s, mag = self
-        return AngleZoom(torch.pi * u_s, 0.0, mag).inv(torch.pi * u) / torch.pi
+        u_s, mag, fn = self
+        return AngleZoom(torch.pi * u_s, 0.0, mag, fn).inv(torch.pi * u) / torch.pi
 
 
 class DataPrep:

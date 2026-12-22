@@ -94,15 +94,27 @@ class AngleZoom(NamedTuple):
     inv   theta  = theta - (fwd(theta) - theta') / (c (1 + (m - 1) / (1 + (theta / theta_s)^2)))   one Newton step
     ```
 
-    ``inv`` is in closed form for mix = 0 without ``mag``, otherwise ``_NEWTON`` steps that start from the closed form (the
-    local zoom: from theta' / (c m), below the root).
+    With ``fn`` = "sinh", the local zoom with an inverse in closed form: its magnification is c m at 0 as well, and within
+    10 % of the one above at every angle for m <= 10 (27 % at m = 30).
+
+    ```
+    fwd   theta' = pi h_m(theta / a) / h_m(pi / a),   h_m(z) = asinh(m sinh z),   a = 1.484 theta_s (m - 1) / ln m
+    inv   theta  = a h_{1/m}(theta' h_m(pi / a) / pi)
+    ```
+
+    ``inv`` is in closed form for "sinh", and for mix = 0 without ``mag``; otherwise ``_NEWTON`` steps that start from
+    the closed form (the local zoom: from theta' / (c m), below the root).
     """
     theta_s: float
     mix:     float = 0.0
     mag:     float | None = None
+    fn:      str = "atan"
 
     def fwd(self, theta):
-        theta_s, mix, mag = self
+        theta_s, mix, mag, fn = self
+        if mag is not None and fn == "sinh":
+            a = 1.484 * theta_s * (mag - 1) / torch.log(_float64(mag))   # 1.484: closest to the atan zoom at m = 10
+            return torch.pi * _asinh_sinh(theta / a, mag) / _asinh_sinh(torch.pi / a, mag)
         if mag is not None:
             c = torch.pi / (torch.pi + (mag - 1) * theta_s * torch.atan(_float64(torch.pi / theta_s)))
             return c * (theta + (mag - 1) * theta_s * torch.atan(theta / theta_s))
@@ -113,7 +125,11 @@ class AngleZoom(NamedTuple):
         )
 
     def inv(self, theta_z):
-        theta_s, mix, mag = self
+        theta_s, mix, mag, fn = self
+        if mag is not None and fn == "sinh":
+            a = 1.484 * theta_s * (mag - 1) / torch.log(_float64(mag))
+            z = theta_z * _asinh_sinh(torch.pi / a, mag) / torch.pi
+            return (a * _asinh_sinh(z, 1 / mag)).clamp(0.0, torch.pi)
         if mag is not None:
             c     = torch.pi / (torch.pi + (mag - 1) * theta_s * torch.atan(_float64(torch.pi / theta_s)))
             theta = theta_z / (c * mag)
@@ -258,6 +274,12 @@ def _against_axis(theta, phi, axis_sph):
     """Stacks ``(theta, phi)`` to (..., 2) and expands the axis' spherical angles to theta's shape, each (..., 1)."""
     axis_theta, axis_phi = axis_sph.expand((*theta.shape, -1)).split(1, dim=-1)
     return torch.stack((theta, phi), dim=-1), axis_theta, axis_phi
+
+
+def _asinh_sinh(z, m):
+    """Returns ``asinh(m sinh(z))``. Beyond 20 it is ``z + ln m`` to rounding, and sinh would overflow in fp32."""
+    core = z.clamp(-20.0, 20.0)
+    return torch.asinh(m * torch.sinh(core)) + (z - core)
 
 
 def _float64(v):

@@ -71,6 +71,8 @@ class ResolvedLEGOConfig:
                                                # not zoomed
     energy_zoom: float | None = None           # u_s of the outgoing energy channel's local zoom at its E_in end (u = 0)
     energy_zoom_mag: float | None = None       # its magnification m at u = 0: dir_zoom_mag's zoom applied to pi u
+    zoom_fn: str = "atan"                      # the function of both local zooms: "atan", or "sinh", whose inverse is
+                                               # in closed form
     max_loss_weight: float = -6.0              # the floor of lv: a loss cell's weight exp(-lv) <= exp(-max_loss_weight)
     overflow_delta: float = 0.0                # legacy: the exact zeros of a target moved to -overflow_delta
     exclude_absorbed: bool = False             # absorbed events (no outgoing particle) are left out of training, and
@@ -533,6 +535,9 @@ def _check_lego(config: dict, c: dict, cond_scalars: tuple, len_buckets, state_d
     ez, ezm = c["energy_zoom"], c["energy_zoom_mag"]
     if (ez, ezm) != (None, None) and not ((ez or 0) > 0 and (ezm or 0) > 1):
         raise ValueError(f"energy_zoom (> 0) and energy_zoom_mag (> 1) go together, got {ez} and {ezm}.")
+    if c["zoom_fn"] not in ("atan", "sinh") or (c["zoom_fn"] == "sinh" and not (c["dir_zoom_mag"] or ezm)):
+        raise ValueError(f"zoom_fn must be atan or sinh, and sinh needs dir_zoom_mag or energy_zoom_mag, got "
+                         f"{c['zoom_fn']}.")
     if c["overflow_delta"] < 0:
         raise ValueError(f"overflow_delta must be >= 0, got {c['overflow_delta']}.")
     cutoff = dl_conf["lds_args"].get("cutoff_mev") or 0.0

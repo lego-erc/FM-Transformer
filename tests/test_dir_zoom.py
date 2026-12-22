@@ -79,9 +79,10 @@ def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> 
 
 
 @pytest.mark.parametrize("theta_s", [1e-5, 3e-3, 0.1, 0.5])
-@pytest.mark.parametrize("kw", [{"mag": 2.0}, {"mag": 10.0}, {"mag": 1000.0}, {"mix": 0.05}, {"mix": 0.9}])
+@pytest.mark.parametrize("kw", [{"mag": 2.0}, {"mag": 10.0}, {"mag": 1000.0}, {"mix": 0.05}, {"mix": 0.9},
+                                {"mag": 2.0, "fn": "sinh"}, {"mag": 10.0, "fn": "sinh"}, {"mag": 1000.0, "fn": "sinh"}])
 def test_the_zoom_inverse_is_converged(theta_s, kw) -> None:
-    """Newton's steps reach rounding over the zooms a config can ask for, not only at the recipe's; a zoomed angle past
+    """The inverse reaches rounding over the zooms a config can ask for, not only at the recipe's; a zoomed angle past
     0 or pi, which a flow state can have, maps to that end."""
     zoom  = AngleZoom(theta_s, **kw)
     theta = torch.cat((torch.logspace(-10, 0, 2001, dtype=torch.float64),
@@ -89,6 +90,28 @@ def test_the_zoom_inverse_is_converged(theta_s, kw) -> None:
     assert ((zoom.inv(zoom.fwd(theta)) - theta).abs() <= 1e-13 + 1e-12 * theta).all()
     past = torch.tensor([-0.2, math.pi + 0.2], dtype=torch.float64)
     assert torch.allclose(zoom.inv(past), torch.tensor([0.0, math.pi], dtype=torch.float64), atol=1e-12)
+
+
+@pytest.mark.parametrize("mag", [3.0, 10.0])
+def test_the_sinh_zoom_is_close_to_the_atan_zoom(mag) -> None:
+    """Both zooms magnify alike to 10 % at every angle, by c m at 0, and keep pi; in fp32 too, where the sinh of a wide
+    angle would overflow."""
+    theta  = torch.logspace(-7, math.log10(math.pi), 2001, dtype=torch.float64).requires_grad_()
+    slopes = [torch.autograd.grad(AngleZoom(3e-3, mag=mag, fn=fn).fwd(theta).sum(), theta)[0] for fn in ("atan", "sinh")]
+    assert (slopes[1] / slopes[0] - 1).abs().max() < 0.1
+    c = math.pi / (math.pi + (mag - 1) * 3e-3 * math.atan(math.pi / 3e-3))
+    assert slopes[1][0].item() == pytest.approx(c * mag, rel=3e-3)
+    zoom, x = AngleZoom(3e-3, mag=mag, fn="sinh"), theta.detach().float()
+    assert zoom.fwd(x).dtype == torch.float32 and zoom.fwd(x)[-1].item() == pytest.approx(math.pi, abs=1e-6)
+    assert (zoom.inv(zoom.fwd(x)) - x).abs().max() < 1e-6
+
+
+def test_config_resolves_the_zoom_fn_key() -> None:
+    assert resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=MAG)).zoom_fn == "atan"   # older configs
+    assert resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=MAG, zoom_fn="sinh")).zoom_fn == "sinh"
+    for bad in ({"dir_zoom_mag": MAG, "zoom_fn": "sin"}, {"zoom_fn": "sinh"}):   # the log zoom has no such choice
+        with pytest.raises(ValueError, match="zoom_fn"):
+            resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, **bad))
 
 
 def test_config_resolves_the_local_zoom_key() -> None:
