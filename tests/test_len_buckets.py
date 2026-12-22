@@ -209,7 +209,7 @@ def test_packed_velocity_matches_the_padded_one(model_args: dict) -> None:
     packer = Packer(model.model, ds.am.full.sum(1).numpy(), L_MAX, torch.device("cpu"))
     packed = packer(x, t, **kw)
     real = ds.am.full.unsqueeze(-1)
-    assert packer.R == 16 and int((packer.at < 16 * L_MAX).sum()) == len(ds)   # 5 rows, padded to ROW_STEP
+    assert packer.R == 16 and int((packer.at < 16 * L_MAX).sum()) == len(ds)   # 5 rows, padded to 16
     torch.testing.assert_close(packed * real, padded * real, rtol=1e-5, atol=1e-6)
 
 

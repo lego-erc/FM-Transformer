@@ -10,7 +10,8 @@ place    first-fit decreasing of the events' sequence lengths into the rows (``f
          transfer hook keeps there (~1.4 ms for 2900 events)
 field    each event's tokens are copied into its slots, embedded there, the encoder runs on the rows with attention
          only within an event, the velocities are copied back (``CFMTrafo_x._packed``)
-shapes   rows and events are padded up to multiples of ROW_STEP and EVENT_STEP: a few compiled graphs
+shapes   rows and events are padded up to multiples of about PAD_SLOTS / L and PAD_TOKENS / L (L 64: 16 and 256): a few
+         compiled graphs per L, little padding at any
 generate odeint_conf.len_mode pack: a batch's events of at most len_pack tokens, in pieces of at most
          ``solvers.GEN_SLOTS`` slots (``Solvers._solve_by_length``); the longer ones by length bucket
 ```
@@ -24,8 +25,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
-ROW_STEP, EVENT_STEP = 16, 256   # the rows and events of a placement are padded up to multiples of these
-PACK_FILL = 0.97                 # a pack batch's tokens fill at most this share of its rows' slots
+PAD_SLOTS, PAD_TOKENS = 2048, 16384   # a placement is padded up to multiples of about this many slots / event tokens
+PACK_FILL = 0.97                      # a pack batch's tokens fill at most this share of its rows' slots
 
 
 def ffd(n: np.ndarray, L: int) -> tuple[np.ndarray, np.ndarray, int]:
@@ -77,7 +78,7 @@ class Packer:
 
     ```
     at       (Bp,): each event's first slot, row * L + start; R L for the Bp - B padding events (copies of the last)
-    R        the rows, a multiple of ROW_STEP;  Bp: the events, a multiple of EVENT_STEP
+    R        the rows and Bp the events, padded up (``PAD_SLOTS``, ``PAD_TOKENS``)
     ```
 
     Args:
@@ -90,9 +91,11 @@ class Packer:
     def __init__(self, model, n: np.ndarray, L: int, device: torch.device) -> None:
         row, start, R = ffd(n, L)
         b = len(n)
-        Bp = -(-b // EVENT_STEP) * EVENT_STEP
+        # at least 2 rows: the encoder tells the slot form of the condition by its single row (``event_cond.py``)
+        rows, events = min(16, max(2, PAD_SLOTS // L)), min(256, max(8, PAD_TOKENS // L))
+        Bp = -(-b // events) * events
         self.model, self.n, self.L, self.device = model, n, L, device
-        self.R = -(-R // ROW_STEP) * ROW_STEP
+        self.R = -(-R // rows) * rows
         at = np.full(Bp, self.R * L, np.int64)
         at[:b] = row * L + start
         self.at = upload(torch.from_numpy(at), device)
