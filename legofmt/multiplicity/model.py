@@ -20,6 +20,9 @@ log P          sum_s log softmax(out_s W_s + b_s)[n_s] + log Bernoulli(pass-thro
 sampling       the pass-through flag first; then slot by slot, each count fed back as the next token (KV cache)
 ```
 
+Why AdamW for the count heads (``_opt_conf``): under Muon with weight decay the counts a species never reaches keep
+logits a few nats below the bulk; 1 event in ~10^4 drew hundreds of one species where Geant4 has at most ~100.
+
 An event is covered when the pass-through head covers its incoming species. The formulas are module functions
 (``count_log_prob``, ``bernoulli_log_prob``). ``MultLoader`` is the model's dataset: per event the incoming token, the
 counts per species, the pass-through flag. Superseded (:mod:`legofmt.legacy.mult_model`): the inverse-species model
@@ -180,7 +183,7 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         if rc.state_dict:
             self._load_checkpoint(rc.state_dict)
         if rc.opt_conf is None: self.opt, self._sched = default_schedulefree(self.parameters(), mm), None   # legacy
-        else: self.opt, self._sched = build_optimizer(self.parameters(), rc.opt_conf)
+        else: self.opt, self._sched = build_optimizer(self.parameters(), self._opt_conf())
         self._opt_is_sf = opt_is_schedulefree(self.opt)   # read by lego_eval
 
     # ---- the network ------------------------------------------------------------------------------------------------
@@ -415,7 +418,7 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
             return self.opt
         # the trainer's exact count, not scripts/train.py's dataset_size estimate
         self.rc.opt_conf["scheduler"]["total_steps"] = int(self.trainer.estimated_stepping_batches)
-        self.opt, self._sched = build_optimizer(self.parameters(), self.rc.opt_conf)
+        self.opt, self._sched = build_optimizer(self.parameters(), self._opt_conf())
         return {"optimizer": self.opt, "lr_scheduler": self._sched}
 
     def on_fit_start(self):
@@ -432,6 +435,13 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         for i in range(self.rc.max_seq_len):
             nn.init.kaiming_uniform_(self.proj_out_w[i].transpose(0, 1), a=5 ** 0.5)
             nn.init.uniform_(self.proj_out_b[i], -bound, bound)
+
+    def _opt_conf(self) -> dict:
+        """Returns ``opt_conf`` with the count heads on AdamW without weight decay (``opt: muon`` only): Muon's
+        orthogonalised steps and the decay toward 0 keep the counts a species never reaches at a floor."""
+        if self.rc.opt_conf["opt"] != "muon":
+            return self.rc.opt_conf
+        return {**self.rc.opt_conf, "no_decay": [self.proj_out_w, self.proj_out_b]}
 
     def _load_checkpoint(self, state_dict: dict) -> None:
         """Loads ``state_dict``, warning about the parameters it lacks (they keep their random init)."""

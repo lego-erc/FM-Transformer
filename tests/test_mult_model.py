@@ -1,5 +1,5 @@
-"""Tests for ``MultModel``: the schedule-free optimizer's train mode across validation, and the warning for missing
-checkpoint keys."""
+"""Tests for ``MultModel``: the schedule-free optimizer's train mode across validation, the warning for missing
+checkpoint keys and the count heads' optimizer group."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from legofmt.multiplicity.model import MultModel
-from test_helpers import _mult_config
+from test_helpers import _mult_config, _pt_mult_config
 
 
 def _in(B: int = 4):
@@ -38,3 +38,13 @@ def test_missing_checkpoint_keys_warn() -> None:
     sd.pop("proj_out_b")
     with pytest.warns(UserWarning, match="proj_out_b"):
         MultModel({"state_dict": sd, "config": _mult_config()})
+
+
+def test_muon_trains_the_count_heads_on_adamw_without_decay() -> None:
+    """Under ``opt: muon`` the count heads sit in the AdamW group without weight decay, alone."""
+    cfg = _pt_mult_config()
+    cfg["opt_conf"] = {"opt": "muon", "lr": 1e-3, "weight_decay": 0.01}
+    m = MultModel({"state_dict": {}, "config": cfg})
+    nd = m.opt.param_groups[-1]
+    assert not nd["use_muon"] and nd["weight_decay"] == 0.0
+    assert {id(p) for p in nd["params"]} == {id(m.proj_out_w), id(m.proj_out_b)}
