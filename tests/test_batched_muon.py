@@ -72,3 +72,9 @@ def test_freezing_a_matrix_after_the_first_step_does_not_break_the_shape_cache()
         p.grad = torch.randn_like(p)
     opt.step()                                       # an IndexError with a cache per group
     assert torch.isfinite(a).all() and torch.isfinite(c).all()
+
+
+def test_a_misspelt_option_raises() -> None:
+    """``opt_conf`` reaches the optimizer as keywords: a misspelt one must not train with the default instead."""
+    with pytest.raises(TypeError, match="learning_rate"):
+        muon_factory([torch.nn.Parameter(torch.randn(4, 4))], learning_rate=1e-3)

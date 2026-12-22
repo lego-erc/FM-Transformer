@@ -39,7 +39,7 @@ class BatchedMuon(torch.optim.Optimizer):
     def __init__(
         self, params, lr=1e-3, momentum=0.95, nesterov=True, ns_steps=5,
         weight_decay=0.0, weight_decouple=True, use_adjusted_lr=False,
-        adamw_lr=3e-4, adamw_betas=(0.9, 0.95), adamw_wd=0.0, adamw_eps=1e-10, **_,
+        adamw_lr=3e-4, adamw_betas=(0.9, 0.95), adamw_wd=0.0, adamw_eps=1e-10,
     ):
         muon = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, weight_decay=weight_decay,
                     use_adjusted_lr=use_adjusted_lr, weight_decouple=weight_decouple)
@@ -129,7 +129,10 @@ class BatchedMuon(torch.optim.Optimizer):
 
     def _state(self, ps, name):
         """Returns the state ``name`` of every parameter, zeros at the first step."""
-        return [self.state[p].setdefault(name, torch.zeros_like(p)) for p in ps]
+        for p in ps:
+            if name not in self.state[p]:
+                self.state[p][name] = torch.zeros_like(p)
+        return [self.state[p][name] for p in ps]
 
     def _groups_by_shape(self, group, ps):
         """Returns the groups of equal-shape matrices among ``ps`` (indices), each with its ``muon_lr_ratio``.
@@ -171,7 +174,8 @@ def warmup_cosine(opt, total_steps, warmup_frac=0.05, eta_min=1e-6):
     """Constructs a linear warmup over ``warmup_frac`` of ``total_steps``, then a cosine to ``eta_min``.
 
     ``total_steps`` must be an upper bound on the real step count: past ``T_max`` the cosine rises back toward the peak
-    LR.
+    LR. A resumed run (``run.resume_ckpt``) keeps the checkpoint's ``T_max``, so it must not be made longer: the other
+    two schedules take their arguments from the config.
     """
     n = max(1, int(warmup_frac * total_steps))
     return SequentialLR(opt, milestones=[n], schedulers=[
