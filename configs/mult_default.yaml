@@ -1,4 +1,4 @@
-# Training config of the multiplicity model.
+# Training config of the multiplicity model, the autoregressive one (mm_conf.kind: ar).
 # Usage: python scripts/train.py configs/mult_default.yaml
 
 run:
@@ -34,6 +34,7 @@ config:
     num_workers: 16
 
   mm_conf:
+    kind: ar                   # ar | count_flow (configs/count_flow_default.yaml)
     cond_scalars: ["Density", "Z", "A", "Size"]   # in_dim follows: len(cond_scalars) + 7
     dropout: 0.05
     h_dim: 128

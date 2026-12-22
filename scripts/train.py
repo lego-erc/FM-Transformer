@@ -1,4 +1,4 @@
-"""Trains the flow (``LEGOLtng``) or the multiplicity model (``MultModel``) from a YAML config.
+"""Trains the flow (``LEGOLtng``) or a multiplicity model (``mm_conf.kind``) from a YAML config.
 
     python scripts/train.py <config>
 
@@ -42,7 +42,7 @@ from legofmt.cfm.project_model import uncompiled
 from legofmt.compat import dynamic_shape_attention
 from legofmt.main.modules import LEGOLtng, flow_checkpoint
 from legofmt.config import migrate_loss_weight_keys
-from legofmt.multiplicity.model import MultModel
+from legofmt.multiplicity.count_flow import mult_model
 
 if "OMP_NUM_THREADS" not in os.environ:
     torch.set_num_threads(8)
@@ -155,7 +155,7 @@ train_model = run["train_model"]
 if run.get("init_seed") is not None:
     ltng.seed_everything(int(run["init_seed"]), workers=True)
 compile_mode = run["compile"]  # false | model
-model = LEGOLtng(config) if train_model == "fm" else MultModel(config)
+model = LEGOLtng(config) if train_model == "fm" else mult_model(config)
 
 resume_from = run.get("resume_from")
 if resume_from:
@@ -214,7 +214,7 @@ model.model = uncompiled(model.model)  # keep state_dict keys free of the compil
 
 def save(file: str) -> None:
     """Saves the model's current weights: a flow's field, its config carrying the base head and the learned loss
-    weights (``flow_checkpoint``); a ``MultModel`` whole."""
+    weights (``flow_checkpoint``); a multiplicity model whole."""
     pt = (flow_checkpoint(model.state_dict(), model.rc.config) if train_model == "fm"
           else {"state_dict": model.state_dict(), "config": model.rc.config})
     torch.save(pt, os.path.join(ckpt_dir, file))

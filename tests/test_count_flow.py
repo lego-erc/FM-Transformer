@@ -1,5 +1,5 @@
 """Tests for ``CountFlow`` (``mm_conf.kind: count_flow``): the count classes, the exact evidence and the state's step,
-the joint distribution, ``log_prob`` against the samples, the loss and the keyed draws."""
+the joint distribution, ``log_prob`` against the samples, the loss, the keyed draws and the way into ``GenerateOut``."""
 
 from __future__ import annotations
 
@@ -8,12 +8,13 @@ from dataclasses import replace
 import pytest
 import torch
 
+from legofmt.main.generate import GenerateOut
 from legofmt.multiplicity import count_flow
 from legofmt.multiplicity.count_flow import (CountFlow, bayes_step, class_counts, count_class, evidence, mult_model,
                                              signal)
 from legofmt.multiplicity.model import MultModel
 from legofmt.rng import EventRNG
-from test_helpers import _pt_mult_config, write_two_dirs
+from test_helpers import _pt_mult_config, _save_flow_ckpt, write_two_dirs
 
 COUNT_MAX = [3, 1, 2]
 
@@ -211,3 +212,18 @@ def test_a_keyed_event_keeps_its_counts_in_any_batch(steps: int, monkeypatch) ->
     assert torch.equal(full[rows], m((x[rows], None, pid[rows]), pt_mask=pt[rows], rng=rng.sub(rows)))
     monkeypatch.setattr(count_flow, "DECODE_SLOTS", 3 * 9)   # 9 events at once
     assert torch.equal(full, m((x, None, pid), pt_mask=pt, rng=rng))
+
+
+def test_a_checkpoint_generates_through_generate_out(tmp_path) -> None:
+    m = mult_model({"state_dict": {}, "config": _pt_mult_config(
+        kind="count_flow", event_types=4, count_max=[2, 2], passthrough_head=True, passthrough_on="trunk")})
+    path = tmp_path / "count_flow.pt"
+    torch.save({"state_dict": m.state_dict(), "config": m.rc.config}, path)
+    gen = GenerateOut(str(_save_flow_ckpt(tmp_path)), str(path))
+    assert isinstance(gen.gen_mult, CountFlow)
+    for a, b in zip(m.state_dict().values(), gen.gen_mult.state_dict().values()):
+        assert torch.equal(a, b)
+    cond = torch.zeros(8, gen.n_cond + 8)
+    cond[:, gen.n_cond], cond[:, gen.n_cond + 1], cond[:, gen.n_cond + 4], cond[:, -1] = 0.5, 1.0, -1.0, 22
+    pt, counts = gen.sample_counts(cond)
+    assert counts.shape == (8, 2) and (counts <= 2).all()
