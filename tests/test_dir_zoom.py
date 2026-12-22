@@ -78,6 +78,19 @@ def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> 
     assert torch.allclose(zoom_polar(pole * -1, pole, AngleZoom(THETA_S, mag=MAG).fwd), pole * -1)  # theta = pi stays
 
 
+@pytest.mark.parametrize("theta_s", [1e-5, 3e-3, 0.1, 0.5])
+@pytest.mark.parametrize("kw", [{"mag": 2.0}, {"mag": 10.0}, {"mag": 1000.0}, {"mix": 0.05}, {"mix": 0.9}])
+def test_the_zoom_inverse_is_converged(theta_s, kw) -> None:
+    """Newton's steps reach rounding over the zooms a config can ask for, not only at the recipe's; a zoomed angle past
+    0 or pi, which a flow state can have, maps to that end."""
+    zoom  = AngleZoom(theta_s, **kw)
+    theta = torch.cat((torch.logspace(-10, 0, 2001, dtype=torch.float64),
+                       torch.linspace(0, math.pi, 20001, dtype=torch.float64)))
+    assert ((zoom.inv(zoom.fwd(theta)) - theta).abs() <= 1e-13 + 1e-12 * theta).all()
+    past = torch.tensor([-0.2, math.pi + 0.2], dtype=torch.float64)
+    assert torch.allclose(zoom.inv(past), torch.tensor([0.0, math.pi], dtype=torch.float64), atol=1e-12)
+
+
 def test_config_resolves_the_local_zoom_key() -> None:
     assert resolve_legoltng_config(_tiny_config()).dir_zoom_mag is None
     assert resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=MAG)).dir_zoom_mag == MAG

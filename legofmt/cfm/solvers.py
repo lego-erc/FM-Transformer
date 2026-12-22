@@ -296,7 +296,8 @@ class Solvers:
         self._compile_once(self.rc.odeint_conf)
 
     def _compile_once(self, cfg: dict) -> None:
-        """Compiles the field for generation on the first call (``odeint_conf.fwd_compile``).
+        """Compiles the field, and with a zoom ``_leave_frame``, for generation on the first call
+        (``odeint_conf.fwd_compile``).
 
         By default one dynamic graph serves every batch shape. ``compile_dynamic: false`` asks for a static graph per
         shape, which recompiles for every new number of rows.
@@ -310,6 +311,8 @@ class Solvers:
         # when ``compile_buckets`` bounds the numbers of rows. ROCm: no graphs (HIP graph replay segfaults, ROCm 7.2)
         self.model = torch.compile(self.model, dynamic=dynamic, mode="reduce-overhead"
                                    if (not dynamic or cfg.get("compile_buckets")) and not torch.version.hip else None)
+        if self.rc.dir_zoom or self.rc.energy_zoom:   # the inverse zooms: ~100 small operations per token
+            self._leave_frame = torch.compile(self._leave_frame, dynamic=True)
         len_b = resolve_len_buckets(cfg.get("len_buckets", "auto"), self.rc.max_seq_l)
         if len_b is not None and not dynamic:   # room for a static graph per (length bucket, compile bucket)
             torch._dynamo.config.recompile_limit += len(len_b) * max(1, len(cfg.get("compile_buckets") or ()))

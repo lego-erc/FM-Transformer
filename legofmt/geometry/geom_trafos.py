@@ -27,6 +27,10 @@ import torch.nn.functional as F
 
 from legofmt.numerics import detach_at_pole, safe_acos, safe_atan2, safe_div
 
+# Newton steps of ``AngleZoom.inv``: rounding is reached after 5 at the recipe's zoom (theta_s 0.003, m 10, fp64) and
+# after at most 10 for theta_s in [1e-5, 0.5], m in [2, 1000] and mix in [0.05, 0.9]
+_NEWTON = 10
+
 
 def cartesian(theta, phi):
     """Converts spherical (theta, phi) to the unit vector (x, y, z)."""
@@ -90,8 +94,8 @@ class AngleZoom(NamedTuple):
     inv   theta  = theta - (fwd(theta) - theta') / (c (1 + (m - 1) / (1 + (theta / theta_s)^2)))   one Newton step
     ```
 
-    ``inv`` is in closed form for mix = 0 without ``mag``, otherwise 40 Newton steps that start from the closed form
-    (the local zoom: from theta' / (c m), below the root).
+    ``inv`` is in closed form for mix = 0 without ``mag``, otherwise ``_NEWTON`` steps that start from the closed form (the
+    local zoom: from theta' / (c m), below the root).
     """
     theta_s: float
     mix:     float = 0.0
@@ -114,14 +118,14 @@ class AngleZoom(NamedTuple):
             c     = torch.pi / (torch.pi + (mag - 1) * theta_s * torch.atan(_float64(torch.pi / theta_s)))
             theta = theta_z / (c * mag)
             # fwd is increasing and concave here too, so the iterates rise monotonically to the root
-            for _ in range(40):
+            for _ in range(_NEWTON):
                 f     = self.fwd(theta) - theta_z
                 theta = (theta - f / (c * (1 + (mag - 1) / (1 + (theta / theta_s) ** 2)))).clamp(0.0, torch.pi)
             return theta
         k     = torch.log1p(_float64(torch.pi / theta_s)) / torch.pi
         theta = theta_s * torch.expm1(theta_z * k)
         # fwd is increasing and concave, so after the first step the iterates rise monotonically to the root
-        for _ in range(40 if mix else 0):
+        for _ in range(_NEWTON if mix else 0):
             f     = self.fwd(theta) - theta_z
             theta = (theta - f / (mix + (1 - mix) / (k * (theta_s + theta)))).clamp(0.0, torch.pi)
         return theta

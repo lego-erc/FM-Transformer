@@ -79,9 +79,10 @@ class CubeTrace:
         ``p`` and ``u`` are (..., 3): momentum directions, and exit points as the direction of x / cuboid_dim (on
         which every cuboid is the unit cube).
         """
-        mag, ax = u.abs().sort(-1, descending=True)
-        a, b    = ax[..., :1], ax[..., 1:2]
-        sa, sb  = u.gather(-1, a).sign(), u.gather(-1, b).sign()
-        moved   = (p.gather(-1, a) * sa < 0) & (mag[..., 1:2] > EDGE_BAND * mag[..., :1]) & (p.gather(-1, b) * sb > 0)
-        mirror  = u.scatter(-1, a, sa * mag[..., 1:2]).scatter(-1, b, sb * mag[..., :1])
+        mag    = u.abs()
+        m_a, a = mag.max(-1, keepdim=True)
+        m_b, b = mag.scatter(-1, a, -1.0).max(-1, keepdim=True)
+        sa, sb = u.gather(-1, a).sign(), u.gather(-1, b).sign()
+        moved  = (p.gather(-1, a) * sa < 0) & (m_b > EDGE_BAND * m_a) & (p.gather(-1, b) * sb > 0)
+        mirror = u.scatter(-1, a, sa * m_b).scatter(-1, b, sb * m_a)
         return torch.where(moved, mirror, u)
