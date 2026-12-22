@@ -101,15 +101,15 @@ class EventRNG:
         """Samples integers in ``[0, high)``; ``stream`` and ``elem`` as in ``uniform``."""
         return (self.uniform(stream, elem) * high).long()
 
-    def categorical(self, probs: torch.Tensor, stream: int, elem=0) -> torch.Tensor:
+    def categorical(self, probs: torch.Tensor, stream: int, elem=0, n_ids: int | None = None) -> torch.Tensor:
         """Samples class indices from unnormalised ``probs`` (B, ..., K) by ``gumbel_max``.
 
         One index per distribution when ``elem`` gives the shape of ``probs`` without its first and last dims; ``n``
         indices per event for ``probs`` (B, K) and a 1-D ``elem`` (n,). Class c of element i takes its draw at the id
-        ``i * K + c``.
+        ``i * n_ids + c``; ``n_ids`` (default K) is the largest K of the draw site, where its elements' K differ.
         """
         K   = probs.shape[-1]
-        ids = _int64(elem, self.keys).unsqueeze(-1) * K + torch.arange(K, device=self.keys.device)
+        ids = _int64(elem, self.keys).unsqueeze(-1) * (n_ids or K) + torch.arange(K, device=self.keys.device)
         u   = self.uniform(stream, ids.flatten()).reshape(-1, *ids.shape)
         return gumbel_max(probs, -u.log().to(probs.device))
 
@@ -165,15 +165,16 @@ def randint_like(high: int, x: torch.Tensor, rng: EventRNG | None, stream: int) 
     return rng.randint(high, stream).reshape(x.shape).to(x.device)
 
 
-def categorical(probs: torch.Tensor, rng: EventRNG | None, stream: int, elem=0) -> torch.Tensor:
-    """Samples class indices from the unnormalised ``probs`` (B, ..., K) by ``gumbel_max``; ``elem`` as in
-    ``EventRNG.categorical``.
+def categorical(probs: torch.Tensor, rng: EventRNG | None, stream: int, elem=0,
+                n_ids: int | None = None) -> torch.Tensor:
+    """Samples class indices from the unnormalised ``probs`` (B, ..., K) by ``gumbel_max``; ``elem`` and
+    ``n_ids`` as in ``EventRNG.categorical``.
 
     Without ``rng``, one index per distribution is the sample of ``torch.multinomial(probs, 1)`` at the same seed
     (checked on CPU).
     """
     if rng is not None:
-        return rng.categorical(probs, stream, elem)
+        return rng.categorical(probs, stream, elem, n_ids)
     shape = (probs.shape[0], *torch.as_tensor(elem).shape, probs.shape[-1])   # (B, *elem, K)
     return gumbel_max(probs, probs.new_empty(shape).exponential_())
 

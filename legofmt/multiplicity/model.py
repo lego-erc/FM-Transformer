@@ -193,9 +193,10 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         self.proj_out_w = nn.Parameter(torch.empty(rc.max_seq_len, rc.h_dim, rc.max_particles))
         self.proj_out_b = nn.Parameter(torch.empty(rc.max_seq_len, rc.max_particles))
         self._init_count_heads()
-        # (S, P) each species' allowed counts: up to its largest in the training data (all without count_max)
-        cmax = torch.tensor(rc.count_max or [rc.max_particles - 1] * rc.max_seq_len)
-        self.register_buffer("_count_ok", torch.arange(rc.max_particles) <= cmax[:, None], persistent=False)
+        # each species' allowed counts: up to its largest in the training data (all without count_max)
+        self.n_counts = [n + 1 for n in rc.count_max or [rc.max_particles - 1] * rc.max_seq_len]
+        self.register_buffer("_count_ok", torch.arange(rc.max_particles) < torch.tensor(self.n_counts)[:, None],
+                             persistent=False)   # (S, P)
 
         self.inv = InvModel(rc) if rc.train_inverse else None   # legacy: its own parameters, trained on every step
 
@@ -364,14 +365,14 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         h_in   = self.proj_in(in_tok, rng) + self.embd_pp_(pdgid_in_idx)
         counts = in_tok.new_zeros(in_tok.shape[0], self.rc.max_seq_len, dtype=torch.long)
         x, cache = h_in.unsqueeze(1), None   # the incoming token first
-        b = self.proj_out_b.masked_fill(~self._count_ok, float("-inf"))
         for s in range(self.rc.max_seq_len):
             out, cache   = self._trunk_step(x, h_in, cache, s)
-            probs        = torch.softmax(out[:, -1] @ self.proj_out_w[s] + b[s], dim=-1)
+            n            = self.n_counts[s]   # the allowed counts alone
+            probs        = torch.softmax(out[:, -1] @ self.proj_out_w[s, :, :n] + self.proj_out_b[s, :n], dim=-1)
             if self.rc.sample_tail:
                 ps, order = probs.sort(dim=-1)
                 probs.scatter_(-1, order, ps.masked_fill_(ps.cumsum(-1) <= self.rc.sample_tail, 0))
-            counts[:, s] = categorical(probs, rng, COUNT, s)
+            counts[:, s] = categorical(probs, rng, COUNT, s, n_ids=self.rc.max_particles)
             if s < self.rc.max_seq_len - 1:   # the count token of species s, read by the slots after it
                 x = self.embd_in_(counts[:, s] + self._in_offsets[s]).unsqueeze(1)
         return counts
