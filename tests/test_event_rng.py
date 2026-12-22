@@ -16,7 +16,7 @@ from legofmt.cfm.edep_ae import EdepLayerAE
 from legofmt.data.struct import DataStruct, set_layout
 from legofmt.main.generate import GenerateOut, fit_counts
 from legofmt.main.modules import LEGOLtng
-from legofmt.rng import REFILL, EventRNG, categorical, species_rank_ids
+from legofmt.rng import EventRNG, categorical, species_rank_ids
 from test_edep_latents import _batch as _latent_batch, _model as _latent_model, _wake
 from test_helpers import _flow_config, _gun_cond, _pt_mult_config, _save_mult_ckpt
 
@@ -200,19 +200,18 @@ def test_keyed_counts_do_not_depend_on_the_decode_chunks(generator: GenerateOut,
     assert torch.equal(generator.gen_mult((mult_in, None, pidx), rng=EventRNG(keys)), whole)
 
 
-def test_fit_counts_refills_only_the_events_over_the_slots(monkeypatch) -> None:
-    """Only the events with more particles than slots sample a refill; keyed, the fitted counts equal those of a refill
-    sampled for every event."""
-    import legofmt.main.generate as gen
-    counts, slots = torch.tensor([[0, 0, 0], [1, 2, 0], [5, 3, 4], [9, 0, 1]]), torch.arange(6)   # M = 6: 2 events over
-    rng, seen = EventRNG(torch.arange(4) + 10), []
-    monkeypatch.setattr(gen, "categorical", lambda w, *a: seen.append(len(w)) or categorical(w, *a))
+def test_fit_counts_keeps_every_species_in_proportion() -> None:
+    """An event over the slots keeps ``M c_s / C`` of each species on average, rounded up or down, M in total; the
+    others keep their counts. Keyed, an event's fit does not depend on its batch."""
+    c = torch.tensor([[1, 9, 10, 50]]).expand(100_000, -1)
+    n = fit_counts(c, 64, EventRNG(torch.arange(len(c))))
+    share = c[0] * 64 / 70
+    assert (n.sum(-1) == 64).all() and ((n == share.floor()) | (n == share.ceil())).all()
+    assert (n.double().mean(0) - share).abs().max() < 1e-2
+    counts, rng = torch.tensor([[0, 0, 0], [1, 2, 0], [5, 3, 4], [9, 0, 1]]), EventRNG(torch.arange(4) + 10)
     fitted = fit_counts(counts, 6, rng)
-    total = counts.sum(-1, keepdim=True)                                  # the rule with a refill for every event
-    every = (counts * (6 / total).clamp(max=1.0)).long()
-    freed = ((total > 6) * (6 - every.sum(-1, keepdim=True))).clamp(min=0)
-    every.scatter_add_(-1, categorical(counts.float() + (total == 0), rng, REFILL, slots), (slots < freed).long())
-    assert torch.equal(fitted, every) and fitted.sum(-1).tolist() == [0, 3, 6, 6] and seen == [2]
+    assert torch.equal(fitted[:2], counts[:2]) and fitted.sum(-1).tolist() == [0, 3, 6, 6]
+    assert torch.equal(fit_counts(counts[2:], 6, rng.sub(slice(2, 4))), fitted[2:])
 
 
 @torch.no_grad()

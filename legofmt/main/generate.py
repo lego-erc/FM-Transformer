@@ -10,8 +10,8 @@ cond      [*cond_scalars, mom * E_MeV (3), pos (3), pdgid] per incoming particle
           axes are relabelled first, its edges longest first, as DataPrep stores it; the output is relabelled back
 counts    the multiplicity model samples the pass-through flag and the counts per species (sample_counts); a
           given gt_mult takes the counts' place, and then no event is a pass-through (gen_batch)
-slots     n_s = floor(c_s min(1, max_particles / C)),  C = sum_s c_s;  the slots the rounding frees take species
-          sampled ~ c_s (fit_counts); the slots fill species by species (slot_species)
+slots     n_s = c_s, scaled by max_particles / C and rounded at random when C = sum_s c_s > max_particles (fit_counts);
+          the slots fill species by species (slot_species)
 tokens    [prefix, incoming, slot_1 .. slot_max_particles], the prefix being the conditioning scalar tokens and the
           E_dep token (struct.py): each slot a copy of the incoming token with its species index, 0 when empty
           (build_batch)
@@ -47,7 +47,7 @@ from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
 from legofmt.main.modules import LEGOLtng
 from legofmt.multiplicity.model import MultModel
-from legofmt.rng import REFILL, categorical, rng_on, rng_sub
+from legofmt.rng import REFILL, rng_on, rng_sub, uniform_like
 
 # an absorbed e+ annihilates at rest, and its two photons' 2 m_e [MeV] are deposited too
 _REST_DEPOSIT_MEV = {-11: 1.022}
@@ -85,32 +85,32 @@ def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, ab
 
 
 def fit_counts(counts: torch.Tensor, max_particles: int, rng=None) -> torch.Tensor:
-    """Fits each event's per-species counts into ``max_particles`` slots (module docstring, ``slots``).
+    """Fits each event's per-species counts into ``max_particles`` slots, every species in proportion.
 
     ```
-    n_s = floor(c_s min(1, M / C)),   C = sum_s c_s,   M = max_particles
-    when C > M, the M - sum_s n_s slots the rounding frees take species sampled ~ c_s
+    n_s = floor(r F_s + u) - floor(r F_{s-1} + u),   F_s = c_1 + ... + c_s,   r = M / C,   u ~ U(0, 1)
     ```
 
-    Only the events with C > M sample the refill, and the rounding frees at most one slot per species: min(M, S)
-    samples each. A refill for every event and slot would take (M, S) uniforms an event, ~1 TB for 2 ** 16 events of
-    1646 slots and 1317 species.
+    for the events with ``C = F_S > M = max_particles``; the others keep their counts. ``n_s`` is ``r c_s`` rounded up
+    or down, on average ``r c_s`` exactly, and the ``n_s`` sum to M (systematic sampling).
 
     Args:
         counts:        (B, S), the sampled counts.
         max_particles: the slots per event.
-        rng:           keys the refill on the event (``legofmt.rng.EventRNG``), or None.
+        rng:           keys ``u`` on the event (``legofmt.rng.EventRNG``), or None.
 
     Returns:
         (B, S), the fitted counts.
     """
-    total  = counts.sum(-1, keepdim=True)                                  # C
-    fitted = (counts * (max_particles / total).clamp(max=1.0)).long()      # n_s
-    over   = total[:, 0] > max_particles
-    if over.any():
-        n, slots = fitted[over], torch.arange(min(max_particles, counts.shape[-1]), device=counts.device)
-        refill   = categorical(counts[over].float(), rng_sub(rng, over), REFILL, slots)   # ~ c_s
-        fitted[over] = n.scatter_add_(-1, refill, (slots < max_particles - n.sum(-1, keepdim=True)).long())
+    over = counts.sum(-1) > max_particles
+    if not over.any():
+        return counts
+    filled = counts[over].cumsum(-1).double()                                   # F
+    ratio  = max_particles / filled[:, -1]                                      # r
+    u      = uniform_like(ratio, rng_sub(rng, over), REFILL)
+    edges  = torch.floor(filled * ratio.unsqueeze(-1) + u.unsqueeze(-1)).long()
+    fitted = counts.clone()
+    fitted[over] = edges.diff(dim=-1, prepend=torch.zeros_like(edges[:, :1]))
     return fitted
 
 
