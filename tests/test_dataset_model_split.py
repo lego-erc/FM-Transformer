@@ -124,7 +124,7 @@ def _legacy(dataset_dir, max_energy=300.0):
 def test_already_normalised_file_is_passed_through(dataset_dir) -> None:
     legacy = _legacy(dataset_dir)
     with pytest.warns(DeprecationWarning, match="already carries"):
-        again = DataPrep(_prep_config(max_energy=300.0)).norm_e(legacy)
+        again = DataPrep(_prep_config(max_energy=300.0)).norm_e(legacy, out_mev=False)
     assert torch.equal(again[0], legacy[0])
 
 
@@ -133,6 +133,18 @@ def test_mev_file_is_still_normalised(dataset_dir) -> None:
     assert float(_F(stored[0]).in_p[..., 0, 0][0]) == pytest.approx(E_IN)  # MeV
     out = DataPrep(_prep_config(max_energy=300.0)).norm_e(stored)
     assert float(_F(out[0]).in_p[..., 0, 0][0]) == pytest.approx(_in_scalar(), abs=1e-5)
+
+
+def test_events_below_1_mev_are_normalised_like_any_others() -> None:
+    """Incoming energies in [0, 1] mark a normalised file only among the legacy ones: a file with the outgoing energy in
+    MeV holds MeV."""
+    raw = _raw()
+    raw["per_particle"]["Incoming"][:, 0, :4] *= 0.5 / E_IN     # 0.5 MeV guns
+    raw["per_particle"]["Outgoing"][..., :4]  *= 0.2 / E_OUT
+    prep = DataPrep(_prep_config(cutoff_mev=0.1, max_energy=300.0))
+    ds = load_dataset(data=raw, prep=prep, cutoff_mev=0.1).data   # in MeV, as gen_data writes a file
+    f = prep.norm_e((ds.f.full, ds.m.full, ds.am.full))[0]
+    assert float(_F(f).in_p[..., 0, 0][0]) == pytest.approx(math.log(0.5 / 0.1) / math.log(300.0 / 0.1), abs=1e-5)
 
 
 def test_legacy_file_loads_through_load_dataset(dataset_dir, tmp_path) -> None:

@@ -324,8 +324,8 @@ class DataPrep:
         edep_layers       norm_edep_layer(edep_layers)
         ```
 
-        The padding keeps its values. A legacy dataset that already stores the incoming energy and E_dep on the model
-        scale is returned as it is (``compat.dataset_already_normalised``).
+        The padding keeps its values. A legacy dataset (``out_mev`` false) that already stores the incoming energy and
+        E_dep on the model scale is returned as it is (``compat.dataset_already_normalised``).
 
         Args:
             batch:   ``(f, m, am[, edep_layers])``; the masks are passed on unread.
@@ -346,7 +346,7 @@ class DataPrep:
         if self.out_margin and not out_mev:
             raise ValueError("model_conf.out_margin needs the outgoing energy in MeV, but this dataset stores it on "
                              "the legacy log scale, clamped at E_in: regenerate it with scripts/gen_data.py")
-        if dataset_already_normalised(f, self.pen.max_energy):
+        if not out_mev and dataset_already_normalised(f, self.pen.max_energy):
             return batch
         s = _F(f if inplace else f.clone())
         pid_in = s.in_pid if pid_in is None else pid_in
