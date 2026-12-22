@@ -164,6 +164,19 @@ def test_the_loss_trains_every_parameter_and_falls() -> None:
     assert sum(losses[-5:]) < sum(losses[:5])
 
 
+def test_the_loss_is_the_likelihood_of_the_events(monkeypatch) -> None:
+    """With every event at ``tau = 0`` the loss is ``-log_prob`` per species: the counts and the pass-through flag weigh
+    as in the probability of the event. With the training's times the pass-through term is the same on average."""
+    m = _model(passthrough_head=True)
+    x, counts, pid, pt = _batch(m, 4096)
+    terms, exact = {}, -m.log_prob(x, counts, pid, pt.bool() & m._pt_pdgid_allowed[pid]).mean() / 3
+    monkeypatch.setattr(m, "_log_losses", lambda total, **parts: terms.update(parts))
+    mean = torch.stack([(m.training_step((x, counts, pid, pt), 0), terms["passthrough"])[1] for _ in range(20)]).mean()
+    monkeypatch.setattr(count_flow, "AT_START", 1 - 1e-6)
+    torch.testing.assert_close(m.training_step((x, counts, pid, pt), 0), exact, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(mean, terms["passthrough"], atol=0, rtol=0.03)
+
+
 def test_the_last_training_time_is_finite(monkeypatch) -> None:
     """The latest time a batch can draw rounds to 1 in fp32, where the state would be infinite."""
     m = _model()

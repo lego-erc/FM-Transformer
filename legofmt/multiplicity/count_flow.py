@@ -20,9 +20,13 @@ counts         P(k_1 .. k_S | z) = sum_m pi_m prod_s P_m(k_s)             M even
                v_ms      = h_s (1 + a_ms) + b_ms                          a_ms, b_ms: linear in h_0, plus a table (m, s)
                f_msk     = v_ms W_sk + w_sk + alpha_ms g_k - softplus(beta_ms) g_k^2 / 2     alpha, beta: linear in v
 
-loss           L_count = -mean log P(k | z_tau) / S        tau = 0 for a share AT_START of the events, else uniform;
-                                                           over the events that are no covered pass-through
-               L_pt    = MultModel's, from h_0 at tau = 0, where the network has seen no counts
+loss           L = -mean_b log P(event b) / S
+               log P(event) = log P(k | z_tau) + log Bernoulli(pass-through | sigmoid(pt_head(h_0 at tau = 0)))
+                              the first term without the pass-through events the head covers, the second for the
+                              species it covers (log_prob's terms)
+               tau = 0 for a share AT_START of the events, else uniform. The second term needs tau = 0, where the
+               network has seen no counts: every covered pass-through event trains there; of the other covered events
+               those of the share do, with the weight 1 / AT_START
 sampling       N = mm_conf.steps draws of all the counts, at tau_j = (j / N)^(3/2), j < N: a type m ~ pi, then every
                k_s ~ P_m; between two draws the state takes in the last one, with fresh noise (bayes_step):
                    z' = (r z + D g_k + D^(1/2) eps) / r',   D = r'^2 - r^2
@@ -45,7 +49,6 @@ from x_transformers import Encoder
 
 from legofmt.compat import fp32_attention, needs_fp32_attention
 from legofmt.multiplicity.model import DECODE_SLOTS, MultModel, bernoulli_log_prob, count_log_prob
-from legofmt.numerics import masked_mean
 from legofmt.rng import (COUNT, COUNT_BIN, COUNT_NOISE, EVENT_TYPE, SYM_COUNT, categorical, normal_like, rng_sub,
                          uniform_like)
 
@@ -218,22 +221,25 @@ class CountFlow(MultModel):
         """Returns the loss of a ``MultLoader`` batch (module docstring). The batch is shuffled, so an event's place in
         it is a random draw: the times are spread evenly over the places."""
         in_tok, counts, pdgid_in_idx = batch[:3]
-        B     = len(counts)
+        B, S    = counts.shape
+        covered = self._pt_pdgid_allowed[pdgid_in_idx] & (self.pt_head is not None)
+        passed  = covered & batch[-1].bool()   # without a head nothing is covered, and the batch has no flag
+
         place = (torch.arange(B, device=in_tok.device) + torch.rand(B, device=in_tok.device)) / B
-        tau   = ((place - AT_START) / (1 - AT_START)).clamp(0, TAU_MAX).unsqueeze(-1)
+        tau   = ((place - AT_START) / (1 - AT_START)).clamp(0, TAU_MAX)
+        tau   = torch.where(passed, 0.0, tau)
+        r     = signal(tau).unsqueeze(-1)
         k     = self.model.classes(counts)
-        z     = signal(tau) * self.model.g[k] + torch.randn_like(k, dtype=in_tok.dtype)
+        z     = r * self.model.g[k] + torch.randn_like(k, dtype=in_tok.dtype)
         h_in  = self.proj_in(in_tok) + self.embd_pp_(pdgid_in_idx)
-        h, log_p = self.model(h_in, z, tau, k)
-        nll      = -log_p / k.shape[-1]
-        if self.pt_head is None:
-            loss_count, loss_pt = nll.mean(), None
-        else:
-            passed, covered = batch[-1].bool(), self._pt_pdgid_allowed[pdgid_in_idx]
-            loss_count = masked_mean(nll, ~(passed & covered))   # a covered pass-through event has no count loss
-            loss_pt    = masked_mean(-bernoulli_log_prob(self._pt_logit(h[:, 0], h_in), passed),
-                                     covered & (tau.squeeze(-1) == 0))
-        total = loss_count if loss_pt is None else loss_count + loss_pt
+        h, log_p = self.model(h_in, z, tau.unsqueeze(-1), k)
+
+        loss_count = total = -torch.where(passed, 0.0, log_p).mean() / S
+        loss_pt = None
+        if self.pt_head is not None:
+            weight  = torch.where(passed, 1.0, covered * (tau == 0) / AT_START)
+            loss_pt = -(weight * bernoulli_log_prob(self._pt_logit(h[:, 0], h_in), passed)).mean() / S
+            total   = loss_count + loss_pt
         self._log_losses(total, counts=loss_count, passthrough=loss_pt)
         return total
 
