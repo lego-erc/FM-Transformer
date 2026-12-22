@@ -244,6 +244,9 @@ class ResolvedMultConfig:
     """
 
     # ---- mm_conf keys, as they are -------------------------------------------------------------------------------
+    kind: str = "ar"                   # ar (MultModel) | count_flow (CountFlow)
+    event_types: int = 64              # count_flow: the components of the counts' joint distribution
+    steps: int = 1                     # count_flow: the sampler's steps; any number for one trained model
     h_dim: int = 512
     n_layers: int = 6
     n_heads: int = 8
@@ -612,8 +615,11 @@ def _check_mult(mm_conf: dict, dl_conf: dict, meta: dict) -> None:
     """Raises at the first rule a fresh multiplicity config breaks.
 
     Raises:
-        ValueError: ``mm_conf.bs`` disagrees with ``dl_conf.bs``, or ``mm_conf.cond_scalars`` with the dataset's.
+        ValueError: ``mm_conf.kind`` is unknown, ``mm_conf.bs`` disagrees with ``dl_conf.bs``, or
+            ``mm_conf.cond_scalars`` with the dataset's.
     """
+    if mm_conf.get("kind", "ar") not in ("ar", "count_flow"):
+        raise ValueError(f"mm_conf.kind must be ar or count_flow, got {mm_conf['kind']!r}")
     if "bs" in mm_conf and dl_conf.get("bs", mm_conf["bs"]) != mm_conf["bs"]:
         raise ValueError(f"mm_conf.bs={mm_conf['bs']} (the loader's) != dl_conf.bs={dl_conf['bs']}: set one")
     if meta.get("cond_scalars") and tuple(meta["cond_scalars"]) != tuple(mm_conf["cond_scalars"]):

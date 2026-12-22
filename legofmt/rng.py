@@ -17,6 +17,7 @@ import torch
 # Draw sites (``stream``). The ids are fixed, so a new site leaves the numbers of the existing ones unchanged; a
 # direction draw uses ``stream`` and ``stream + 1``.
 PASSTHROUGH, SYM_PT, SYM_COUNT, COUNT, REFILL, SYM_FLOW, BASE_E, EDEP, LATENT, AE_MIX, AE_NORM, AE_ZERO = range(1, 13)
+EVENT_TYPE, COUNT_NOISE, COUNT_BIN = 15, 16, 17
 BASE_MOM, BASE_POS, ISO_E, ISO_MOM, ISO_POS = 20, 22, 24, 26, 28
 
 
