@@ -161,6 +161,15 @@ def test_likelihood_refuses_the_whitened_token() -> None:
         model.log_likelihood(ds, log_p0=lambda x: x.sum())
 
 
+@pytest.mark.parametrize("frame", [{"canon_sym": True}, {"dir_zoom": 0.05},
+                                   {"energy_zoom": 0.05, "energy_zoom_mag": 10.0}], ids=str)
+def test_likelihood_refuses_a_frame_it_does_not_enter(frame) -> None:
+    # the field is trained in the frame: evaluated outside it, the likelihood would be a silent wrong number
+    ds = _head_batch(torch.full((4,), 0.5), torch.ones(4, dtype=torch.long))
+    with pytest.raises(NotImplementedError, match="frame"):
+        LEGOLtng(_tiny_config(**frame)).log_likelihood(ds, log_p0=lambda x: x.sum())
+
+
 def test_whitening_needs_the_base_head() -> None:
     with pytest.raises(ValueError, match="edep_whiten"):
         LEGOLtng(_tiny_config(edep_whiten=True))

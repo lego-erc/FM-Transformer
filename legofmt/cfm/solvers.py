@@ -259,7 +259,8 @@ class Solvers:
 
         Raises:
             NotImplementedError: the model has a latent token (``model_conf.edep_ae``) or a whitened E_dep token
-                (``model_conf.edep_whiten``), whose Jacobian this would miss.
+                (``model_conf.edep_whiten``), whose Jacobian this would miss, or a frame of its own (``canon_sym``,
+                ``dir_zoom``, ``energy_zoom``), which this does not enter.
         """
         self._refuse_unsupported_likelihood()
         ds_t, pdgids_idx = self._prep_solve(ds_t)
@@ -463,6 +464,9 @@ class Solvers:
             raise NotImplementedError("log_likelihood does not cover the model_conf.edep_ae latent token.")
         if self.rc.edep_whiten:
             raise NotImplementedError("log_likelihood under model_conf.edep_whiten would miss the whitening's Jacobian")
+        if self.sym is not None or self.rc.dir_zoom or self.rc.energy_zoom:
+            raise NotImplementedError("log_likelihood does not enter the flow's frame (canon_sym, dir_zoom, "
+                                      "energy_zoom)")
 
     def chunked(self, fn, *tensors, split_size=None, dim=0, cat_dim=None, buckets=None):
         """Applies ``fn`` in chunks along ``dim`` and concatenates the results.

@@ -6,6 +6,7 @@ only neutral incoming particles do so, so the head is masked to the neutral inco
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from test_helpers import _pt_mult_model as _model
@@ -31,6 +32,12 @@ def test_default_allowed_species_are_the_neutrals() -> None:
 def test_allowed_species_can_be_overridden() -> None:
     m = _model(passthrough_head=True, passthrough_pdgids=[2112])
     assert m._pt_pdgid_allowed.tolist() == [False, False, True, False]
+
+
+def test_a_covered_species_must_be_an_outgoing_one() -> None:
+    """A pass-through event is its incoming particle, one of the outgoing species."""
+    with pytest.raises(ValueError, match="pass-through species"):
+        _model(passthrough_head=True, passthrough_pdgids=[2212])
 
 
 def test_disabled_head_never_fires() -> None:

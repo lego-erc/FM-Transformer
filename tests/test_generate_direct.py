@@ -3,13 +3,15 @@ written to disk (no HF download) and a synthetic ``cond``."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from test_helpers import _gun_cond, _save_flow_ckpt, _save_mult_ckpt
 from legofmt.data.struct import _F
 from legofmt.legacy.reflow import GenerateOutDirect as GenerateOut
-from legofmt.main.generate import GenerateIn
+from legofmt.main.generate import GenerateIn, mult_energy_scale
 from legofmt.main.modules import LEGOLtng as LEGOLtngVelocity
 
 
@@ -78,6 +80,23 @@ def test_gt_mult_replaces_the_sampled_counts(generator: GenerateOut, monkeypatch
 
     assert _counts_of(generator.pdgids_of(_F(sols).out_p[..., -1])) == gt_mult.tolist()
     assert (mask.sum(-1) > 0).all(), "an event generates nothing: it was treated as a pass-through"
+
+
+def test_an_unknown_incoming_species_raises(generator: GenerateOut) -> None:
+    """A species outside the flow's ``pdgids`` raises: its token would be the padding species'. With ``gt_mult`` no
+    multiplicity model checks it."""
+    with pytest.raises(ValueError, match="incoming pdgid"):
+        generator(_gun_cond(1000010020, batch=1), gt_mult=torch.tensor([[1, 1]]))
+
+
+def test_a_cubes_count_model_does_not_pair_with_a_cuboids_flow() -> None:
+    mult = {"config": {"mm_conf": {"cond_scalars": ["Density", "Size"]}, "dl_conf": {"lds_args": {}}}}
+    rc = SimpleNamespace(cond_scalars=("Density", "Size"), max_energy=1e3, cutoff_mev=0.1,
+                         config={"model_conf": {"cond_dims": {"Size": 3}}})
+    with pytest.raises(ValueError, match="cond_dims"):
+        mult_energy_scale(mult, rc)
+    mult["config"]["mm_conf"]["cond_dims"] = {"Size": 3}
+    assert mult_energy_scale(mult, rc) == 1.0
 
 
 @torch.no_grad()

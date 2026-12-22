@@ -146,13 +146,17 @@ def mult_energy_scale(mult_conf: dict, rc) -> float:
         rc:        the flow's resolved config.
 
     Raises:
-        ValueError: the multiplicity model's ``cond_scalars`` are not the first of the flow's, in order.
+        ValueError: the multiplicity model's ``cond_scalars`` are not the first of the flow's, in order, or differ in
+            their ``cond_dims``.
     """
     mm = mult_conf["config"]["mm_conf"]
     mm_cond = [n for e in mm.get("cond_scalars") or () for n in ([e] if isinstance(e, str) else e)]   # the names
     if mm_cond and tuple(mm_cond) != tuple(rc.cond_scalars)[:len(mm_cond)]:
         raise ValueError(f"mult cond_scalars {tuple(mm_cond)} is not a prefix of the flow's "
                          f"{tuple(rc.cond_scalars)}; cond carries only the flow's scalars.")
+    mm_dims, dims = mm.get("cond_dims") or {}, rc.config["model_conf"].get("cond_dims") or {}
+    if any(mm_dims.get(n, 1) != dims.get(n, 1) for n in mm_cond):
+        raise ValueError(f"mult cond_dims {mm_dims} != flow {dims}: a cube's count model cannot read a cuboid's Size")
     mm_cut = mult_conf["config"]["dl_conf"]["lds_args"].get("cutoff_mev")
     if mm_cut is not None and mm_cut != rc.cutoff_mev:
         warnings.warn(f"mult cutoff_mev {mm_cut} != flow {rc.cutoff_mev}: "
@@ -555,7 +559,11 @@ class GenerateOut(torch.nn.Module):
         """
         scalars, incoming = cond[:, :self.n_cond], cond[:, self.n_cond:].clone()
         if not self.cond_pid_is_idx:
-            incoming[:, -1] = self.model.convert_pdgids(incoming[:, -1])
+            idx, known = vocab_index(self.pdgids, incoming[:, -1].long())   # a nucleus rounded to float32 is unknown
+            if not known.all():
+                raise ValueError(f"incoming pdgid(s) not in the flow's pdgids={self.pdgids.tolist()}; a nucleus "
+                                 "needs cond_pid_is_idx (float32 merges d and t)")
+            incoming[:, -1] = idx + 1
         tok = F.pad(incoming.unsqueeze(1).expand(-1, 1 + n_slots, -1), (0, 0, self.n_prefix, 0))
         _F(tok).non_p[..., 1:-1] = 1
         slots, chans = cond_positions()

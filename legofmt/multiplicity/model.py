@@ -186,6 +186,8 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         self.pt_head     = _pt_head(rc, mm)
         self.pt_on_trunk = mm.get("passthrough_on", "in_embd") == "trunk"   # in_embd: legacy
         self.register_buffer("_pt_pdgid_allowed", _pt_covered(mm, rc.ptypes_in), persistent=False)
+        if self.pt_head is not None and not torch.isin(rc.ptypes_in[self._pt_pdgid_allowed], rc.ptypes).all():
+            raise ValueError("a pass-through species is missing from ptypes: its event could not keep its particle")
 
         # the count heads: one Linear(h_dim, max_particles) per slot, stacked in one tensor, each with nn.Linear's init
         self.proj_out_w = nn.Parameter(torch.empty(rc.max_seq_len, rc.h_dim, rc.max_particles))
