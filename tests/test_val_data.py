@@ -51,7 +51,7 @@ def test_a_perfect_model_scores_the_geant4_null():
     assert bad.min() > 1.0 > final.abs().max()
 
 
-def _validate(pk, limit, checks):
+def _validate(pk, limit, checks, bs=None):
     """Validates a tiny flow on the test set ``pk`` ``checks`` times; returns the module and the last logs."""
     torch.manual_seed(0)
     cfg = _tiny_config()
@@ -59,6 +59,7 @@ def _validate(pk, limit, checks):
     cfg["config"]["additional"] = {"data_meta": json.loads((pk / "meta.json").read_text())}
     cfg["config"]["model_conf"]["model_args"]["max_seq_l"] = 10   # write_two_dirs' L with 4 conditioning scalars
     cfg["config"]["val_conf"]["val_data"] = str(pk)
+    cfg["config"]["dl_conf"]["bs"] = bs or cfg["config"]["dl_conf"]["bs"]
     m = LEGOLtng(cfg)
     m.on_fit_start()
     trainer = ltng.Trainer(accelerator="cpu", devices=1, logger=False, enable_progress_bar=False,
@@ -77,3 +78,12 @@ def test_checks_roll_through_the_test_set_and_pool_like_one_whole_pass(tmp_path)
     assert len(rolled_m._val_batches) == 3 and rolled_m._val_cursor == 0
     assert {"val/mmd2_particle", "val/wass/final", "val/wass/joint"} <= set(whole)
     torch.testing.assert_close(rolled, whole, equal_nan=True)
+
+
+def test_a_lone_last_event_does_not_get_a_batch_of_its_own(tmp_path):
+    """One event has no spread and no pair: its batch would turn most pooled metrics into NaN."""
+    _, pk, _ = write_two_dirs(tmp_path)
+    n = len(_validate(pk, 1, 1)[0]._val_test)
+    m, logs = _validate(pk, 1.0, 1, bs=n - 1)
+    assert sorted(map(len, m._val_batches)) == [n // 2, n - n // 2]
+    assert not any(v != v for v in logs.values())

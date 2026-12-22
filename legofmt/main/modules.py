@@ -25,9 +25,9 @@ The config is checked where it is resolved (``legofmt/config.py``).
 
 import copy
 import json
-import os
 import warnings
 from dataclasses import replace
+from pathlib import Path
 
 import torch
 from torch import Tensor, nn
@@ -304,8 +304,9 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             if self.rc.pdgid_is_idx:
                 test.tokens[:, 7] = self.convert_pdgids(test.pdgid.long()).float()
             self._val_test    = without(test, passthrough=True)
-            self._val_batches = list(torch.arange(len(self._val_test)).split(self.rc.dl_conf.get("bs", 2**12)))
-            self.val_metrics  = ShowerValMetrics(json.load(open(os.path.join(val_data, "meta.json"))), prep,
+            n, bs = len(self._val_test), self.rc.dl_conf.get("bs", 2**12)
+            self._val_batches = list(torch.arange(n).tensor_split(-(-n // bs)))   # no lone last event: its metrics are NaN
+            self.val_metrics  = ShowerValMetrics(json.loads(Path(val_data, "meta.json").read_text()), prep,
                                                  load_dataset(val_data).edep)   # E_dep [MeV]: the token is capped
         if val_data:
             self._val_ds = self._val_test
