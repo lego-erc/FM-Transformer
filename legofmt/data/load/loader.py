@@ -53,10 +53,12 @@ class LengthBucketBatchSampler(DistributedSampler):
         pack_delta:  ``len_mode: pack`` (``cfm/packing.py``): the first bucket, of length ``L``, is packed. Its batch
             holds random events of it until their sequence tokens (``lengths + pack_delta``) reach ``budget``, so
             that they fill at most ``PACK_FILL`` of ``max_tokens // L`` rows of L slots. None: no packing.
+        start:       ``(epoch, n)``: a run resumed in ``epoch`` after ``n`` batches; that epoch's first ``n`` are left out.
     """
 
     def __init__(self, lengths: Tensor, buckets, bs: int, seed: int = 0, rank: int = 0, world_size: int = 1,
-                 max_tokens: int | None = None, min_batches: int = 0, pack_delta: int | None = None) -> None:
+                 max_tokens: int | None = None, min_batches: int = 0, pack_delta: int | None = None,
+                 start: tuple[int, int] = (0, 0)) -> None:
         buckets = torch.as_tensor(buckets)
         self.bs_of = torch.full_like(buckets, bs) if max_tokens is None else (max_tokens // buckets).clamp(min=1)
         bucket_of = torch.searchsorted(buckets, torch.as_tensor(lengths), out_int32=True)
@@ -65,7 +67,7 @@ class LengthBucketBatchSampler(DistributedSampler):
         merged = torch.cat((torch.arange(k), merge_sparse(counts[k:], need[k:]) + k))
         self.bucket_of = merged.int()[bucket_of]
         self.counts = torch.bincount(self.bucket_of, minlength=len(buckets))
-        self.seed, self.rank, self.world_size, self.epoch = seed, rank, world_size, 0
+        self.seed, self.rank, self.world_size, self.epoch, self.start = seed, rank, world_size, start[0], start
         self.n_batches = int((self.counts // (self.bs_of * world_size)).sum())
         self.pack = None
         if pack_delta is not None:   # a batch's tokens stay below budget + L
@@ -94,7 +96,8 @@ class LengthBucketBatchSampler(DistributedSampler):
         for events, bs in zip(per_bucket[k:], self.bs_of[k:].tolist()):
             n = len(events) - len(events) % (bs * self.world_size)
             batches += events[:n].unflatten(0, (-1, self.world_size, bs))[:, self.rank].unbind(0)
-        return (batches[i].tolist() for i in torch.randperm(len(batches), generator=gen).tolist())
+        seen = self.start[1] if self.epoch == self.start[0] else 0   # a resumed epoch: the batches trained on already
+        return (batches[i].tolist() for i in torch.randperm(len(batches), generator=gen)[seen:].tolist())
 
 
 # ``len_buckets: auto``: a bucket with fewer batches per epoch is merged into a longer one (``merge_sparse``)

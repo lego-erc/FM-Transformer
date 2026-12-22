@@ -10,6 +10,7 @@ from lightning.pytorch.callbacks import EMAWeightAveraging, LambdaCallback, Mode
 
 from test_base_head_lik import _config as _lik_config, _shaken
 from test_helpers import _tiny_config, write_two_dirs
+from legofmt.data.load.packed import load_dataset
 from legofmt.main.modules import LEGOLtng, flow_checkpoint
 
 
@@ -42,8 +43,9 @@ def test_a_base_head_loads_frozen_from_a_file(tmp_path, as_flow):
     assert _same(shared.base_head.state_dict(), m.base_head.state_dict())
 
 
-def _model(pk) -> LEGOLtng:
-    cfg = _tiny_config(model_args={"max_seq_l": 10})   # write_two_dirs' L with 4 conditioning scalars
+def _model(pk, dl_conf=None, model_args=None, **model_conf) -> LEGOLtng:
+    cfg = _tiny_config(model_args={"max_seq_l": 10, **(model_args or {})}, **model_conf)   # write_two_dirs' L
+    cfg["config"]["dl_conf"].update(dl_conf or {})
     cfg["config"]["dl_conf"]["lds_args"]["data"] = str(pk)
     cfg["config"]["additional"] = {"data_meta": json.loads((pk / "meta.json").read_text())}
     cfg["config"]["opt_conf"] = {"opt": "muon", "lr": 1e-2, "adamw_lr": 1e-3,
@@ -93,3 +95,39 @@ def test_a_run_without_ema_resumes_the_trained_weights(ema_run):
     _trainer(4).fit(m, ckpt_path=path)   # nothing left to train: the restored weights
     assert _same(flow_checkpoint(m.state_dict(), m.rc.config)["state_dict"],
                  flow_checkpoint(trained, m.rc.config)["state_dict"])
+
+
+@pytest.mark.parametrize("sharded", [False, True], ids=["plain", "sharded"])
+@pytest.mark.parametrize("mode", ["group", "pack"])
+def test_a_resumed_run_trains_on_the_batches_left(tmp_path, sharded, mode):
+    """Resumed in the middle of an epoch or at its last batch, a run trains on the batches the uninterrupted run has
+    left: the rest of that epoch's, then the next epochs'."""
+    _, pk, _ = write_two_dirs(tmp_path)
+    meta, events, data = json.loads((pk / "meta.json").read_text()), load_dataset(str(pk)), tmp_path / "data"
+    events = events.select(torch.arange(120) % len(events))
+    events.edep_layers = None
+    data.mkdir()
+    for s in range(1 + sharded):
+        events.tokens[events.offsets[:-1], 0] = (1000 * s + torch.arange(120.0) + 1) / 4096   # each event its own E_in
+        torch.save(events.to_dict(), data / (f"data_packed_{s:02d}.pt" if sharded else "data_packed.pt"))
+    (data / "meta.json").write_text(json.dumps({**meta, **({"shards": 2} if sharded else {})}))
+    cond = tuple(meta["cond_scalars"])
+
+    def batches(ckpt=None):
+        """Returns the incoming energies of every batch of a 3-epoch run, or of the run resumed from ``ckpt``."""
+        pack = {"len_max_tokens": 200, "len_pack": 8} if mode == "pack" else {}
+        m = _model(data, {"bs": 10, "seed": 1, "len_buckets": [8, 10], "len_mode": mode, **pack},
+                   {"ntypes": len(cond) + 3}, cond_scalars=cond)
+        seen = []
+        m.on_train_batch_start = lambda b, _: seen.append(b.f.in_energy.flatten().tolist()) and None
+        save = ModelCheckpoint(dirpath=tmp_path / "ck", save_top_k=-1, every_n_train_steps=1, filename="{step}")
+        ltng.Trainer(max_epochs=3, accelerator="cpu", logger=False, limit_val_batches=0, enable_progress_bar=False,
+                     callbacks=[] if ckpt else [save], enable_checkpointing=not ckpt, enable_model_summary=False,
+                     reload_dataloaders_every_n_epochs=int(sharded)).fit(m, ckpt_path=ckpt)
+        return seen
+
+    whole = batches()
+    n = len(whole) // 3
+    assert n >= 3 and len({e for b in whole[:n] for e in b}) > 60   # the events are told apart
+    for step in (n, n + n // 2, 2 * n):
+        assert batches(tmp_path / "ck" / f"step={step}.ckpt") == whole[step:], step

@@ -95,6 +95,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         self.sym         = canon_symmetry() if rc.canon_sym else None
         self.val_metrics = ShowerValMetrics()
         self._val_batches, self._val_cursor = None, 0   # val_conf.val_data: its batches, rotated after every check
+        self._resumed_at = (0, 0)                       # the epoch a resumed run starts in, its batches already seen
         self.ps          = ProductPathSampler(rc.manifold)
         # the frozen per-layer E_dep autoencoder: its K latents are one token of the field (model_args.lat_dim);
         # solve leaves the generated latents in _edep_latents
@@ -360,10 +361,17 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
         checkpoint["legofmt_config"] = self.rc.config
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        """Resumes the trained weights from a ``run.ema_decay`` run's checkpoint when this run has no EMA (a cooldown
-        branch without one, say): such a checkpoint holds the average as ``state_dict`` and the trained weights as
-        ``current_model_state``, and Lightning would load the average."""
+        """Resumes the epoch where the checkpoint left it, and the trained weights rather than their average.
+
+        Lightning restores its counters only: the sampler (``_bucket_sampler``) leaves out the batches seen. A
+        ``run.ema_decay`` run's checkpoint holds the average as ``state_dict`` and the trained weights as
+        ``current_model_state``; Lightning would load the average into a run without an EMA (a cooldown branch, say).
+        """
         split_no_decay_group(checkpoint, self.opt, self._opt_params)   # legacy: from before the no-decay group
+        if "loops" in checkpoint:
+            loop = checkpoint["loops"]["fit_loop"]
+            started, batch = loop["epoch_progress"]["current"]["ready"], loop["epoch_loop.batch_progress"]
+            self._resumed_at = (started, 0) if batch["is_last_batch"] else (started - 1, batch["current"]["ready"])
         if "current_model_state" not in checkpoint:
             return
         from lightning.pytorch.callbacks import WeightAveraging   # Lightning >= 2.6, as such a checkpoint
@@ -428,6 +436,7 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             max_tokens=self.rc.len_max_tokens,
             min_batches=AUTO_MIN_BATCHES if self.rc.dl_conf.get("len_buckets") == "auto" else 0,
             pack_delta=self.model.vf.seq_delta if pack else None,
+            start=self._resumed_at,
         )
 
     def _make_loader(self, dataset, *, shuffle: bool, bs: int | None = None, batch_sampler=None) -> DataLoader:
