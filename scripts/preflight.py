@@ -76,12 +76,15 @@ else:
         ok(f"meta.json: ntokens={meta['ntokens']} species={len(meta['particles'])} "
            f"particles_in={meta.get('particles_in')} max_energy={meta.get('max_energy')}")
     shards = (meta or {}).get("shards")
-    if shards:   # one file per shard, one shard per epoch: a run holds one shard at a time
+    listed = config["dl_conf"]["lds_args"].get("shard")
+    if shards:   # one file per shard: the flow holds one at a time, the count model those of lds_args.shard, joined
         missing = [k for k in range(shards) if not (dpath / f"data_packed_{k:02d}.pt").is_file()]
         if missing:
             bad(f"{len(missing)} of {shards} shard files missing in {dpath}, e.g. data_packed_{missing[0]:02d}.pt")
         else:
-            ok(f"{shards} shards (data_packed_00.pt ...), one per epoch")
+            ok(f"{shards} shards (data_packed_00.pt ...)")
+        if train_model == "mult" and listed is None:
+            bad("the count model needs lds_args.shard on a sharded folder: a shard, or a list of shards to join")
         pp = dpath / "data_packed_00.pt"
     if not pp.is_file():
         bad(f"neither data_packed.pt nor data_prepped.pt in {dpath}")
@@ -89,7 +92,7 @@ else:
         gb = pp.stat().st_size / 1e9
         ok(f"{pp.name} {gb:.1f} GB")
         nranks = len(run.get("devices", [0])) or 1
-        need = gb * nranks
+        need = gb * nranks * (len(listed) if isinstance(listed, list) else 1)
         warn(f"load_dataset torch.loads {pp.name} per rank with no mmap: "
              f"~{need:.0f} GB across {nranks} rank(s) -- size --mem accordingly")
 

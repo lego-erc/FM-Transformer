@@ -133,13 +133,15 @@ gen = GenerateOut("flow.pt", "mult.pt", device="cuda",
 # Raw call: cond is [B, n_cond + 7] = [*cond_scalars, px,py,pz (energy-scaled), x,y,z, pdgid_raw]
 # (gen.cond_pid_is_idx = True: the last column is the species' vocabulary index; float32 merges d and t)
 sols, mask, attn_mask = gen(cond)              # gen(cond, prepped=False, passthrough=True)
-# sols : [B, ntokens, 8]  in the model layout: [energy scalar, mom dir(3), pos dir(3), pdgid_raw]
+# sols : [B, ntokens, 8]  in the model layout: [energy scalar, mom dir(3), pos dir(3), species' vocabulary index]
 # mask / attn_mask : [B, ntokens]
 
 # The outgoing energies in MeV, [B, n_slots]; e_in [B] the incoming energy [MeV], pid_in [B] its raw pdgid
 out = sols[:, gen.n_prefix + 1:]
-e_mev = gen.dp.denorm_out_energy(out[..., 0], e_in[:, None], pid_in[:, None], out[..., -1])
+e_mev = gen.dp.denorm_out_energy(out[..., 0], e_in[:, None], pid_in[:, None], gen.pdgids_of(out[..., -1]))
 ```
+
+`gen(cond, physical=True)` returns a dict of named quantities in MeV and mm instead.
 
 After the solve `GenerateOut` clamps E_dep. With `model_conf.exclude_absorbed`, an event without an outgoing particle
 skips the flow and deposits `E_in` (an e+: `E_in + 1.022 MeV`).
@@ -212,7 +214,7 @@ layout is process-global state set by `set_layout(cond_scalars)`:
 | View | Slice | Description |
 |---|---|---|
 | `d` / `edep` | `f[..., 0, 0]` / `f[..., 1, 0]` | density and `E_dep` scalars |
-| `cond(name)` | `f[..., cond_slot(name), 0]` | any conditioning scalar by name |
+| `cond(name)` | `f[..., cond_slot(name), cond_channels(name)]` | any conditioning value by name; three channels for a cuboid's `Size` |
 | `pdgids` | `f[..., -1:]` | pdgid column, all tokens |
 | `non_p` / `in_p` / `out_p` | tokens `[:n_prefix]` / `[n_prefix]` / `[n_prefix+1:]`, all cols | scalar tokens, incoming, outgoing |
 | `non_cc` / `in_cc` / `out_cc` | same tokens, cols `0:7` | the 7-d model block of each token group |
@@ -236,7 +238,8 @@ Any key not listed defaults to the value shown in the source.
 |---|---|---|
 | `lds_args.data` | — | Folder with `data_packed.pt` + `meta.json` (fresh training requires the folder; `load_dataset` also loads a bare `.pt` path). A sharded folder (`meta.json` `shards: N`, files `data_packed_00.pt` ...; each shard a random share of the events) trains on shard `epoch % N` in each epoch, one shard in memory; `run.epochs` then counts passes over all shards. |
 | `lds_args.cutoff_mev` | from `meta.json` | Lower bound of the energy normalisation (`log(E/cutoff)/log(max_energy/cutoff)`); the file's value wins. The cut itself is applied at prep time (kinetic energy when `energy_kin`, else `\|p\|`, incoming token included). |
-| `lds_args.min_particles` | `0` | Prep time (raw-dict path): drop events with fewer valid outgoing particles. |
+| `lds_args.shard` | — | Multiplicity model: the shard of a sharded folder to train on, or a list of them, joined in memory (the flow takes one per epoch by itself). A run passes `run.epochs * N` times over them unless `run.max_steps` ends it first. |
+| `lds_args.min_particles` | `0` | Prep time (raw-dict path): drop events left with at most this many particles, the incoming one counted. |
 | `lds_args.frac` | `1.0` | Keep a seeded random fraction of the events; of a file written shuffled (`scripts/gen_data.py`, `scripts/shuffle_packed.py`), its first events, read from the start of each stored tensor only. |
 | `lds_args.dtype` | `torch.float32` | Prep time (raw-dict path): cast features to this dtype. |
 | `bs` | `2**12` | Batch size. |
@@ -302,14 +305,15 @@ Top-level FM options:
 | `dir_zoom_mix` | `0.0` | Linear share of the `dir_zoom` map (`0` = pure log). |
 | `dir_zoom_mag` | `None` | With `dir_zoom`: the local zoom instead of the log map, `theta' = c (theta + (m-1) theta_s atan(theta/theta_s))`, `c = pi / (pi + (m-1) theta_s atan(pi/theta_s))`: magnification `c m` at 0, falling as `1/(1+(theta/theta_s)^2)` to `c ~ 1` beyond a few `theta_s`, so the wide angles stay as they are (the log map shrank every angle 10-25 % on P3). P3 screen 26.11: `3e-3` x `10` best (Wasserstein 0.445 vs 0.500); `1e-2` too wide, `1e-3` x 30 over-fills the core. Not with `dir_zoom_mix`. |
 | `dir_zoom_nucleons_max` | `None` | With `dir_zoom`: leave events with more outgoing nucleons (p, n) than this unzoomed. `1` skips nuclear interactions (in G4, >= 2 nucleons marks 99.4-99.9% of them in 1.4 mm W, and <= 1 holds for 99.9% of survivor and EM events), whose secondaries spread over the sphere; zooming them cost the W plate ~20% of its nuclear-interaction deposit. Read from the pdgids, which the count model fixes before the flow, so training and generation agree. |
-| `energy_zoom` | `None` | `u_s`. Learn each outgoing energy channel `u` (0 at `E_in + margin`, 1 at the cutoff) zoomed at its `E_in` end, `u' = c (u + (m-1) u_s atan(u / u_s))`, `c = 1 / (1 + (m-1) u_s atan(1 / u_s))`: `dir_zoom_mag`'s local zoom on `pi u` (applied to the targets in training, undone in `forward`; forward events only), so a survivor that keeps nearly all of `E_in` is resolvable: without it the field resolves `u` to ~7e-4, i.e. 4-5 MeV on an 800 MeV proton that deposits 13. The field's `energy_feats` read the unzoomed energy, and a `base_head_lik` head is fitted on the zoomed energies (fit a new head; one fitted without the zoom is the wrong prior). P3, from scratch, seeds 1 / 17 against controls on the same code: `3e-3` x `10` takes the proton survivor E_out W1 from 4.8-5.0 to 1.8 MeV (rk4 16) and 8.8-11.4 to 2.0-2.1 MeV (Euler 4), halves the `n_out = 1` energy-balance spread, and lowers the Wasserstein excess (field 0.267 / 0.316 -> 0.234 / 0.259, Euler 4 0.424 / 0.531 -> 0.371 / 0.394). With `energy_feats`, generation is ~24 % slower (the unzoom's 40 Newton steps in every field call). |
+| `energy_zoom` | `None` | `u_s`. Learn each outgoing energy channel `u` (0 at `E_in + margin`, 1 at the cutoff) zoomed at its `E_in` end, `u' = c (u + (m-1) u_s atan(u / u_s))`, `c = 1 / (1 + (m-1) u_s atan(1 / u_s))`: `dir_zoom_mag`'s local zoom on `pi u` (applied to the targets in training, undone in `forward`; forward events only), so a survivor that keeps nearly all of `E_in` is resolvable: without it the field resolves `u` to ~7e-4, i.e. 4-5 MeV on an 800 MeV proton that deposits 13. The field's `energy_feats` read the unzoomed energy, and a `base_head_lik` head is fitted on the zoomed energies (fit a new head; one fitted without the zoom is the wrong prior). P3, from scratch, seeds 1 / 17 against controls on the same code: `3e-3` x `10` takes the proton survivor E_out W1 from 4.8-5.0 to 1.8 MeV (rk4 16) and 8.8-11.4 to 2.0-2.1 MeV (Euler 4), halves the `n_out = 1` energy-balance spread, and lowers the Wasserstein excess (field 0.267 / 0.316 -> 0.234 / 0.259, Euler 4 0.424 / 0.531 -> 0.371 / 0.394). With `energy_feats`, every field call unzooms the energies (10 Newton steps). |
 | `energy_zoom_mag` | `None` | With `energy_zoom` (required with it): the magnification `m` at `u = 0`; `c m ~ 9.6` for `3e-3` x `10`. |
 | `ot_coupling` | `False` | At training time, assign base→data slots per event by optimal transport (same pdgid only). `exact` (or `true`): the exact assignment (`torch-linear-assignment`, a pixi dependency, on the GPU; events of 640+ slots on SciPy threads when the batch is narrow); `on_fit_start` raises if it is missing. `sinkhorn`: batches below 500 outgoing slots (padded) exactly, longer ones by entropic OT (compiled torch Sinkhorn, over-relaxed, eps 0.01 x the mean cost) rounded to a permutation within species: on P4 7-17x faster than exact from ~500 slots at ~1 % of the coupling's cost reduction lost. `exact_ahead` (the exact solve ahead of the step) is planned and raises. |
 | `t_dist` | `"sd3"` | Training-time `t` sampling: `"sd3"` (mode sampling `1-u + s/3·(sin²(πu/2) - u)`; `s = 0` is uniform) or `"sm_norm"` (`sigmoid(s·N(0,1))`, i.e. logit-normal). |
 | `t_dist_scale`, `t_dist_shift` | `1.4`, `1.0` | Scale `s` above; `shift != 1` applies `t ** (1/shift)`. |
 | `mask_conf.p_forward` | `0.5` if `mask_conf` is set | Per-event coin flip between the forward mask and its inverse (generate the incoming from the outgoing set); no `mask_conf` = all forward. |
 | `learned_loss_weights`, `max_loss_weight`, `max_loss_weight_flow` | `False`, `-6.0`, `= max_loss_weight` | Kendall-style learned per-cell log-variance weights `exp(-lv)·L + lv` (energy / dir / pos, plus the E_dep and latent cells when on), clamped at the floor(s), i.e. `weight_bound = e^-max_loss_weight` (403x at `-6`); the flow-map term has its own cell and floor. Pre-2026-09 `uncert_*` keys are migrated on load. |
-| `psd_fac`, `psd_long_n_steps`, `psd_short_n_steps`, `psd_every` | `0.0`, `1`, `128`, `1` | Flow-map self-distillation (PSD) weight; its rungs, the steps `d = 1/n` for `n` = long, 2 long, ..., short (powers of 2); step gating. `> 0` requires `model_args.step_cond`. Configs from before 2026-12 name these `one_step_euler_*` (with `sections`, `short = 2^(sections-1)`) and are renamed on load. |
+| `psd_fac`, `psd_long_n_steps`, `psd_short_n_steps`, `psd_every` | `0.0`, `1`, `128`, `1` | Flow-map self-distillation (PSD) weight; its rungs, the steps `d = 1/n` for `n` = long, 2 long, ..., short (powers of 2); step gating (every n-th step). `> 0` requires `model_args.step_cond`. Configs from before 2026-12 name these `one_step_euler_*` (with `sections`, `short = 2^(sections-1)`) and are renamed on load. |
+| `psd_frac` | `0.0` | `> 0` (with `psd_every` 1): this share of each batch's events takes the flow-map loss in the velocity loss's forward, instead of a second forward on the batch. |
 | `psd_method`, `psd_steps`, `psd_cell_weights` | `"rk4"`, `2`, `False` | The shortest rung's teacher: the instantaneous velocity solved over the rung by this `solvers.py` method (`euler`, `midpoint`, `rk4`) in this many steps (`euler` in `2`: the half-step anchor before these keys); the flow-map error per loss cell, weighted like the velocity loss. One network at the field's quality in 4 and 8 steps (problem 3, 2026-12): `psd_long_n_steps 4`, `psd_short_n_steps 8`, `psd_unlock 0`, `psd_cell_weights true`. |
 | `base_pretrain_batches`, `base_pretrain_bs` | `300`, `dl_conf.bs` | Learned base head: up-front pretraining batches, after which the head is frozen — it is never trained alongside the flow. Needs `Z`, `A`, `Size` in `cond_scalars` and `scale_dist: sm_norm`. |
 | `reflow_path`, `reflow_start_epoch`, `reflow_every`, `reflow_kwargs` | `None`, `0`, `1`, `{}` | Reflow against a frozen teacher every `reflow_every` steps: a `reflow_path` teacher from step 0; without one, `reflow_start_epoch > 0` turns on self-reflow (the student's snapshot, refreshed each epoch from that epoch on). |
@@ -364,6 +368,8 @@ reproduces exactly, while fresh configs use the library default of 10.
 | `passthrough_head`, `passthrough_pdgids`, `passthrough_on`, `passthrough_dim`, `passthrough_depth` | `False`, the neutrals, `"in_embd"`, `h_dim`, `0` | Pass-through token: P(the primary did not interact) for the listed incoming species, read from the input embedding or the trunk's slot 0, an MLP (`depth 0`) or `depth` residual blocks; the count CE is masked for those events. |
 | `max_out_particles` | `meta.ntokens - (n_prefix + 1)` | Counts per pdg type are clamped below this during data loading. |
 | `max_count` | derived from data | Categorical vocab size of each per-slot count head: the largest count in the dataset + 1, computed once at fresh resolve (`max_out_particles` for checkpoints without it). |
+| `count_max` | derived from data | Each species' largest count in the training data: the counts above it are neither trained nor sampled. |
+| `sample_tail` | `1e-3` | At sampling, each species' least likely counts that together hold at most this probability are never drawn; `log_prob` scores without this cut. It acts per species: with a large outgoing vocabulary, a species present in fewer than 1 of 1000 such events is never generated; set `0.0` there. |
 | `ptypes` | `meta.particles` (sorted) | Outgoing pdg-id vocabulary (`torch.tensor`). One Decoder slot per entry. |
 | `ptypes_in` | `meta.particles_in` (sorted) | Incoming pdg-id vocabulary; used for the input embedding. |
 | `bs` | `2**12` | The loader's batch size; must equal `dl_conf.bs` (a fresh config raises otherwise). |
@@ -397,7 +403,8 @@ Resolved by `build_optimizer`. Two shapes are accepted:
 # or "scheduler": {"cls": "warmup_linear", "warmup_steps": 2000}
 ```
 
-`"muon"` builds `BatchedMuon` (2D+ params get Muon; 1D params get AdamW; the flow's learned loss weights `lv`,
+`"muon"` builds `BatchedMuon` (2D+ params get Muon; 1D params and the count heads `proj_out_w` / `proj_out_b` get AdamW;
+the flow's learned loss weights `lv`,
 `lv_flow` and its `step_gain` get AdamW without weight decay, which would pull them toward 0),
 `"schedulefree"` builds `AdamWScheduleFree`. `"warmup_cosine"` builds a
 `SequentialLR(LinearLR → CosineAnnealingLR)`; under a Trainer `configure_optimizers`
