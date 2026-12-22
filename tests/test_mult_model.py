@@ -1,5 +1,5 @@
 """Tests for ``MultModel``: the schedule-free optimizer's train mode across validation, the warning for missing
-checkpoint keys and the count heads' optimizer group."""
+checkpoint keys, the per-species count range and the count heads' optimizer group."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from legofmt.multiplicity.model import MultModel
-from test_helpers import _mult_config, _pt_mult_config
+from test_helpers import _mult_config, _pt_mult_config, _pt_mult_model
 
 
 def _in(B: int = 4):
@@ -38,6 +38,16 @@ def test_missing_checkpoint_keys_warn() -> None:
     sd.pop("proj_out_b")
     with pytest.warns(UserWarning, match="proj_out_b"):
         MultModel({"state_dict": sd, "config": _mult_config()})
+
+
+def test_counts_above_count_max_are_never_drawn() -> None:
+    """``count_max`` masks each species' counts above its training maximum: in the loss's logits and in sampling."""
+    m = _pt_mult_model(count_max=[1, 0, 2])
+    in_tok, _, idx = _in(64)
+    counts = m((in_tok, None, idx))
+    assert (counts <= torch.tensor([1, 0, 2])).all()
+    logits = m._teacher_logits(in_tok, counts, idx)[0]
+    assert torch.isinf(logits[:, 0, 2:]).all() and torch.isfinite(logits[:, 0, :2]).all()
 
 
 def test_muon_trains_the_count_heads_on_adamw_without_decay() -> None:

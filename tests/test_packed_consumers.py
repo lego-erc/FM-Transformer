@@ -74,8 +74,8 @@ def test_split_val_holds_index_tensors_of_random_splits_events() -> None:
 
 
 def test_fresh_count_model_reads_the_dataset_once(tmp_path, monkeypatch) -> None:
-    """Resolving a fresh config reads the dataset for its largest count, which sizes the count heads; ``setup`` must
-    reuse that dataset, not read the file again."""
+    """Resolving a fresh config reads the dataset for its largest counts, which size the count heads and each species'
+    range; ``setup`` must reuse that dataset, not read the file again."""
     from legofmt.multiplicity import model as mm
     _, pk, _ = write_two_dirs(tmp_path)
     built, init = [], mm.MultLoader.__init__
@@ -85,6 +85,7 @@ def test_fresh_count_model_reads_the_dataset_once(tmp_path, monkeypatch) -> None
     model.setup("fit")
     assert len(built) == 1 and len(model._train_ds) + len(model._val_ds) == 6
     assert model.rc.max_particles == int(model._train_ds.ds.counts.max()) + 1
+    assert model.rc.count_max == model._train_ds.ds.counts.amax(0).tolist()
 
 
 def test_training_step_identical(tmp_path) -> None:

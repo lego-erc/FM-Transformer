@@ -161,9 +161,6 @@ if cfg.get("logging", {}).get("comet"):
         ok("comet: true and comet_ml importable")
     except ImportError:
         bad("comet: true but comet_ml missing -- use a *-comet environment")
-if train_model == "mult" and "max_count" not in config.get("mm_conf", {}):
-    warn("mm_conf.max_count unset: config resolution builds a MultLoader, i.e. an "
-         "extra full load of data_prepped.pt before training starts")
 
 # ---- resolve (+ optionally build) on CPU --------------------------------
 if not FAIL:

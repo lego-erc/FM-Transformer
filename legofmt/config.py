@@ -253,6 +253,8 @@ class ResolvedMultConfig:
     canon_sym: bool = False
     sym_aug: bool = False
     train_inverse: bool = False
+    count_max: list | None = None      # each species' largest count in the training data: the count head's classes
+                                       # above it are masked. Fresh: from the dataset; None: no mask
 
     # ---- derived -------------------------------------------------------------------------------------------------
     max_seq_len: int                   # len(ptypes)
@@ -271,7 +273,7 @@ class ResolvedMultConfig:
     val_conf: dict                     # default {}
     config: dict                       # the whole config, as resolved
     state_dict: dict | None            # the checkpoint's; None: fresh training
-    data: Any                          # the MultLoader, when resolving read the dataset for max_count; else None
+    data: Any                          # the MultLoader, when resolving read the dataset for the count heads; else None
     inv_model_args: dict[str, Any]     # mm_conf key, default model_args
     inv_h_dim: int                     # mm_conf key, default h_dim
     inv_n_layers: int                  # mm_conf key, default n_layers
@@ -310,9 +312,11 @@ def _resolve_fresh_mult(config: dict) -> ResolvedMultConfig:
     mm_conf.setdefault("ptypes_in", torch.tensor(meta["particles_in"]).sort().values)
 
     data = None
-    if "max_count" not in mm_conf:   # the count heads' size: the dataset is read here, and kept for training
+    if "max_count" not in mm_conf or "count_max" not in mm_conf:
+        # the count heads' size and each species' range: the dataset is read here, and kept for training
         data = MultLoader(config)
-        mm_conf["max_count"] = int(data.counts.max()) + 1
+        mm_conf.setdefault("max_count", int(data.counts.max()) + 1)
+        mm_conf.setdefault("count_max", data.counts.amax(0).tolist())
     return _build_resolved_mult(config, state_dict=None, data=data)
 
 

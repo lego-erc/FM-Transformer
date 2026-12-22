@@ -8,7 +8,8 @@ incoming       h_in = proj_in([scalars, e, mom, pos on the cuboid]) + embd_pp[in
                a cuboid's Size swapped like the axes
 count token    embd_in[s, n_s]: the count of species s, read by the slots after it
 trunk          a causal Decoder over the sequence, h_in also its adaptive-norm condition;  out_s at slot s
-counts         P(n_s | n_<s, incoming) = softmax(out_s W_s + b_s)             one linear head per slot
+counts         P(n_s | n_<s, incoming) = softmax(out_s W_s + b_s)             one linear head per slot; the counts
+               above species s's largest in the training data (count_max) masked
 pass-through   P(no interaction | incoming) = sigmoid(pt_head(out_0))         for the species the head covers
 
 loss           ce_b    = mean_s CE(out_s W_s + b_s, n_s)
@@ -20,7 +21,7 @@ log P          sum_s log softmax(out_s W_s + b_s)[n_s] + log Bernoulli(pass-thro
 sampling       the pass-through flag first; then slot by slot, each count fed back as the next token (KV cache)
 ```
 
-Why AdamW for the count heads (``_opt_conf``): under Muon with weight decay the counts a species never reaches keep
+Why the mask and AdamW (``_opt_conf``): under Muon with weight decay the counts a species never reaches keep
 logits a few nats below the bulk; 1 event in ~10^4 drew hundreds of one species where Geant4 has at most ~100.
 
 An event is covered when the pass-through head covers its incoming species. The formulas are module functions
@@ -177,6 +178,9 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         self.proj_out_w = nn.Parameter(torch.empty(rc.max_seq_len, rc.h_dim, rc.max_particles))
         self.proj_out_b = nn.Parameter(torch.empty(rc.max_seq_len, rc.max_particles))
         self._init_count_heads()
+        # (S, P) each species' allowed counts: up to its largest in the training data (all without count_max)
+        cmax = torch.tensor(rc.count_max or [rc.max_particles - 1] * rc.max_seq_len)
+        self.register_buffer("_count_ok", torch.arange(rc.max_particles) <= cmax[:, None], persistent=False)
 
         self.inv = InvModel(rc) if rc.train_inverse else None   # legacy: its own parameters, trained on every step
 
@@ -223,7 +227,8 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         h_in   = self.proj_in(in_tok) + self.embd_pp_(pdgid_in_idx)
         tokens = self.embd_in_(counts[:, :self.rc.max_seq_len - 1] + self._in_offsets)
         out    = self.model(torch.cat((h_in.unsqueeze(1), tokens), dim=1), mask=None, condition=h_in)
-        return torch.einsum("bsh,shp->bsp", out, self.proj_out_w) + self.proj_out_b, out, h_in
+        b      = self.proj_out_b.masked_fill(~self._count_ok, float("-inf"))
+        return torch.einsum("bsh,shp->bsp", out, self.proj_out_w) + b, out, h_in
 
     def _pt_logit(self, out_0: Tensor, h_in: Tensor) -> Tensor:
         """Returns the pass-through head's logit, (B,), from the trunk's output at slot 0.
@@ -258,7 +263,7 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
 
         The sum of the slots' log-probabilities of ``counts``, plus the pass-through head's Bernoulli term where it
         covers the incoming species; a pass-through event has the Bernoulli term alone. Differentiable in ``in_tok``:
-        the score-function term of the density design's gradient.
+        the score-function term of the density design's gradient. A count above ``count_max`` scores -inf.
 
         Args:
             in_tok:       (B, in_dim), the incoming tokens.
@@ -343,9 +348,10 @@ class MultModel(ScheduleFreeSwitch, LightningModule):
         h_in   = self.proj_in(in_tok, rng) + self.embd_pp_(pdgid_in_idx)
         counts = in_tok.new_zeros(in_tok.shape[0], self.rc.max_seq_len, dtype=torch.long)
         x, cache = h_in.unsqueeze(1), None   # the incoming token first
+        b = self.proj_out_b.masked_fill(~self._count_ok, float("-inf"))
         for s in range(self.rc.max_seq_len):
             out, cache   = self._trunk_step(x, h_in, cache, s)
-            probs        = torch.softmax(out[:, -1] @ self.proj_out_w[s] + self.proj_out_b[s], dim=-1)
+            probs        = torch.softmax(out[:, -1] @ self.proj_out_w[s] + b[s], dim=-1)
             counts[:, s] = categorical(probs, rng, COUNT, s)
             if s < self.rc.max_seq_len - 1:   # the count token of species s, read by the slots after it
                 x = self.embd_in_(counts[:, s] + self._in_offsets[s]).unsqueeze(1)
