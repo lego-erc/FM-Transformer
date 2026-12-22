@@ -6,7 +6,8 @@ import json
 import lightning as ltng
 import pytest
 import torch
-from lightning.pytorch.callbacks import EMAWeightAveraging, LambdaCallback, ModelCheckpoint
+from lightning.pytorch.callbacks import LambdaCallback, ModelCheckpoint, WeightAveraging
+from torch.optim.swa_utils import get_ema_multi_avg_fn
 
 from test_base_head_lik import _config as _lik_config, _shaken
 from test_helpers import _tiny_config, write_two_dirs
@@ -70,14 +71,15 @@ def ema_run(tmp_path_factory):
     _trainer(4, ModelCheckpoint(dirpath=tmp / "ck", save_top_k=-1, every_n_train_steps=2, filename="{epoch}-{step}"),
              LambdaCallback(on_train_end=lambda _, mod: trained.update(
                  {k: v.detach().clone() for k, v in mod.state_dict().items()})),
-             EMAWeightAveraging(decay=0.5)).fit(m)
+             WeightAveraging(use_buffers=False, multi_avg_fn=get_ema_multi_avg_fn(0.9999))).fit(m)
     return pk, m, trained, next((tmp / "ck").glob("*step=4.ckpt"))
 
 
 def test_ema_checkpoints_hold_the_average_and_the_trained_weights(ema_run):
     """A checkpoint holds the average as ``state_dict`` and the trained weights as ``current_model_state``, and the
     config: either turns into the flow's checkpoint by itself. Fit leaves the average in the module; the trained
-    weights are taken before (the callback ahead of the EMA's)."""
+    weights are taken before (the callback ahead of the EMA's). The buffers are copied: averaged at this
+    decay, the photon's PDG id 22 rounds to 21."""
     _, m, trained, path = ema_run
     ck = torch.load(path, map_location="cpu", weights_only=False)
     avg = flow_checkpoint(ck["state_dict"], ck["legofmt_config"])["state_dict"]
@@ -85,6 +87,7 @@ def test_ema_checkpoints_hold_the_average_and_the_trained_weights(ema_run):
     assert _same(avg, m.model.vf.state_dict())
     assert _same(raw, flow_checkpoint(trained, m.rc.config)["state_dict"])
     assert not _same(raw, avg)
+    assert ck["state_dict"]["pdgids_template"].tolist() == [22, 211, 2212]
 
 
 def test_a_run_without_ema_resumes_the_trained_weights(ema_run):

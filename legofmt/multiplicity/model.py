@@ -130,6 +130,9 @@ class MultLoader(torch.utils.data.Dataset):
     def __len__(self):
         return self.in_tok.shape[0]
 
+    def __deepcopy__(self, memo):   # the EMA callback copies the MultModel, whose config holds the dataset: shared
+        return self
+
     def __getitem__(self, idx):
         ts = (self.in_tok, self.counts, self.pdgid_in_idx)
         if self.train_inverse:

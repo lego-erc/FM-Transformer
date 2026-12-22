@@ -123,11 +123,16 @@ if run.get("ckpt_every_n_steps"):
     callbacks.append(ModelCheckpoint(save_top_k=-1, every_n_train_steps=int(run["ckpt_every_n_steps"]),
                                      filename="{epoch}-{step}"))
 if run.get("ema_decay"):   # fit ends by copying the average into the model: the trained weights are kept first
-    from lightning.pytorch.callbacks import EMAWeightAveraging, LambdaCallback
+    from lightning.pytorch.callbacks import LambdaCallback, WeightAveraging
+    from torch.optim.swa_utils import get_ema_multi_avg_fn
 
     callbacks += [LambdaCallback(on_train_end=lambda _, m: trained.update(
                       {k: v.detach().clone() for k, v in m.state_dict().items()})),
-                  EMAWeightAveraging(decay=float(run["ema_decay"]))]
+                  # buffers copied: averaged, the species table's PDG ids round to other species. The average is a lerp,
+                  # which keeps a frozen tensor exact. On the GPU: the callback is set up before the model moves there,
+                  # and a copy on the CPU takes 5 ms per step instead of 1
+                  WeightAveraging(device="cuda", use_buffers=False,
+                                  multi_avg_fn=get_ema_multi_avg_fn(float(run["ema_decay"])))]
 
 trainer = ltng.Trainer(
     max_epochs=epochs * (shards or 1),   # epochs: passes over the dataset, all of its shards
