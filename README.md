@@ -6,8 +6,10 @@ Each event has one incoming particle and a variable number of outgoing particles
 
 Generation is **two-stage**:
 
-1. **Multiplicity model** (`MultModel`, an autoregressive `x-transformers` Decoder) draws how many outgoing particles
-   of each PDG id the event has, and optionally a pass-through token ("the primary did not interact").
+1. **Multiplicity model** draws how many outgoing particles of each PDG id the event has, and optionally a pass-through
+   token ("the primary did not interact"). `mm_conf.kind` picks it: `ar` (`MultModel`, an autoregressive
+   `x-transformers` Decoder, one species after the other) or `count_flow` (`CountFlow`, a flow on the counts, all
+   species at once).
 2. **Flow-matching model** (`LEGOLtng` wrapping the vector field `CFMTrafo_x`, an `x-transformers` Encoder)
    integrates an ODE on `Euclidean(1) × Sphere(3) × Sphere(3)` (energy scalar, momentum direction, surface-position
    direction) for that many outgoing slots, plus the event's `E_dep`.
@@ -78,7 +80,7 @@ dict, which needs `prep=DataPrep(config)` and runs `GetLEGOData` + `DataPrep.pre
 
 ### Training
 
-`python scripts/train.py <config>` (`configs/fm_default.yaml`, `configs/mult_default.yaml`) is the entry point.
+`python scripts/train.py <config>` (`configs/fm_default.yaml`, `configs/mult_default.yaml`, `configs/count_flow_default.yaml`) is the entry point.
 Devices, precision, compile, seeds (`init_seed`, `data_seed`), logging (Comet, or a CSV logger via
 `logging.csv_dir`), `ckpt_dir` and resuming (`resume_from`: weights; `resume_ckpt`: a Lightning checkpoint with
 optimizer state) come from the YAML's `run` / `logging` sections. `warmup_cosine`'s `total_steps` is the trainer's
@@ -116,8 +118,8 @@ torch.save({"state_dict": vf_sd, "config": model.rc.config}, "flow.pt")
 ```
 
 `scripts/train.py` also writes the frozen base head (`base_conf.base_head`) and the learned loss weights
-(`model_conf.loss_weights`) into the saved config; a `MultModel` saves its whole `state_dict()`. `LEGOLtng(ckpt)` /
-`MultModel(ckpt)` reload from the loaded dict (a bare config builds a fresh model).
+(`model_conf.loss_weights`) into the saved config; a multiplicity model saves its whole `state_dict()`. `LEGOLtng(ckpt)`
+/ `mult_model(ckpt)` reload from the loaded dict (a bare config builds a fresh model).
 
 ### Generation — lower-level API
 
@@ -356,6 +358,9 @@ reproduces exactly, while fresh configs use the library default of 10.
 
 | Key | Default | Effect |
 |---|---|---|
+| `kind` | `"ar"` | `"ar"`: `MultModel`, the autoregressive model; `"count_flow"`: `CountFlow` (`configs/count_flow_default.yaml`). `ar` alone reads `train_inverse`, `sample_tail`, `post_emb_norm` and `use_abs_pos_emb`. |
+| `event_types` | `64` | `count_flow`: the components of the counts' joint distribution. Costs training time, not generation time. |
+| `steps` | `1` | `count_flow`: the sampler's steps. Free to change in a trained checkpoint; `log_prob` needs `1`. |
 | `cond_scalars` | from `meta.json`, else `("Density",)` | Per-event conditioning scalars prepended to the incoming token; the input width is derived as `len(cond_scalars) + 7`. |
 | `max_energy`, `edep_log_min` | from `meta.json`, `None` | Normalisation of the incoming energy scalar (`GenerateOut` rebases the input when the flow's ceiling differs) and of E_dep, as for the flow. |
 | `canon_sym` | `False` | Canonicalise the incoming direction onto a reference cube face (`proj_in`); a cuboid as in `model_conf.canon_sym`. |
@@ -365,7 +370,7 @@ reproduces exactly, while fresh configs use the library default of 10.
 | `dropout` | `0.1` | Shared attn / ff / emb dropout (layer dropout is not plumbed: it breaks DDP). |
 | `pos_scale` | `50.0` | Half-width(s) `d` of the box `GeomTrafos.to_cuboid` maps the position direction onto before the input projection: a scalar (a cube) or per axis `[dx, dy, dz]`. |
 | `sym_aug` | `False` | With `canon_sym`: random in-face symmetry per event. |
-| `passthrough_head`, `passthrough_pdgids`, `passthrough_on`, `passthrough_dim`, `passthrough_depth` | `False`, the neutrals, `"in_embd"`, `h_dim`, `0` | Pass-through token: P(the primary did not interact) for the listed incoming species, read from the input embedding or the trunk's slot 0, an MLP (`depth 0`) or `depth` residual blocks; the count CE is masked for those events. |
+| `passthrough_head`, `passthrough_pdgids`, `passthrough_on`, `passthrough_dim`, `passthrough_depth` | `False`, the neutrals, `"in_embd"`, `h_dim`, `0` | Pass-through token: P(the primary did not interact) for the listed incoming species, read from the input embedding or the trunk's slot 0 (`count_flow`: always the network's first output), an MLP (`depth 0`) or `depth` residual blocks; the count CE is masked for those events. |
 | `max_out_particles` | `meta.ntokens - (n_prefix + 1)` | Counts per pdg type are clamped below this during data loading. |
 | `max_count` | derived from data | Categorical vocab size of each per-slot count head: the largest count in the dataset + 1, computed once at fresh resolve (`max_out_particles` for checkpoints without it). |
 | `count_max` | derived from data | Each species' largest count in the training data: the counts above it are neither trained nor sampled. |
@@ -378,7 +383,7 @@ reproduces exactly, while fresh configs use the library default of 10.
 | `use_abs_pos_emb` | `True` | Forwarded to `ContinuousTransformerWrapper`. Note the `use_` prefix. |
 | `model_args` | `{}` | Forwarded to `x-transformers` `Decoder` (same flag set as the FM encoder). |
 | `opt_conf` | `None` | Read only when the top-level `opt_conf` is absent (back-compat); same schema. Either one replaces the flat `lr` / `weight_decay` / `warmup_steps` keys above. |
-| `fwd_compile` | `False` | `GenerateOut` `torch.compile(dynamic=True)`s the count Decoder at load. Dynamic because the KV-cache decode changes the cache length every slot: a static graph recompiled per step (68 vs 115 ms per 8192 events). Not `reduce-overhead`: CUDA-graph capture rejects the reused KV cache. Counts identical under a fixed seed. |
+| `fwd_compile` | `False` | `GenerateOut` `torch.compile(dynamic=True)`s the count network at load. Dynamic because the batches change their size and, for `ar`, the KV-cache decode changes the cache length every slot: a static graph recompiled per step (68 vs 115 ms per 8192 events). Not `reduce-overhead`: CUDA-graph capture rejects the reused KV cache. Counts identical under a fixed seed. |
 
 ### `opt_conf` — optimizer (both models)
 
@@ -466,6 +471,7 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/cfm/flow_map.py` | Flow-map self-distillation loss. Superseded: the reflow teacher and the one-step `LEGOLtngDirect` / `GenerateOutDirect` models (`legofmt/legacy/reflow.py`). |
 | `legofmt/config.py`, `legofmt/optimizers.py` | Config resolution (`Resolved*Config`, manifold building, version stamps) and the optimizer registry (`BatchedMuon`, `"schedulefree"`, `"warmup_cosine"`, `"warmup_constant"`, `"warmup_linear"`). Superseded: schedule-free AdamW and its train/eval switch (`legofmt/legacy/optimizers.py`). |
 | `legofmt/multiplicity/model.py` | `MultModel`: autoregressive Decoder over PDG-id slots producing per-type particle counts, with the pass-through head on the trunk; `MultLoader`, its dataset. Superseded: `InvModel`, the residual and `in_embd` pass-through heads (`legofmt/legacy/mult_model.py`). |
+| `legofmt/multiplicity/count_flow.py` | `CountFlow`: the counts as a flow on noisy log-counts with a joint distribution of all species per step, on `MultModel`'s incoming token, pass-through head, validation, data and optimizer; `mult_model`, the choice of `mm_conf.kind`. |
 | `legofmt/data/write/` | Raw particles → a dataset file (`scripts/gen_data.py`). `cut.py`: `GetLEGOData`, energy cutoff, compaction and NaN padding. `norm.py`: `DataPrep`, energy normalisation, `CubeTrace` ray projection, `manifold.projx`, the per-event scalar tokens, `norm_e`, and the E_dep token's scales (log scale, margin token). `pack.py`: `pack` / `concat`, padded tensors → `PackedData`. Superseded: the linear E_dep scale and hand-set margins (`legofmt/legacy/norm.py`), `energy_kin: false`, `proj_ray: false`. |
 | `legofmt/data/load/` | A dataset file → batches (training). `packed.py`: `PackedData`, the dataset without padding, read a batch of indices at a time as a `DataStruct`; `load_dataset`, which reads it from its file; `without`, the view without pass-through or absorbed events. `loader.py`: the length-bucket batch sampler, `event_lengths` and `make_loader`. Superseded: padded tensors and raw dicts as dataset inputs (`legofmt/legacy/dataset.py`, `PaddedData`), `make_loader`'s per-item path. |
 | `legofmt/data/struct.py` | The token layout: `DataStruct(f, m, am)`, the `_F` / `_M` views, and the process-global `set_layout`. |
