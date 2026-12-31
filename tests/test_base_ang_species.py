@@ -12,8 +12,8 @@ import pytest
 import torch
 
 from legofmt.base.interface import build_base_head
-from legofmt.legacy.base_nn import LegacyBaseDist
-from legofmt.data.struct import DataStruct
+from legofmt.data.struct import DataStruct, set_layout
+from legofmt.legacy.base_nn import moment_loss
 from test_helpers import GEN_BASE, _base_rc
 
 
@@ -30,13 +30,14 @@ def test_head_width_one_angular_block_per_species(ang_shape) -> None:
 
 def test_per_slot_prior_recovers_species_specific_kappas() -> None:
     """Two species with different opening angles in every event: fitting the per-slot branch of
-    ``_base_moment_loss`` recovers one kappa per species, while the pooled branch can only settle on a
+    ``moment_loss`` recovers one kappa per species, while the pooled branch can only settle on a
     compromise between them."""
-    class M(LegacyBaseDist):
+    class M:
         def __init__(self):
             self.rc = _base_rc(ang_species=True, ang_weight=1000.0)
             self.gen_base = GEN_BASE
 
+    set_layout(("Density",))
     torch.manual_seed(0)
     n, p = 256, 6
     full = torch.zeros(n, 2 + 1 + p, 8)
@@ -65,7 +66,7 @@ def test_per_slot_prior_recovers_species_specific_kappas() -> None:
         for _ in range(400):
             k = lk.exp()
             kap = torch.cat((k[0].expand(n, 3), k[1].expand(n, 3)), 1) if per_slot else k[0].expand(n, 1)
-            loss = m._base_moment_loss(ds, fwd, s, mu, sig, kap)
+            loss = moment_loss(m, ds, fwd, s, mu, sig, kap)
             opt.zero_grad()
             loss.backward()
             opt.step()

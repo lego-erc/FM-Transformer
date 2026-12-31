@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from legofmt.data.struct import DataStruct, _F, loss_mask, n_prefix, smallest_bucket   # n_prefix: temporary
+from legofmt.data.struct import DataStruct, _F, loss_mask, smallest_bucket
 from legofmt.legacy.dataset import PaddedData, rename_old_fields
 from legofmt.rng import fixed_shuffle
 
@@ -504,9 +504,3 @@ def _random_subset(events: PackedData, n: int, device) -> PackedData:
     in_file_order, order = chosen.sort()
     subset = events.select(in_file_order)
     return subset.select(order.argsort())   # in the order of ``chosen``
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-def event_heads(ds):
-    return ds.cut_after_incoming if hasattr(ds, "cut_after_incoming") else ds.trim(n_prefix() + 1)

@@ -1,8 +1,9 @@
 """The three distributions of the flow's base: for each, how to sample it and its log density.
 
 ```
-Energy   u = 1 - tanh(s |z|**q)      an outgoing particle's energy scalar: 0 at the incoming energy, 1 at the cutoff
-Angles   w = tanh(|z| / kappa)**pw   theta / pi: an outgoing direction's angle to the incoming one (momentum, position)
+Energy   u = 1 - tanh(s |z|**q)      an outgoing particle's energy scalar: 0 at its cap, 1 at the cutoff
+Angles   w = tanh(|z| / kappa)**pw   theta / pi: an outgoing direction's angle to the incoming one, of the momentum or
+                                     of the position (a point on the surface, seen from the centre)
 Edep     y = z                       the event's deposited energy, in units of its prior (mu, sig)
 ```
 
@@ -34,11 +35,13 @@ from torch import Tensor
 from legofmt.numerics import safe_pow
 
 _LOG_SQRT_2_OVER_PI = torch.log(torch.tensor(2 / torch.pi, dtype=torch.float64)).item() / 2   # half-normal's constant
-_LOG_SQRT_2PI       = torch.log(torch.tensor(2 * torch.pi, dtype=torch.float64)).item() / 2   # normal's constant
+LOG_SQRT_2PI        = torch.log(torch.tensor(2 * torch.pi, dtype=torch.float64)).item() / 2   # normal's constant
 
 
 class Energy(NamedTuple):
-    """An outgoing particle's energy scalar ``u``: 0 at the incoming energy, 1 at the cutoff (``energy_proj.py``).
+    """The distribution of an outgoing particle's energy scalar ``u``: 0 at its cap (E_in + margin), 1 at the cutoff.
+
+    The scale is that of ``data/scales.py``.
 
     ```
     sample    u = 1 - tanh(s y),   y = |z|**q
@@ -70,7 +73,9 @@ class Energy(NamedTuple):
 
 
 class Angles(NamedTuple):
-    """An outgoing direction's angle ``theta`` to the incoming one, as ``w = theta / pi`` (momentum and position alike).
+    """The distribution of an outgoing direction's angle ``theta`` to the incoming one, as ``w = theta / pi``.
+
+    One distribution for both directions, the momentum and the position.
 
     ```
     sample    w = t**pw,   t = tanh(|z| / kappa)
@@ -89,8 +94,8 @@ class Angles(NamedTuple):
 
     def sample(self, z):
         kappa, pw = self
-        t = torch.abs(torch.tanh(z / kappa))
-        return safe_pow(t, pw)
+        t = torch.tanh(torch.abs(z) / kappa)
+        return safe_pow(t, pw)   # t**pw; at t = 0 its slope is infinite for pw < 1
 
     def log_density(self, w):
         kappa, pw = self
@@ -111,7 +116,9 @@ class Angles(NamedTuple):
 
 
 class Edep(NamedTuple):
-    """The event's deposited energy ``E``, which the flow carries in units of this prior (``edep_whiten.py``).
+    """The distribution of the event's deposit ``E``, on the E_dep token's [0, 1] scale: its logit is normal.
+
+    The flow carries it in units of this prior (``edep_whiten.py``).
 
     ```
     sample    y = z,   y = (x - mu) / sig,   x = logit(E / e_dep_max)
@@ -120,22 +127,21 @@ class Edep(NamedTuple):
               (log p(E) adds log |dx/dE|, which is free of mu and sig)
     ```
 
-    The base's sample is ``z`` itself. ``(mu, sig)`` set the unit: the base head fits them by the likelihood of the
-    data's ``x`` under N(mu, sig**2).
+    ``(mu, sig)`` set the unit: the base head fits them by the likelihood of the data's ``x`` under N(mu, sig**2).
     """
     mu:  Tensor
     sig: Tensor
 
     def log_density(self, x):
         mu, sig = self
-        return -(torch.log(sig) + (x - mu) ** 2 / (2 * sig**2) + _LOG_SQRT_2PI)
+        return -(torch.log(sig) + (x - mu) ** 2 / (2 * sig**2) + LOG_SQRT_2PI)
 
 
 class BaseParams(NamedTuple):
     """The three distributions' parameters for a batch.
 
     The energy and angle parameters have one column per outgoing species ``(B, n_cls)`` as the base head returns them,
-    or one per outgoing slot ``(B, n_out)`` after ``BaseDist._slot_prior``. E_dep's are per event ``(B,)``.
+    or one per outgoing slot ``(B, n_out)`` after ``BaseDist._prior_per_slot``. E_dep's are per event ``(B,)``.
     """
     sm_scale: Tensor   # energy s
     edep_mu:  Tensor   # E_dep mu

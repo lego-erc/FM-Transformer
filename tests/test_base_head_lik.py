@@ -19,10 +19,12 @@ import torch
 import torch.nn.functional as F
 
 from legofmt.base.base_dists import Angles, Energy
-from legofmt.base.nn import BaseHead
-from legofmt.base.nn_fit import angles_logp, energy_logp, head_nll
 from legofmt.base.gen_base import GenerateBase, sample_directions
+from legofmt.base.nn import BaseHead
+from legofmt.base.nn_fit import angles_logp, energy_logp, head_nll, pretrain_base, pretrain_base_if_needed
 from legofmt.data.struct import DataStruct
+from legofmt.legacy.base_nn import OneHotBaseHead
+from legofmt.legacy.dataset import PaddedData
 from legofmt.main.modules import LEGOLtng
 from legofmt.rng import Noise
 from test_helpers import _head_batch, _head_config
@@ -81,7 +83,7 @@ def test_angle_density_matches_the_sampler(kap, pw) -> None:
     h = 1e-7
     k, p = torch.full_like(w, kap), torch.full_like(w, pw)
     assert torch.allclose(angles_logp(Angles(k, p), w, eps=0.0).exp(), (cdf(w + h) - cdf(w - h)) / (2 * h), rtol=1e-5)
-    # below W0 (float32 directions do not resolve it) a value is scored as the censored mass P(W < W0)
+    # below W0 (the float32 cosine of angle_over_pi blurs it) a value is scored as the censored mass P(W < W0)
     w0 = torch.tensor([W0], dtype=torch.float64)
     cen = angles_logp(Angles(k[:2], p[:2]), torch.tensor([0.0, 1e-4], dtype=torch.float64))
     assert torch.allclose(cen, ((1 - 1e-3) * cdf(w0) + 1e-3 * W0).log().expand(2), rtol=1e-9)
@@ -143,12 +145,11 @@ def test_saved_lik_head_reloads_frozen_and_equal() -> None:
 def test_lik_head_grows_linearly_with_the_species() -> None:
     size = lambda n: sum(p.numel() for p in BaseHead(n, [256, 256], 0.5, 8.0).parameters())   # noqa: E731
     assert size(300) - size(200) == size(200) - size(100)
-    assert size(405) < 1_000_000   # P4's species: the one-hot head had 42M in k0 alone
+    assert size(405) < 1_000_000   # a one-hot head would hold 42M in k0 alone
 
 
 def test_a_saved_one_hot_head_still_loads_and_predicts_as_it_did() -> None:
     """Against the one-hot head written out: the species enter as one-hots, a readout's bias is its offset."""
-    from legofmt.legacy.base_nn import OneHotBaseHead
     n = len(LEGOLtng(_config()).pdgids_template) + 1
     sd = {k: v + 0.3 * torch.randn(v.shape, generator=torch.Generator().manual_seed(1))
           for k, v in OneHotBaseHead(n, [8, 8], 0.5, 8.0).state_dict().items()}
@@ -167,7 +168,7 @@ def test_a_saved_one_hot_head_still_loads_and_predicts_as_it_did() -> None:
     mu, log_sig = read("rd", "gd", o).unbind(-1)
     log_kappa, log_pw = read("ra", "ga", o).split(n, dim=-1)
     ref = (log_sm.exp(), mu, log_sig.exp(), log_kappa.exp(), log_pw.exp().clamp(0.1, 10.0), log_q.exp().clamp(0.25, 4))
-    for got, want in zip(model.base_head_params(ds), ref):
+    for got, want in zip(model.run_base_head(ds), ref):
         assert torch.allclose(got, want, rtol=1e-5, atol=1e-6)
 
 
@@ -191,17 +192,17 @@ def test_params_shapes_and_the_moment_head_has_no_energy_shape() -> None:
     n_out = torch.tensor([1, 2, 2])
     model = _shaken(LEGOLtng(_config()))
     n_cls = len(model.pdgids_template) + 1
-    sm, mu, sig, kap, pw, q = model.base_head_params(_batch(n_out))
+    sm, mu, sig, kap, pw, q = model.run_base_head(_batch(n_out))
     assert [t.shape for t in (sm, mu, sig, kap, pw, q)] == [(3, n_cls), (3,), (3,), (3, n_cls), (3, n_cls),
                                                            (3, n_cls)]
     assert (q >= 0.25).all() and (q <= 4.0).all() and (pw >= 0.1).all() and (pw <= 10.0).all()
-    out = LEGOLtng(_config(base_head_lik=False)).base_head_params(_batch(n_out))
+    out = LEGOLtng(_config(base_head_lik=False)).run_base_head(_batch(n_out))
     assert len(out) == 6 and out[0].shape == (3, 1) and out[5] is None
 
 
 def test_energy_rows_do_not_see_the_out_set() -> None:
     model = _shaken(LEGOLtng(_config()))
-    one, two = (model.base_head_params(_batch(torch.full((4,), n))) for n in (1, 2))
+    one, two = (model.run_base_head(_batch(torch.full((4,), n))) for n in (1, 2))
     for k, name in ((0, "sm"), (5, "q")):
         assert torch.equal(one[k], two[k]), f"{name} moved with the outgoing set"
     for k, name in ((1, "mu"), (2, "sig"), (3, "kappa"), (4, "pw")):
@@ -214,21 +215,21 @@ def test_head_runs_at_full_fp32_under_medium_precision() -> None:
     prev = torch.get_float32_matmul_precision()
     try:
         torch.set_float32_matmul_precision("highest")
-        ref = model.base_head_params(ds)
+        ref = model.run_base_head(ds)
         torch.set_float32_matmul_precision("medium")
-        got = model.base_head_params(ds)
+        got = model.run_base_head(ds)
         assert torch.get_float32_matmul_precision() == "medium", "the head must restore the global setting"
     finally:
         torch.set_float32_matmul_precision(prev)
     assert all(torch.equal(a, b) for a, b in zip(ref, got))
 
 
-def test_fit_base_head_hands_the_sampler_per_slot_scale_and_shape() -> None:
+def test_base_head_hands_the_sampler_per_slot_scale_and_shape() -> None:
     model = _shaken(LEGOLtng(_config())).eval()
     ds = _batch(torch.tensor([1, 2, 2]))
-    sm, _, _, kap, pw, q = model.base_head_params(ds)
+    sm, _, _, kap, pw, q = model.run_base_head(ds)
     model.gen_base_wrapper(ds)
-    idx = model._species_idx(ds.f.out_p[..., -1], sm.shape[-1])
+    idx = model.species_idx(ds.f.out_p[..., -1])
     gb = model.gen_base
     assert gb.sm_scale.shape == (3, 2) and gb.sm_pow.shape == (3, 2)
     assert torch.equal(gb.sm_scale, sm.gather(1, idx))
@@ -238,8 +239,7 @@ def test_fit_base_head_hands_the_sampler_per_slot_scale_and_shape() -> None:
 
 # ------------------------------------------------------------------ the fit
 def _lik_parts(model: LEGOLtng, ds: DataStruct) -> torch.Tensor:
-    fwd = ds.m.full[:, model.rc.n_prefix] == 0
-    return head_nll(ds, fwd, model._slot_prior(ds), model.gen_base.e_dep_max)
+    return head_nll(ds, model._prior_per_slot(ds), model.gen_base.e_dep_max)
 
 
 def test_lik_loss_ignores_pad_content() -> None:
@@ -263,7 +263,7 @@ def test_pretraining_lowers_the_lik_loss_and_freezes() -> None:
     model = LEGOLtng(_config())
     held = next(_training_set(1, 1024))
     before = _lik_parts(model, held).sum()
-    final = model.pretrain_base(_training_set(60), steps=60)
+    final = pretrain_base(model, _training_set(60), steps=60)
     after = _lik_parts(model, held).sum()
     assert torch.isfinite(torch.tensor(final)) and after < before - 0.5
     assert not any(p.requires_grad for p in model.base_head.parameters())
@@ -278,7 +278,7 @@ def test_lik_pretraining_runs_at_full_fp32_under_medium_precision() -> None:
             torch.manual_seed(0)
             model = LEGOLtng(_config())
             torch.set_float32_matmul_precision(prec)
-            model.pretrain_base(_training_set(5), steps=5)
+            pretrain_base(model, _training_set(5), steps=5)
             assert torch.get_float32_matmul_precision() == prec, "pretraining must restore the global setting"
             torch.set_float32_matmul_precision(prev)
             got[prec] = model.base_head.state_dict()
@@ -287,15 +287,13 @@ def test_lik_pretraining_runs_at_full_fp32_under_medium_precision() -> None:
     assert all(torch.equal(got["highest"][k], got["medium"][k]) for k in got["highest"])
 
 
-def test_lik_pretraining_needs_steps_and_raises_on_a_nonfinite_loss() -> None:
-    with pytest.raises(ValueError, match="steps"):
-        LEGOLtng(_config()).pretrain_base(_training_set(2))
+def test_lik_pretraining_raises_on_a_nonfinite_loss() -> None:
     bad = _batch(torch.tensor([2, 2]), torch.tensor([0.1, float("nan")]))
     with pytest.raises(RuntimeError, match="non-finite"):
-        LEGOLtng(_config()).pretrain_base(iter([bad]), steps=1)
+        pretrain_base(LEGOLtng(_config()), iter([bad]), steps=1)
 
 
-def test_pretrain_if_needed_standardises_on_the_forward_training_events_first() -> None:
+def test_pretrain_if_needed_standardises_on_the_training_events_first(monkeypatch) -> None:
     cfg = _config()
     cfg["config"]["model_conf"].update(base_pretrain_batches=3, base_pretrain_bs=4)
     cfg["config"]["dl_conf"]["num_workers"] = 0
@@ -303,21 +301,19 @@ def test_pretrain_if_needed_standardises_on_the_forward_training_events_first() 
     ds = _batch(torch.tensor([1, 2] * 6), torch.linspace(0.05, 0.5, 12))
     ds.f.full[:, 5, 0] = torch.linspace(0.2, 0.9, 12)        # incoming energy varies
     ds.f.full[:, 4, 0] = torch.linspace(50.0, 150.0, 12)     # Size varies -> log t varies; the chord does not
-    inv = torch.arange(12) % 3 == 0
-    ds.f.full[inv, 5, 0] = 5.0                               # inverse-mask events: no loss term, not in the stats
-    ds.m.full[inv, model.rc.n_prefix] = 1
-    model._train_ds = ds
+    model._train_ds = PaddedData(ds.f.full, ds.m.full, ds.am.full)
     model._trainer = SimpleNamespace(is_global_zero=True, strategy=SimpleNamespace(
         root_device=torch.device("cpu"), broadcast=lambda obj, src=0: obj))
     seen = {}
-    model.pretrain_base = lambda batches, **kw: seen.update(kw, n=len(list(batches))) or 0.0
-    model._pretrain_base_if_needed()
-    y = model._head_inputs(ds)[0][~inv]
+    monkeypatch.setattr("legofmt.base.nn_fit.pretrain_base",
+                        lambda _, batches, **kw: seen.update(kw, n=len(list(batches))) or 0.0)
+    pretrain_base_if_needed(model)
+    y = model._head_inputs(ds)[0]
     sd = y.std(0)
     assert (sd[[0, 2]] > 1e-3).all() and sd[1] <= 1e-6
     assert torch.allclose(model.base_head.mean, y.mean(0))
     assert torch.allclose(model.base_head.std[[0, 2]], sd[[0, 2]]) and torch.isinf(model.base_head.std[1])
-    assert seen["n"] == 3 and seen["steps"] == 3 and seen.get("lr") is None
+    assert seen["n"] == 3 and seen["steps"] == 3
 
 
 def test_lik_loss_terms_are_the_per_unit_means() -> None:
@@ -331,8 +327,8 @@ def test_lik_loss_terms_are_the_per_unit_means() -> None:
     ds.f.full[1, 6, 0] = 0.0                                   # two valid slots with energy 0 (the point mass at u = 0)
     ds.f.full[4, 7, 0] = 0.0
     got = _lik_parts(model, ds)
-    sm, mu, sig, kap, pw, q = model.base_head_params(ds)
-    idx = model._species_idx(ds.f.out_p[..., -1], sm.shape[-1])
+    sm, mu, sig, kap, pw, q = model.run_base_head(ds)
+    idx = model.species_idx(ds.f.out_p[..., -1])
     s, q, kap, pw = (t.gather(1, idx) for t in (sm, q, kap, pw))
     valid, u = ds.am.out_p, ds.f.out_cc[..., 0]
     c = valid & (u > 0)
@@ -371,7 +367,7 @@ def test_params_read_the_head_columns_in_their_documented_order() -> None:
         h.be.copy_(b[:2 * n].view(2, n))
         h.rd.bias.copy_(b[2 * n:2 * n + 2])
         h.ba.copy_(b[2 * n + 2:].view(2, n))
-    sm, mu, sig, kap, pw, q = model.base_head_params(_batch(torch.tensor([1, 2])))
+    sm, mu, sig, kap, pw, q = model.run_base_head(_batch(torch.tensor([1, 2])))
     got = torch.cat((sm.log(), q.log(), mu[:, None], sig.log()[:, None], kap.log(), pw.log()), -1)
     assert torch.allclose(got, b.expand_as(got), atol=1e-6)
 
@@ -384,7 +380,7 @@ def test_energy_and_angle_shapes_are_clamped() -> None:
         for v, sm_lim, q_lim, pw_lim in ((20.0, 8.0, 4.0, 10.0), (-20.0, -8.0, 0.25, 0.1)):
             model.base_head.be.fill_(v)
             model.base_head.ba[1].fill_(v)
-            sm, _, _, _, pw, q = model.base_head_params(ds)
+            sm, _, _, _, pw, q = model.run_base_head(ds)
             assert torch.allclose(sm, torch.tensor(sm_lim).exp().expand_as(sm))
             assert torch.equal(q, torch.full_like(q, q_lim)) and torch.equal(pw, torch.full_like(pw, pw_lim))
 
@@ -422,7 +418,7 @@ def test_lik_pretraining_lr_schedule_and_clip(monkeypatch) -> None:
 
     steps = 120
     monkeypatch.setattr(torch.optim, "Adam", Adam)
-    LEGOLtng(_config()).pretrain_base(_training_set(steps, 64), steps=steps)
+    pretrain_base(LEGOLtng(_config()), _training_set(steps, 64), steps=steps)
     warm = steps // 50
     cos = lambda k: torch.cos(torch.tensor(torch.pi * k / steps)).item()
     want = [3e-3 * min(1.0, (k + 1) / warm) * (0.01 + 0.99 * 0.5 * (1 + cos(k))) for k in range(steps)]

@@ -13,7 +13,7 @@ import torch
 from legofmt.data.load.loader import split_val
 
 from test_helpers import packed_prep, write_two_dirs
-from legofmt.data.load.packed import event_heads, load_dataset, without
+from legofmt.data.load.packed import load_dataset, without
 from legofmt.data.load.packed import PackedData
 from legofmt.data.struct import n_prefix
 
@@ -80,12 +80,12 @@ def test_subset_chain(two_dirs) -> None:
         _same(va[[1, 0]], vb[[1, 0]])
 
 
-def test_event_heads_are_the_events_cut_to_prefix_and_incoming(two_dirs) -> None:
+def test_cut_after_incoming_keeps_prefix_and_incoming(two_dirs) -> None:
     for d in two_dirs[:2]:
         ds = load_dataset(str(d), prep=packed_prep())
         train, _ = split_val(without(ds, passthrough=True), {"val_frac": 0.34})   # a view of a view
         assert len(train) > 1
-        _same(event_heads(train), train[torch.arange(len(train))].trim(n_prefix() + 1))
+        _same(train.cut_after_incoming, train[torch.arange(len(train))].trim(n_prefix() + 1))
 
 
 def test_accessors_match_padded(two_dirs) -> None:

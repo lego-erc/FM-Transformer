@@ -278,13 +278,13 @@ def _fill_edep(value: float):
 
 
 def _base_rc(**base_conf):
-    """Returns the resolved-config attributes that ``build_base_head`` and ``_base_moment_loss`` read.
+    """Returns the resolved-config attributes that ``build_base_head`` and ``legacy.base_nn.moment_loss`` read.
 
-    The pdgids are [11, 22], the conditioning scalars Density, Z, A and Size; ``base_conf`` goes into
-    ``config.base_conf``.
+    The pdgids are [11, 22], the conditioning scalars Density, Z, A and Size.
     """
     return SimpleNamespace(pdgids_template=torch.tensor([11, 22]), cond_scalars=("Density", "Z", "A", "Size"),
-                           base_pretrain_batches=1, config={"base_conf": {"base_head": None, **base_conf}})
+                           base_pretrain_batches=1, base_conf={"base_head": None, **base_conf},
+                           base_head_lik=base_conf.get("base_head_lik", False))
 
 
 GEN_BASE = SimpleNamespace(scale_dist="sm_norm", sm_scale=0.5, kappa=8.0, tanh_theta=True, e_dep_max=1.0)

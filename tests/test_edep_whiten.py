@@ -17,8 +17,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from test_helpers import _head_batch, _head_config, _tiny_config
+from legofmt.base.edep_whiten import unwhiten
 from legofmt.main.modules import LEGOLtng
+from test_helpers import _head_batch, _head_config, _tiny_config
 
 
 def _model() -> LEGOLtng:
@@ -34,12 +35,18 @@ def test_whitening_round_trips_deposits_and_keeps_zeros_zero() -> None:
     model = _model()
     edep = torch.tensor([0.3, 0.7, 0.95, 0.0])
     ds = _head_batch(edep, torch.tensor([1, 2, 1, 2]))
-    y = model._edep_whiten(ds.f.full, ds)
+    y = model._whiten_edep_with_prior(ds.f.full, ds)
     assert y[3, 1, 0] < -4.5
-    back = model._edep_whiten(y, ds, inverse=True)
+    back = model._whiten_edep_with_prior(y, ds, inverse=True)
     assert torch.allclose(back[:3, 1, 0], edep[:3], atol=1e-5) and back[3, 1, 0] == 0
     back[:, 1, 0] = ds.f.full[:, 1, 0]
     assert torch.equal(back, ds.f.full)  # only the E_dep token's energy channel changes
+
+
+def test_the_nan_of_a_failed_solve_stays_nan() -> None:
+    """Not a deposit of 0, which is what a ``y`` at or below the split maps back to."""
+    E = unwhiten(torch.tensor([torch.nan, -6.0, 0.0]), mu=torch.zeros(3), sig=torch.ones(3), e_dep_max=1.0)
+    torch.testing.assert_close(E, torch.tensor([torch.nan, 0.0, 0.5]), equal_nan=True)
 
 
 def test_a_deposit_far_below_its_prior_stays_a_deposit() -> None:
@@ -47,10 +54,10 @@ def test_a_deposit_far_below_its_prior_stays_a_deposit() -> None:
     # events (E_dep == 0) for the multiplicity model, so a real deposit is held at -4.4 sigmas or above.
     model = _model()
     ds = _head_batch(torch.full((2,), 0.5), torch.ones(2, dtype=torch.long))
-    _, mu, sig, _, _, _ = model.base_head_params(ds)
+    _, mu, sig, _, _, _ = model.run_base_head(ds)
     edep = model.gen_base.e_dep_max * torch.sigmoid(mu.reshape(-1) + torch.tensor([-5.0, -8.0]) * sig.reshape(-1))
     ds = _head_batch(edep, torch.ones(2, dtype=torch.long))
-    back = model._edep_whiten(model._edep_whiten(ds.f.full, ds), ds, inverse=True)[:, 1, 0]
+    back = model._whiten_edep_with_prior(model._whiten_edep_with_prior(ds.f.full, ds), ds, inverse=True)[:, 1, 0]
     assert (back > 0).all(), back
 
 
@@ -62,7 +69,7 @@ def test_the_base_draw_is_the_standard_normal() -> None:
     x0 = model.gen_base_wrapper(ds)
     y = x0[:, 1, 0]
     assert abs(float(y.mean())) < 0.1 and abs(float(y.std()) - 1) < 0.1
-    e = model._edep_whiten(x0, ds, inverse=True)[:, 1, 0]
+    e = model._whiten_edep_with_prior(x0, ds, inverse=True)[:, 1, 0]
     assert ((e > 0) & (e < model.gen_base.e_dep_max)).all()
 
 
@@ -74,7 +81,7 @@ def test_a_token_that_is_not_whitened_draws_the_deposit() -> None:
     x0 = model.gen_base_wrapper(ds)
     e = x0[:, 1, 0]
     assert ((e > 0) & (e < model.gen_base.e_dep_max)).all()
-    assert model._edep_whiten(x0, ds) is x0 and model._edep_whiten(x0, ds, inverse=True) is x0
+    assert model._whiten_edep_with_prior(x0, ds) is x0 and model._whiten_edep_with_prior(x0, ds, inverse=True) is x0
 
 
 def test_solve_continues_from_a_state_it_returned() -> None:
@@ -110,17 +117,16 @@ def test_solve_hands_back_the_deposit_scale() -> None:
 
 
 def test_capped_scale_keeps_broad_priors_on_a_finer_grid() -> None:
-    # edep_whiten_max_sig caps the divisor; narrow priors are unchanged. It did not remove the +35% overshoot of the
-    # 1 GeV p inelastic E_dep at K = 4 (a 27 mm block), which the unwhitened control shows too, and it re-broadened
-    # the K = 1 survivor peak.
+    # edep_whiten_max_sig caps the divisor; narrow priors are unchanged
     model = _model()
     ds = _head_batch(torch.tensor([0.3, 0.7]), torch.tensor([1, 2]))
-    full = model._edep_whiten(ds.f.full, ds)[:, 1, 0]
-    _, mu, sig, _, _, _ = model.base_head_params(ds)
+    full = model._whiten_edep_with_prior(ds.f.full, ds)[:, 1, 0]
+    _, mu, sig, _, _, _ = model.run_base_head(ds)
     model.rc = replace(model.rc, edep_whiten_max_sig=0.1)
-    capped = model._edep_whiten(ds.f.full, ds)
+    capped = model._whiten_edep_with_prior(ds.f.full, ds)
     assert torch.allclose(capped[:, 1, 0], full * sig.reshape(-1) / sig.reshape(-1).clamp(max=0.1), atol=1e-5)
-    assert torch.allclose(model._edep_whiten(capped, ds, inverse=True)[:, 1, 0], ds.f.full[:, 1, 0], atol=1e-5)
+    back = model._whiten_edep_with_prior(capped, ds, inverse=True)
+    assert torch.allclose(back[:, 1, 0], ds.f.full[:, 1, 0], atol=1e-5)
 
 
 def test_feed_hands_the_prior_to_the_network_and_restores_the_filler() -> None:
@@ -130,12 +136,12 @@ def test_feed_hands_the_prior_to_the_network_and_restores_the_filler() -> None:
     model = _model()
     model.rc = replace(model.rc, edep_whiten_feed=True)
     ds = _head_batch(torch.tensor([0.3, 0.7]), torch.tensor([1, 2]))
-    y = model._edep_whiten(ds.f.full, ds)
-    _, mu, sig, _, _, _ = model.base_head_params(ds)
+    y = model._whiten_edep_with_prior(ds.f.full, ds)
+    _, mu, sig, _, _, _ = model.run_base_head(ds)
     enc = torch.nn.functional.normalize(torch.stack((mu.reshape(-1), torch.ones(2), torch.zeros(2)), -1), dim=-1)
     assert torch.allclose(y[:, 1, 1:4], enc, atol=1e-6)
     assert torch.allclose(y[:, 1, 4:7].norm(dim=-1), torch.ones(2), atol=1e-6)
-    back = model._edep_whiten(y, ds, inverse=True)
+    back = model._whiten_edep_with_prior(y, ds, inverse=True)
     assert torch.allclose(back[:, 1, :7], ds.f.full[:, 1, :7], atol=1e-5)
 
 
@@ -147,9 +153,9 @@ def test_global_whitening_is_one_map_for_every_event() -> None:
     model.rc = replace(model.rc, edep_whiten_global=(1.5, 0.5))
     edep = torch.tensor([0.4, 0.7, 0.9, 0.0])
     ds = _head_batch(edep, torch.tensor([1, 2, 1, 2]))
-    y = model._edep_whiten(ds.f.full, ds)[:, 1, 0]
+    y = model._whiten_edep_with_prior(ds.f.full, ds)[:, 1, 0]
     assert torch.allclose(y[:3], (torch.logit(edep[:3]) - 1.5) / 0.5, atol=1e-5) and y[3] < -4.5
-    back = model._edep_whiten(model._edep_whiten(ds.f.full, ds), ds, inverse=True)[:, 1, 0]
+    back = model._whiten_edep_with_prior(model._whiten_edep_with_prior(ds.f.full, ds), ds, inverse=True)[:, 1, 0]
     assert torch.allclose(back, edep, atol=1e-5)
 
 
@@ -166,7 +172,7 @@ def test_likelihood_refuses_the_whitened_token() -> None:
 def test_likelihood_refuses_a_frame_it_does_not_enter(frame) -> None:
     # the field is trained in the frame: evaluated outside it, the likelihood would be a silent wrong number
     ds = _head_batch(torch.full((4,), 0.5), torch.ones(4, dtype=torch.long))
-    with pytest.raises(NotImplementedError, match="frame"):
+    with pytest.raises(NotImplementedError, match=next(iter(frame))):
         LEGOLtng(_tiny_config(**frame)).log_likelihood(ds, log_p0=lambda x: x.sum())
 
 

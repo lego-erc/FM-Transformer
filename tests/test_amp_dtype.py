@@ -2,22 +2,20 @@
 
 ``run.precision`` is the autocast of training. ``scripts/train.py`` stamps it into the checkpoint as
 ``additional.precision``, and ``config.amp_dtype`` maps the stamp to the autocast dtype of a solve. A checkpoint
-without a stamp resolves to ``None`` and is solved in fp32. Solving a bf16-trained checkpoint under bf16 is 1.6x
-faster than in fp32 (2-step midpoint, N=16383: 0.1426 -> 0.0898 ms/event, MMD vs Geant4 0.0321 -> 0.0286).
+without a stamp resolves to ``None`` and is solved in fp32.
 
 ``odeint_conf["amp"]`` overrides the stamp: absent means "use the stamp", "32" or ``None`` forces fp32. The override
-exists because a solve under bf16 is as good however the checkpoint was trained (80 NFE, rho=3, N=16383: MMD of an
-fp32-trained checkpoint 0.0100 in fp32 / 0.0097 under bf16, of a bf16-trained one 0.0108 / 0.0111).
-``compat.fp32_attention`` keeps the attention of checkpoints from before x-transformers 2.25.5 (logits ``1000*cos``)
-in fp32; that is not tested here.
+exists because a solve under bf16 is faster, and as good however the checkpoint was trained.
+``compat.fp32_attention_if_needed`` keeps the attention of checkpoints from before x-transformers 2.25.5 (logits
+``1000*cos``) in fp32; that is not tested here.
 """
 
 from __future__ import annotations
 
 import torch
 
-from legofmt.main.modules import LEGOLtng
 from legofmt.config import amp_dtype, resolve_legoltng_config
+from legofmt.main.modules import LEGOLtng
 from test_helpers import _fake_batch, _tiny_config
 
 BF16_STAMP = {"precision": "bf16-mixed, medium"}

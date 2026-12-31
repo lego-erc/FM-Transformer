@@ -2,7 +2,7 @@
 
 Without it the tanh-normal theta has one parameter (kappa), so the moment loss can
 match the mean opening angle or its spread, never both. With it the head predicts
-an exponent as well, and ``_base_moment_loss`` matches the first two moments.
+an exponent as well, and ``moment_loss`` matches the first two moments.
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ import pytest
 import torch
 
 from legofmt.base.interface import build_base_head
-from legofmt.legacy.base_nn import LegacyBaseDist
 from legofmt.data.struct import DataStruct
+from legofmt.legacy.base_nn import moment_loss
 from legofmt.legacy.gen_base import sample_dirs
 from test_helpers import GEN_BASE, _base_rc
 
@@ -71,9 +71,19 @@ def test_head_width_and_defaults(ang_shape) -> None:
         assert math.isclose(float(head[-1].bias[4].exp()), 1.0, rel_tol=1e-6)
 
 
+def test_a_saved_head_with_more_outputs_is_refused() -> None:
+    """A head fitted with ``ang_shape`` does not go into a config without it. The other way round the config's head is
+    fresh: the saved one has no exponent."""
+    with_pow, without = (build_base_head(_base_rc(ang_shape=on), GEN_BASE).state_dict() for on in (True, False))
+    with pytest.raises(ValueError, match="has 5 outputs, the config's head 4"):
+        build_base_head(_base_rc(base_head=with_pow), GEN_BASE)
+    assert not build_base_head(_base_rc(base_head=without), GEN_BASE)[0].weight.requires_grad   # loaded and frozen
+    assert build_base_head(_base_rc(ang_shape=True, base_head=without), GEN_BASE)[0].weight.requires_grad
+
+
 def test_two_moments_are_matchable_only_with_the_extra_parameter() -> None:
     """Fits (kappa) and (kappa, pow) to a target that kappa alone cannot match,
-    by the two-moment objective ``_base_moment_loss`` uses."""
+    by the two-moment objective ``moment_loss`` uses."""
     torch.manual_seed(0)
     tgt = _theta(3.0, 0.45, seed=7)
     m1_t, m2_t = tgt.mean(), tgt.square().mean()
@@ -101,7 +111,7 @@ def test_two_moments_are_matchable_only_with_the_extra_parameter() -> None:
 
 
 def test_ang_weight_scales_only_the_angular_term() -> None:
-    class M(LegacyBaseDist):
+    class M:
         def __init__(self, w):
             self.rc = _base_rc(ang_weight=w)
             self.gen_base = GEN_BASE
@@ -115,8 +125,8 @@ def test_ang_weight_scales_only_the_angular_term() -> None:
     s = torch.rand(n, 1) + 0.5
     mu, sig = torch.zeros(n, 1), torch.ones(n, 1)
     kap = torch.full((n, 1), 8.0)
-    a = M(1.0)._base_moment_loss(ds, fwd, s, mu, sig, kap)
-    b = M(5.0)._base_moment_loss(ds, fwd, s, mu, sig, kap)
+    a = moment_loss(M(1.0), ds, fwd, s, mu, sig, kap)
+    b = moment_loss(M(5.0), ds, fwd, s, mu, sig, kap)
     assert b > a
 
 

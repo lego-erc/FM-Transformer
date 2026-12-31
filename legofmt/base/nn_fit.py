@@ -1,10 +1,26 @@
-"""How the base head is fitted: its loss (``head_nll``), how that scores one datum under each distribution
-(``energy_logp``, ``angles_logp``, ``edep_logp``), and the optimisation that minimises it (``fit_head``).
+"""The base head's loss, and its fit: once, by likelihood, before the flow trains; from then on the head is frozen.
 
-The densities themselves are ``base_dists.py``. What a fit adds to them is here, with every number it uses: data
-held inside each density's open domain, float64, a uniform outlier component, and angles too small to resolve
-scored as a censored mass.
+```
+L        = L_energy + L_angles + L_edep                 one mean negative log-likelihood per distribution (``head_nll``)
+
+L_energy = -mean log p_mix(u)                           over the outgoing slots with u > 0
+L_angles = -mean (log p_mix(w_mom) + log p_mix(w_pos))  over the outgoing slots,   w = theta / pi
+L_edep   = -mean log p(x),   x = logit(E / e_dep_max)   over the events with a deposit
+
+p_mix(u) = (1 - eps) p(u) + eps                         p mixed with a uniform outlier; p_mix(w) alike
+p_mix(w) = (1 - eps) P(W < W0) + eps W0                 at w < W0, an angle that the float32 cosine blurs
+```
+
+``p`` are the densities of ``base_dists.py``, their parameters the head's prediction for the event. What a fit adds to
+them is here, with every number it uses: the outlier, the censored angles, float64 for ``u`` and ``w``, and data held
+inside each density's open domain.
+
+``pretrain_base`` is the fit: it needs a ``Flow`` and batches alone. ``pretrain_base_if_needed`` runs it once in a
+training run: it takes the ``LEGOLtng`` (``main/modules.py``) and reads its ``trainer``, its training events
+``_train_ds`` and their loader ``_make_loader``.
 """
+
+from itertools import chain, islice, repeat
 
 import torch
 import torch.nn.functional as F
@@ -13,141 +29,229 @@ from torch import Tensor, nn
 from legofmt.base.base_dists import Angles, BaseParams, Edep, Energy
 from legofmt.base.nn import ieee_fp32
 from legofmt.data.struct import DataStruct
-from legofmt.numerics import safe_acos
+from legofmt.legacy.base_nn import pretrain_moment_head
+from legofmt.numerics import masked_mean, safe_acos
 
-# Weight of a uniform outlier component in the energy and angle densities; without it far-tail data dominates a fit.
-_OUTLIER = 1e-3
-# Smallest w that float32 directions resolve; a smaller angle is scored as the censored mass P(w < _W0).
-_W0 = 3e-4
+_OUTLIER = 1e-3   # eps; without the outlier far-tail data dominates a fit
+_W0      = 3e-4   # W0
 # Where data is held, inside each density's open domain: u, w, and E / e_dep_max.
 _U_RANGE = (1e-6, 1 - 1e-12)
 _W_RANGE = (_W0, 1 - 1e-7)
 _E_RANGE = (1e-4, 1 - 1e-4)
 
 
-def head_nll(ds_t: DataStruct, fwd: Tensor, p: BaseParams, e_dep_max: float) -> Tensor:
-    """Computes the head's loss: the mean NLL of the forward events' data under their prior.
+# ---- the loss --------------------------------------------------------------------------------------------------------
 
-    Energy is scored on the outgoing slots with ``u > 0``: the point mass at ``u = 0`` (an outgoing particle at or
-    above the incoming energy) is left to the flow. Both angles (momentum and position, each to the incoming
-    particle's) are scored on every outgoing slot, E_dep on the events with a deposit.
+def head_nll(ds_t: DataStruct, prior: BaseParams, e_dep_max: float) -> Tensor:
+    """Computes the head's loss: the mean NLL of the events' data under their prior.
+
+    ``w_mom`` and ``w_pos`` are the angles between an outgoing particle's momentum or position and the incoming one's.
+    The point mass at ``u = 0`` (an outgoing particle at its energy's cap or above) is left to the flow.
+
+    Used for fitting the prior to the events of the dataset (``pretrain_base``).
 
     Args:
         ds_t:      the batch.
-        fwd:       (B,) bool, the forward events.
-        p:         the prior per outgoing slot (``BaseDist._slot_prior``).
+        prior:     the prior's parameters per outgoing slot (``BaseDist._prior_per_slot``).
         e_dep_max: the deposit's cap, the unit of ``E / e_dep_max``.
 
     Returns:
-        (3,) float64: the mean NLL of energy, angles and E_dep, each over the slots or events it is scored on.
+        (3,) float64: ``L_energy``, ``L_angles``, ``L_edep``.
     """
-    f         = ds_t.f
-    slot      = ds_t.am.out_p & fwd.unsqueeze(-1)   # the outgoing particles of forward events
-    continuum = slot & (f.out_energy > 0)
-    deposit   = fwd & (f.edep > 0)
-    lp_en     = energy_logp(p.energy, f.out_energy)
-    lp_ang    = (angles_logp(p.angles, angle_w(f.out_mom, f.in_mom))
-                 + angles_logp(p.angles, angle_w(f.out_pos, f.in_pos)))
-    lp_edep   = edep_logp(p.edep, f.edep, e_dep_max)
-    sums      = torch.stack(((lp_en * continuum).sum(), (lp_ang * slot).sum(), (lp_edep * deposit).sum().double()))
-    counts    = torch.stack((continuum.sum(), slot.sum(), deposit.sum())).double().clamp(min=1)
-    return -sums / counts
+    f     = ds_t.f
+    w_mom = angle_over_pi(f.out_mom, f.in_mom)
+    w_pos = angle_over_pi(f.out_pos, f.in_pos)
+
+    log_p_energy = energy_logp(prior.energy, f.out_energy)
+    log_p_angles = angles_logp(prior.angles, w_mom) + angles_logp(prior.angles, w_pos)
+    log_p_edep   = edep_logp(prior.edep, f.edep, e_dep_max)
+
+    is_particle = ds_t.am.out_p
+    below_cap   = is_particle & (f.out_energy > 0)
+    has_deposit = f.edep > 0
+    return -torch.stack((masked_mean(log_p_energy, below_cap),
+                         masked_mean(log_p_angles, is_particle),
+                         masked_mean(log_p_edep, has_deposit)))
 
 
 def energy_logp(dist: Energy, u: Tensor, eps: float = _OUTLIER) -> Tensor:
-    """Returns ``log p(u)`` as a fit scores it: mixed with a uniform outlier of weight ``eps``.
+    """Returns ``log p_mix(u)``, the log density as the fit scores it: ``dist`` mixed with the uniform outlier.
 
-    ``u`` is held inside ``_U_RANGE``.
+    Part of ``head_nll``: the negative mean of these is ``L_energy``.
     """
     u = u.double().clamp(*_U_RANGE)
     return _with_outlier(_float64(dist).log_density(u), eps)
 
 
 def angles_logp(dist: Angles, w: Tensor, eps: float = _OUTLIER) -> Tensor:
-    """Returns ``log p(w)`` as a fit scores it: mixed with a uniform outlier of weight ``eps``, censored below ``_W0``.
+    """Returns ``log p_mix(w)``, the log density as the fit scores it: with the outlier, and censored below ``W0``.
 
-    For ``w < _W0`` the censored mass ``P(w < _W0)`` takes the density's place: float32 directions round such an
-    angle to 0, where the density diverges for ``pw > 1``, so exact zeros would reward ever larger ``pw``. Any other
-    ``w`` is held inside ``_W_RANGE``.
+    Below ``W0`` the probability of [0, W0) takes the density's place: the float32 cosine of ``angle_over_pi`` blurs
+    such an angle and rounds most below ~1e-4 to 0, where the density diverges for ``pw > 1``, so exact zeros would
+    reward ever larger ``pw``.
+
+    Part of ``head_nll``, for the momenta and for the positions: the negative mean of their sum is ``L_angles``.
     """
-    w, dist   = w.double(), _float64(dist)
-    log_p     = _with_outlier(dist.log_density(w.clamp(*_W_RANGE)), eps)
-    mass0     = dist.cdf(w.new_tensor(_W0))
-    log_mass0 = torch.log((1 - eps) * mass0 + eps * _W0)   # the outlier's share of [0, _W0) is eps _W0
-    return torch.where(w < _W0, log_mass0, log_p)
+    w, dist        = w.double(), _float64(dist)
+    log_density    = _with_outlier(dist.log_density(w.clamp(*_W_RANGE)), eps)
+    p_below_W0     = dist.cdf(w.new_tensor(_W0))
+    p_mix_below_W0 = (1 - eps) * p_below_W0 + eps * _W0   # the outlier is uniform: eps W0 of it is there
+    return torch.where(w < _W0, torch.log(p_mix_below_W0), log_density)
 
 
 def edep_logp(dist: Edep, edep: Tensor, e_dep_max: float) -> Tensor:
-    """Returns ``log p(x)`` of a deposit ``edep`` as a fit scores it, ``x = logit(edep / e_dep_max)``.
+    """Returns ``log p(x)`` of the deposits ``edep``, ``x = logit(edep / e_dep_max)``.
 
-    ``edep / e_dep_max`` is held inside ``_E_RANGE``.
+    Part of ``head_nll``: the negative mean of these is ``L_edep``.
     """
     frac = (edep.float() / e_dep_max).clamp(*_E_RANGE)
     return dist.log_density(torch.logit(frac))
 
 
-def angle_w(dirs: Tensor, axis: Tensor) -> Tensor:
-    """Computes ``w = theta / pi`` (B, n) of unit directions ``dirs`` (B, n, 3) about each event's ``axis`` (B, 3)."""
+def angle_over_pi(dirs: Tensor, axis: Tensor) -> Tensor:
+    """Computes ``w = theta / pi`` (B, n) of unit directions ``dirs`` (B, n, 3) about each event's ``axis`` (B, 3).
+
+    Used for fitting the prior to the directions and exit points in the data (``head_nll``).
+    """
     axis = F.normalize(axis, dim=-1).unsqueeze(1)
     return safe_acos((dirs * axis).sum(-1)) / torch.pi
 
 
 def _with_outlier(log_p: Tensor, eps: float) -> Tensor:
-    """Mixes the density ``p`` on (0, 1) with a uniform one: returns ``log((1 - eps) p + eps)``."""
+    """Mixes the density ``p`` on (0, 1) with a uniform one: returns ``log((1 - eps) p + eps)``.
+
+    Keeps a few extreme particles from dominating the fit. Shared by ``energy_logp`` and ``angles_logp``.
+    """
     eps = log_p.new_tensor(eps)
     return torch.logaddexp(log_p + torch.log1p(-eps), torch.log(eps))
 
 
-def _float64(dist):
-    """Casts a distribution's parameters to float64."""
-    return type(dist)(*(v.double() for v in dist))
+# ---- the fit ---------------------------------------------------------------------------------------------------------
+
+def pretrain_base_if_needed(lego) -> None:
+    """Runs the head's fit once in a training run: on one GPU, its weights then copied to the others and frozen.
+
+    A wrapper around ``pretrain_base``, which fits the head to the batches it is given. Rank 0 standardises the head's
+    ``cont`` inputs on the training events, fits the head on its device (``_standardise_and_fit``; the data
+    stays on the CPU and is moved per batch) and broadcasts the weights; every rank ends with the head frozen. Nothing
+    happens without a trainer, with ``base_pretrain_batches: 0``, or for a head that is frozen already (loaded from the
+    config, or a resumed run). A legacy moment head is fitted the same way, on inputs that are not standardised.
+
+    Used for giving every GPU of a run the same prior before its flow trains (``LEGOLtng.setup``).
+    """
+    if not hasattr(lego, "base_head"): return   # legacy: a config without a head
+    head   = lego.base_head
+    n      = lego.rc.base_pretrain_batches
+    frozen = not next(head.parameters()).requires_grad
+    if frozen or not n or lego._trainer is None:
+        return
+    strategy = lego.trainer.strategy
+    if lego.trainer.is_global_zero:
+        _standardise_and_fit(lego, n, strategy.root_device)
+    weights = strategy.broadcast({k: v.cpu() for k, v in head.state_dict().items()}, src=0)
+    head.load_state_dict(weights)
+    head.requires_grad_(False)
 
 
-def fit_head(head: nn.Module, nll_of, batches, steps: int, lr: float | None = None) -> float:
-    """Fits ``head`` on ``batches`` and freezes it.
+def _standardise_and_fit(lego, n: int, dev) -> None:
+    """Fits the head on ``n`` batches on ``dev``, its ``cont`` inputs standardised on the training events.
 
-    Adam with the gradient norm clipped at 1, in IEEE fp32. At step ``k`` the learning rate is
+    The part of ``pretrain_base_if_needed`` that only rank 0 runs; the fit itself is ``pretrain_base``.
+    """
+    head = lego.base_head.to(dev)
+    if lego.rc.base_head_lik:   # else legacy: a moment head takes its inputs as they are
+        cont   = _cont_of_events(lego, dev)
+        std    = cont.std(0)
+        varies = std > 1e-6
+        head.mean.copy_(cont.mean(0))
+        head.std.copy_(torch.where(varies, std, torch.inf))   # inf: a constant input is dropped
 
-    ```
-    lr_k = lr * min(1, (k + 1) / warm) * (0.01 + 0.99 * (1 + cos(pi k / steps)) / 2),    warm = max(1, steps // 50)
-    ```
+    final = pretrain_base(lego, _reshuffled_batches(lego, n, dev), steps=n)
+    head.cpu()
+    print(f"base_head: pretrained on {n} batches (final loss {final:.4f}), frozen")
 
-    a linear warmup times a cosine from ``lr`` down to ``lr / 100``.
+
+def pretrain_base(flow, batches, steps: int) -> float:
+    """Fits the head of ``flow`` on ``batches``, one step of Adam each, then freezes it.
+
+    The loss is ``L``, the gradient norm is clipped at 1. The head and its backward run in IEEE fp32, the densities of
+    ``u`` and ``w`` in float64.
+
+    Used for a prior that fits the data and does not change while the flow trains (``_standardise_and_fit``).
 
     Args:
-        head:    the network to fit.
-        nll_of:  ``nll_of(batch)`` is the batch's loss, or None to skip the batch.
-        batches: the training batches, one step each.
-        steps:   the schedule's length.
-        lr:      the peak learning rate; None: 3e-3.
+        flow:    the ``Flow`` whose ``base_head`` is fitted.
+        batches: the training batches (``DataStruct``).
+        steps:   the length of the learning rate's schedule (``_lr_factor``).
 
     Returns:
-        The last scored batch's loss; NaN if no batch was scored.
+        The last batch's loss; NaN if there was none.
 
     Raises:
         RuntimeError: a non-finite loss.
     """
-    opt  = torch.optim.Adam(head.parameters(), lr=3e-3 if lr is None else lr)
-    warm = max(1, steps // 50)
-
-    def lr_factor(step: int) -> float:
-        cosine = torch.cos(torch.tensor(torch.pi * min(step, steps) / steps)).item()
-        return min(1.0, (step + 1) / warm) * (0.01 + 0.99 * 0.5 * (1 + cosine))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor)
-    final = float("nan")
+    if not flow.rc.base_head_lik: return pretrain_moment_head(flow, batches, steps)   # legacy
+    head  = flow.base_head
+    opt   = torch.optim.Adam(head.parameters(), lr=3e-3)   # the peak
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda k: _lr_factor(k, steps))
+    loss  = torch.tensor(torch.nan)
     with ieee_fp32():   # for the backward: the head's forward already pins fp32 itself
-        for batch in batches:
-            loss = nll_of(batch)
-            if loss is None:
-                continue
-            if not torch.isfinite(loss):  # never freeze a NaN prior into the flow
+        for ds_t in batches:
+            ds_t  = flow.frame.zoomed(ds_t)   # the zooms alone: the canonical frame changes no energy and no angle
+            prior = flow._prior_per_slot(ds_t)
+            loss  = head_nll(ds_t, prior, flow.gen_base.e_dep_max).sum().float()
+            if not torch.isfinite(loss):   # never freeze a NaN prior into the flow
                 raise RuntimeError(f"base_head_lik pretraining: non-finite loss {loss.item()}.")
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(head.parameters(), 1.0)
             opt.step()
             sched.step()
-            final = loss.item()
     head.requires_grad_(False)
-    return final
+    return loss.item()
+
+
+def _lr_factor(k: int, steps: int) -> float:
+    """Returns ``pretrain_base``'s learning-rate factor at step ``k``: a linear warmup times a cosine from 1 to 0.01."""
+    warmup = min(1.0, (k + 1) / max(1, steps // 50))
+    angle  = torch.tensor(torch.pi * min(k, steps) / steps)
+    cosine = (1 + torch.cos(angle).item()) / 2   # from 1 down to 0
+    return warmup * (0.01 + 0.99 * cosine)
+
+
+# ---- plumbing --------------------------------------------------------------------------------------------------------
+
+def _float64(dist):
+    """Casts a distribution's parameters to float64.
+
+    Keeps the fit accurate at extreme energies and angles. Shared by ``energy_logp`` and ``angles_logp``.
+    """
+    return type(dist)(*(v.double() for v in dist))
+
+
+def _cont_of_events(lego, dev) -> Tensor:
+    """Returns the head's ``cont`` inputs (n, 3) of every training event, one unshuffled pass on ``dev``.
+
+    ``cont`` reads only an event's prefix and incoming token, so the events come without their outgoing tokens: with
+    them, padded to the longest event, 2**17 events can take more than 10 GB.
+
+    The first step of ``_standardise_and_fit``.
+    """
+    events = lego._train_ds.cut_after_incoming
+    size   = 2**17
+    cont   = []
+    with torch.no_grad():
+        for start in range(0, len(events), size):
+            batch = events[start:start + size].to(dev)
+            cont.append(lego._head_cont(batch.f))
+    return torch.cat(cont)
+
+
+def _reshuffled_batches(lego, n: int, dev):
+    """Yields ``n`` training batches on ``dev``, one reshuffled epoch after another.
+
+    Part of ``_standardise_and_fit``.
+    """
+    loader = lego._make_loader(lego._train_ds, shuffle=True, bs=lego.rc.base_pretrain_bs)
+    epochs = chain.from_iterable(repeat(loader))
+    return (b.to(dev) for b in islice(epochs, n))

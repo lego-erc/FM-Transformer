@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import DataStruct, _F, _M
 from legofmt.geometry.geom_trafos import GeomTrafos
-from legofmt.geometry.material import x0_gcm2
+from legofmt.geometry.material import radiation_length_gcm2
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.geometry.symmetry_projections import CubeSymmetry, CuboidSymmetry
 from legofmt.legacy.dataset import PaddedData
@@ -335,7 +335,7 @@ def test_base_head_reads_a_cuboids_edges(edges, chord) -> None:
     """Incoming along +x through the centre of the -x face: the chord is the x edge over the longest one, and the
     edge in ``t = Size * Density / X0`` is the longest one."""
     got, log_t = _head_chord_log_t(TOKENS, Density=3.0, Z=18.0, A=39.95, Size=edges)
-    want = torch.log(max(edges) * 3.0 / x0_gcm2(torch.tensor(18.0), torch.tensor(39.95)))
+    want = torch.log(max(edges) * 3.0 / radiation_length_gcm2(torch.tensor(18.0), torch.tensor(39.95)))
     assert torch.allclose(got, torch.full((2,), chord), atol=1e-6)
     assert torch.allclose(log_t, want.expand(2), atol=1e-5)
 

@@ -1,25 +1,22 @@
 """``base_conf.base_head_nout``: the outgoing set as an input of the base head (the legacy moment head).
 
-E_dep is bimodal in the outgoing multiplicity. Measured on ``rp_had_060926``
-(argon, rho ~ 10, size 100 mm, proton T > 950 MeV, chord ~ 1.0, n = 262): the
-``n_out == 1`` pass-through branch is 46% of the events and has a relative
-width ``(q90-q10)/median`` of 0.121, against 1.816 for the mixture. One
-logit-normal cannot hold both: a head that does not see the multiplicity fits a
-prior as wide as the mixture, and the flow, which narrows the prior only ~5x,
-keeps the excess width.
+E_dep is bimodal in the outgoing multiplicity: a fast proton that crosses 100 mm of argon as the only outgoing
+particle (about half of the events) deposits a tenth of the spread of the whole mixture. One logit-normal cannot hold
+both: a head that does not see the multiplicity fits a prior as wide as the mixture, and the flow, which narrows the
+prior only ~5x, keeps the excess width.
 
-The multiplicity and the composition per pdgid are fixed before the flow runs
-(``gen_batch`` sizes the slots from the multiplicity model's counts), so the
-sampler has this input at generation too: it does not leak the target.
+The multiplicity and the composition per pdgid are fixed before the flow runs (``gen_batch`` sizes the slots from the
+multiplicity model's counts), so the sampler has this input at generation too: it does not leak the target.
 """
 
 from __future__ import annotations
 
 import torch
 
-from test_helpers import _head_batch as _batch, _head_config as _config
+from legofmt.base.nn_fit import pretrain_base
 from legofmt.data.struct import DataStruct
 from legofmt.main.modules import LEGOLtng
+from test_helpers import _head_batch as _batch, _head_config as _config
 
 MU1, SIG1 = -2.5, 0.15   # n_out == 1: the sharp pass-through spike
 MU2, SIG2 = -0.5, 0.80   # n_out == 2: the broad inelastic continuum
@@ -73,9 +70,9 @@ def test_nout_conditioning_separates_the_bimodal_edep() -> None:
     got = {}
     for flag in (False, True):
         model = LEGOLtng(_config(flag))
-        model.pretrain_base(_mixed(512, s) for s in range(300))
+        pretrain_base(model, (_mixed(512, s) for s in range(300)), steps=300)
         probe = torch.tensor([1, 2])
-        _, mu, sig, _, _, _ = model.base_head_params(_batch(torch.full((2,), 0.1), probe))
+        _, mu, sig, _, _, _ = model.run_base_head(_batch(torch.full((2,), 0.1), probe))
         got[flag] = (mu.flatten().tolist(), sig.flatten().tolist())
 
     (mu1_off, mu2_off), _ = got[False]
@@ -93,8 +90,8 @@ def test_only_edep_sees_the_outgoing_set() -> None:
     """``sm_scale`` and ``kappa`` must not depend on ``n_out``: when they did, the outgoing
     priors differed 8x between the branches and the direction losses doubled."""
     model = LEGOLtng(_config(True))
-    model.pretrain_base(_mixed(512, s) for s in range(150))
-    s, mu, sig, kap, _, _ = model.base_head_params(_batch(torch.full((2,), 0.1), torch.tensor([1, 2])))
+    pretrain_base(model, (_mixed(512, s) for s in range(150)), steps=150)
+    s, mu, sig, kap, _, _ = model.run_base_head(_batch(torch.full((2,), 0.1), torch.tensor([1, 2])))
     assert abs(float(mu[0] - mu[1])) > 0.5, "E_dep prior should separate the branches"
     assert torch.allclose(s[0], s[1]) and torch.allclose(kap[0], kap[1]), (
         "sm_scale / kappa leaked n_out")

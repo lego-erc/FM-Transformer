@@ -1,40 +1,41 @@
-"""Base-distribution paths superseded by ``base_conf.base_head_lik`` (:mod:`legofmt.base.interface`), kept so older
+"""Base-distribution paths superseded by ``base_conf.base_head_lik`` (``base/interface.py``), kept so older
 configs and checkpoints still run unchanged: the moment-matched MLP head and no learned head at all; and a
 ``base_head_lik`` head saved with one-hot species (``OneHotBaseHead``), from before the head embedded them.
 
 ``interface.build_base_head`` reaches ``build_legacy_base_head`` for every config without ``base_head_lik``, and
-``OneHotBaseHead`` for a saved one-hot head. ``LegacyBaseDist`` precedes ``BaseDist`` in ``LEGOLtng``'s bases; on a
-``base_head_lik`` model each override defers to ``BaseDist``.
+``OneHotBaseHead`` for a saved one-hot head. The functions of the moment head take the ``Flow``; ``BaseDist`` and
+``base/nn_fit.py`` reach each of them in one line (``if not rc.base_head_lik``).
 """
 
-from dataclasses import replace
-from itertools import chain, repeat
+from dataclasses import replace   # temporary, as ot_couple: for the last lines of this file
 
 import torch
 from torch import Tensor, nn
 
 from legofmt.base.nn import BaseHead
+from legofmt.base.ot_coupling import ot_couple
 from legofmt.data.struct import DataStruct
 
 
 class OneHotBaseHead(BaseHead):
-    """The base head with one-hot species, as saved before the head embedded them: ``BaseHead.forward`` on these
-    layers, with a fixed ``emb``.
+    """The base head with one-hot species, as saved before the head embedded them.
+
+    It runs ``BaseHead.forward`` on these layers, with a fixed ``emb``.
 
     ```
-    emb      = the identity (n_cls, n_cls)    e_s = s,   o = [n, m]: every species its own channel
+    emb      = the identity (n_cls, n_cls)    incoming = the one-hot, outgoing = [n, counts]: a channel per species
     be, ba   = 0                              the offsets are the biases of re and ra
     ```
 
-    k0 grows with the square of the number of species (42M parameters at problem 4's 405), which is why the
-    production head embeds them. Such a head is only loaded, and frozen (``interface.build_base_head``): it takes
-    no start values, and its layers are built as they were, so a seed gives the same noise after it.
+    k0 grows with the square of the number of species (42M parameters for 405 species), which is why the production head
+    embeds them. Such a head is only loaded, and frozen (``interface.build_base_head``): it takes no start values, and
+    its layers are built as they were, so a seed gives the same noise after it.
     """
 
     def __init__(self, n_cls: int, hidden, *_):
         nn.Module.__init__(self)
         trunk, group = hidden
-        n_in = 3 + 1 + n_cls   # cont + out_set
+        n_in = 3 + 1 + n_cls   # cont + outgoing
         self.l0 = nn.Linear(n_in + n_cls, trunk)
         self.k0 = nn.Linear(n_cls * n_in, trunk, bias=False)
         nn.init.uniform_(self.k0.weight, -n_in**-0.5, n_in**-0.5)
@@ -46,18 +47,18 @@ class OneHotBaseHead(BaseHead):
         self.register_buffer("std", torch.ones(3))
 
 
-def _lik(rc) -> bool:
-    return (rc.config.get("base_conf") or {}).get("base_head_lik", False)
-
-
 def build_legacy_base_head(rc, gen_base) -> nn.Module | None:
-    """Constructs the moment head, or returns None for a config that gets no head.
+    """Constructs the moment head, and checks that a config with ``edep_whiten`` gets one, as it needs the head's prior.
 
-    A config gets a head when ``scale_dist`` is ``sm_norm``, ``cond_scalars`` hold Z, A and Size, and it has a saved
-    ``base_conf.base_head`` or ``base_pretrain_batches > 0``. A saved head whose layers match the config's is loaded
-    and frozen; otherwise the head is fresh, for ``pretrain_base`` to fit. ``LEGOLtng.__init__`` assigns a head as
-    ``base_head`` and leaves the attribute unset for None: ``_set_prior`` and ``_pretrain_base_if_needed`` test for
-    it with ``hasattr``.
+    A wrapper around ``_moment_head``, which constructs the head, or returns None for a config that gets none.
+
+    A config gets a head when ``scale_dist`` is ``sm_norm``, ``cond_scalars`` hold Size and X0 (or Z and A), and it
+    has a saved ``base_conf.base_head`` or ``base_pretrain_batches > 0``. A saved head whose layers match the config's
+    is loaded and frozen; otherwise the head is fresh, for ``pretrain_moment_head`` to fit. ``Flow.__init__`` assigns
+    a head as ``base_head`` and leaves the attribute unset for None: ``set_moment_prior`` and
+    ``pretrain_base_if_needed`` test for it with ``hasattr``.
+
+    Used for running old flows, whose prior comes from another network than today's (``build_base_head``).
 
     Args:
         rc:       the resolved config.
@@ -67,8 +68,9 @@ def build_legacy_base_head(rc, gen_base) -> nn.Module | None:
         The head (an ``nn.Sequential``), or None.
 
     Raises:
-        ValueError: ``model_conf.edep_whiten`` without a head, a ``base_head_lik`` head in ``base_conf.base_head``, or
-            a saved head without the Z, A and Size conditioning scalars.
+        ValueError: ``model_conf.edep_whiten`` without a head, a ``base_head_lik`` head in ``base_conf.base_head``, a
+            saved head with more outputs than the config's, or one without the conditioning scalars Size and X0 (or Z
+            and A).
     """
     head = _moment_head(rc, gen_base)
     if head is None and rc.edep_whiten:
@@ -78,13 +80,13 @@ def build_legacy_base_head(rc, gen_base) -> nn.Module | None:
 
 
 def _moment_head(rc, gen_base) -> nn.Module | None:
-    bc = rc.config.get("base_conf") or {}
+    """Constructs the moment head; None for a config that gets no head. Part of ``build_legacy_base_head``."""
+    bc = rc.base_conf
     hs = bc.get("base_head")
     if hs is not None and "k0.weight" in hs:
         raise ValueError("base_conf.base_head holds a base_head_lik head; set base_conf.base_head_lik: true.")
-    # The head's inputs (BaseDist._head_inputs) need Size and X0, or Z and A. Without them a saved head is an error
-    # (it would vanish silently);
-    # the base_pretrain_batches default alone gives no head.
+    # The head's inputs (BaseDist._head_inputs) need Size and X0, or Z and A. Without them a saved head is an error, as
+    # it would vanish silently; the base_pretrain_batches default alone gives no head.
     asked = hs is not None
     if not ((asked or rc.base_pretrain_batches > 0) and gen_base.scale_dist == "sm_norm"):
         return None
@@ -102,7 +104,6 @@ def _moment_head(rc, gen_base) -> nn.Module | None:
     dims = [n_in, *bc.get("base_head_hidden", [16])]  # hidden widths; the default 16 under-fits E_dep's prior
     head = nn.Sequential(*(m for a, b in zip(dims, dims[1:]) for m in (nn.Linear(a, b), nn.Mish())),
                          nn.Linear(dims[-1], n_out))
-    last = f"{len(head) - 1}.weight"
     with torch.no_grad():
         head[-1].weight.zero_()
         head[-1].bias.copy_(torch.tensor(
@@ -112,230 +113,210 @@ def _moment_head(rc, gen_base) -> nn.Module | None:
             return head  # nothing saved, or a head of another depth: a fresh one, at the sampler's constants
         if any(hs[k].shape != v.shape for k, v in head[:-1].state_dict().items()):
             return head   # base_head_nout / base_head_hidden changed since it was saved: a fresh head
-        if hs[last].shape[0] < head[-1].weight.shape[0]:
+        n_saved = len(hs[f"{len(head) - 1}.bias"])   # the saved head's outputs
+        if n_saved < n_out:
             return head   # ang_shape / ang_species switched on since: fresh, not the saved one frozen at ang_pow = 1
-        if hs[last].shape == head[-1].weight.shape:
-            head.load_state_dict(hs)
-        else:
-            load_legacy_base_head(head, hs)
+        if n_saved > n_out:
+            raise ValueError(f"base_conf.base_head has {n_saved} outputs, the config's head {n_out}: set base_conf."
+                             "ang_shape and ang_species as in the run that fitted it.")
+        head.load_state_dict(hs)
         head.requires_grad_(False)  # already fitted; the flow never trains the head
     return head
 
 
-class LegacyBaseDist:
-    """``BaseDist`` methods for the moment head and for a model without a head.
+def run_moment_head(flow, ds_t: DataStruct):
+    """Builds the moment head's input from the events of ``ds_t`` and runs it: returns every event's prior.
 
-    On a ``base_head_lik`` model each method defers to ``BaseDist``.
+    The head reads ``[E, species one-hot, chord, log thickness]`` of the incoming particle and the cuboid
+    (``BaseDist._head_inputs``). Under ``base_head_nout`` it also reads the outgoing set, which then conditions E_dep's
+    ``(mu, sig)`` only; with ``ang_nout``, ``kappa`` and ``ang_pow`` too.
+
+    Used for getting the prior of a flow whose config asks for this older head (``BaseDist.run_base_head``).
+
+    Returns:
+        ``(sm_scale, edep_mu, edep_sig, kappa, ang_pow, None)`` in the order of ``BaseParams``: ``sm_scale``
+        (B, 1), E_dep's ``mu`` and ``sig`` (B,), ``kappa`` and ``ang_pow`` (B, 1), under ``ang_species``
+        (B, n_cls). ``ang_pow`` is None without ``ang_shape``; the last entry is ``sm_pow``, which this head
+        does not predict.
     """
+    bc      = flow.rc.base_conf
+    n_cls   = len(flow.pdgids_template) + 1
+    cont, species, extra = flow._head_inputs(ds_t)
+    x       = torch.cat((cont[:, :1], species, cont[:, 1:]), dim=-1)   # [E, species one-hot, chord, log thickness]
+    if bc.get("base_head_nout", False):
+        # E_dep (ang_nout: the angles too) from the pass with the outgoing set; the rest from the one with it zeroed
+        both    = torch.cat((torch.cat((x, extra), -1), torch.cat((x, torch.zeros_like(extra)), -1)))
+        with torch.autocast(x.device.type, enabled=False):  # fp32 as at inference and in pretraining
+            out_e, out = flow.base_head(both).chunk(2)  # one forward for both passes
+        ang     = out_e if bc.get("ang_nout", False) else out
+        out     = torch.cat((out[..., :1], out_e[..., 1:3], ang[..., 3:]), dim=-1)
+    else:
+        with torch.autocast(x.device.type, enabled=False):
+            out = flow.base_head(x)
+    n_ang   = n_cls if bc.get("ang_species", False) else 1
+    return (out[..., 0:1].exp(), out[..., 1], out[..., 2].exp(),
+            out[..., 3:3 + n_ang].exp().clamp_min(1e-3),  # kappa: a divisor in the sampler
+            out[..., 3 + n_ang:].exp().clamp(0.1, 10.0) if out.shape[-1] > 3 + n_ang else None, None)
 
-    def base_head_params(self, ds_t: DataStruct):
-        """Evaluates the moment head on the events of ``ds_t``.
 
-        The head reads ``[E, species one-hot, chord, log t]`` of the incoming particle and the block
-        (``BaseDist._head_inputs``). Under ``base_head_nout`` it also reads the outgoing set, which then conditions
-        E_dep's ``(mu, sig)`` only; with ``ang_nout``, ``kappa`` and ``ang_pow`` too.
+def set_moment_prior(flow, ds_t) -> None:
+    """Sets the sampler's parameters to this batch's prior from the moment head; without a head it sets nothing.
 
-        Returns:
-            ``(sm_scale, edep_mu, edep_sig, kappa, ang_pow, None)`` in the order of ``BaseParams``: ``sm_scale``
-            (B, 1), E_dep's ``mu`` and ``sig`` (B,), ``kappa`` and ``ang_pow`` (B, 1), under ``ang_species``
-            (B, n_cls). ``ang_pow`` is None without ``ang_shape``; the last entry is ``sm_pow``, which this head
-            does not predict.
-        """
-        if _lik(self.rc):
-            return super().base_head_params(ds_t)
-        bc      = self.rc.config.get("base_conf") or {}
-        n_cls   = len(self.pdgids_template) + 1
-        cont, species, extra = self._head_inputs(ds_t)
-        x       = torch.cat((cont[:, :1], species, cont[:, 1:]), dim=-1)   # [E, species one-hot, chord, log t]
-        if bc.get("base_head_nout", False):
-            # Only E_dep's (mu, sig) see the outgoing set. sm_scale and kappa come from a second pass with the
-            # outgoing set zeroed, so they are fitted to the marginal over it, as without base_head_nout
-            # (ang_nout: kappa and ang_pow see it too). Conditioned on it, kappa moved 5.6..44.7 between outgoing
-            # sets and the direction losses doubled; conditioning E_dep alone kept the gain.
-            both    = torch.cat((torch.cat((x, extra), -1), torch.cat((x, torch.zeros_like(extra)), -1)))
-            with torch.autocast(x.device.type, enabled=False):  # fp32 as at inference and in pretraining
-                out_e, out = self.base_head(both).chunk(2)  # one forward for both passes
-            ang     = out_e if bc.get("ang_nout", False) else out
-            out     = torch.cat((out[..., :1], out_e[..., 1:3], ang[..., 3:]), dim=-1)
-        else:
-            with torch.autocast(x.device.type, enabled=False):
-                out = self.base_head(x)
-        n_ang   = n_cls if bc.get("ang_species", False) else 1
-        return (out[..., 0:1].exp(), out[..., 1], out[..., 2].exp(),
-                out[..., 3:3 + n_ang].exp().clamp_min(1e-3),  # kappa: a divisor in the sampler
-                out[..., 3 + n_ang:].exp().clamp(0.1, 10.0) if out.shape[-1] > 3 + n_ang else None, None)
+    ``kappa`` and ``ang_pow`` are one per event, under ``ang_species`` one per outgoing slot. While the head is
+    being fitted (trainable, the field in training mode), the batch's moment loss is left in ``_base_head_loss``
+    for ``pretrain_moment_head``, and the sampler gets detached values.
 
-    def _base_moment_loss(self, ds_t, fwd, s, mu, sig, kap, pw=None) -> Tensor:
-        """Returns the moment head's loss on a batch: the prior's moments matched to the forward events' data.
+    Used for sampling every event of an old flow from its own prior, not all from one (``BaseDist._set_prior``).
+    """
+    if not hasattr(flow, "base_head"):
+        return
+    flow._base_head_loss = None
+    fwd   = ds_t.m.is_forward
+    learn = flow.model.training and next(flow.base_head.parameters()).requires_grad
+    keep  = (lambda v: v.detach()) if learn else (lambda v: v)
+    with torch.set_grad_enabled(learn or torch.is_grad_enabled()):
+        s, mu, sig, kap, pw, _ = flow.run_base_head(ds_t)
+        if kap.shape[-1] > 1:   # ang_species: one column per species -> one value per slot
+            idx = flow.species_idx(ds_t.f.out_pid)
+            kap = kap.gather(1, idx)
+            pw  = None if pw is None else pw.gather(1, idx)
+        if learn:
+            flow._base_head_loss = moment_loss(flow, ds_t, fwd, s, mu, sig, kap, pw)
+    flow.gen_base.sm_scale = keep(s)
+    flow.gen_base.edep_mu  = keep(mu)
+    flow.gen_base.edep_sig = keep(sig)
+    flow.gen_base.kappa    = keep(kap)
+    flow.gen_base.ang_pow  = None if pw is None else keep(pw)
+    flow.gen_base.sm_pow   = 1.0
 
-        ```
-        energy   (E_z[1 - tanh(|z| s)] - mean u) ** 2                          u: an outgoing slot's energy channel
-        E_dep    log(sig) + (logit(E / e_dep_max) - mu) ** 2 / (2 sig ** 2)    the logit-normal NLL, events with E > 0
-        angles   (E_z[w] - mean a) ** 2,   w = tanh(|z| / kappa) ** pw         a: the mean of a slot's momentum and
-                 + (E_z[w ** 2] - mean a ** 2) ** 2   with ``pw``                position angle to the incoming, / pi
-        ```
 
-        ``E_z`` is the mean over 100 quantile nodes of N(0, 1); ``mean`` runs over an event's outgoing slots (under
-        ``ang_species`` every slot is matched on its own). The angle term needs ``tanh_theta`` and is weighted by
-        ``base_conf.ang_weight``.
+def moment_loss(flow, ds_t, fwd, s, mu, sig, kap, pw=None) -> Tensor:
+    """Returns the moment head's loss on a batch: the prior's moments matched to the forward events' data.
 
-        ``fwd`` (B,) marks the forward events. ``s`` is (B, 1), ``mu`` and ``sig`` are (B,); ``kap`` is (B, 1) per
-        event or (B, n_out) per outgoing slot, and ``pw`` has its shape or is None.
-        """
-        z  = 2 ** 0.5 * torch.erfinv(torch.linspace(
-            -0.995, 0.995, 100, device=s.device))  # N(0,1) quantile nodes
-        v  = (ds_t.am.out_p & fwd.unsqueeze(-1)).float()
-        n  = v.sum(-1).clamp(min=1)
-        ev = (v.sum(-1) > 0).float()
+    ```
+    energy   (E_z[1 - tanh(|z| s)] - mean u) ** 2                          u: an outgoing slot's energy channel
+    E_dep    log(sig) + (logit(E / e_dep_max) - mu) ** 2 / (2 sig ** 2)    the logit-normal NLL, events with E > 0
+    angles   (E_z[w] - mean a) ** 2,   w = tanh(|z| / kappa) ** pw         a: the mean of a slot's momentum and
+             + (E_z[w ** 2] - mean a ** 2) ** 2   with ``pw``                position angle to the incoming, / pi
+    ```
 
-        u_b = 1 - (z.abs() * s).tanh().mean(-1)
-        u_t = (ds_t.f.out_cc[..., 0] * v).sum(-1) / n
-        l_scale = ((u_b - u_t) ** 2 * ev).sum() / ev.sum().clamp(min=1)
+    ``E_z`` is the mean over 100 quantile nodes of N(0, 1); ``mean`` runs over an event's outgoing slots (under
+    ``ang_species`` every slot is matched on its own). The angle term needs ``tanh_theta`` and is weighted by
+    ``base_conf.ang_weight``.
 
-        ed_t = ds_t.f.edep
-        w    = fwd.float() * (ed_t > 0)
-        ly   = torch.logit((ed_t.float() / self.gen_base.e_dep_max).clamp(1e-4, 1 - 1e-4))
-        l_edep = ((sig.log() + (ly - mu) ** 2 / (2 * sig ** 2))
-                  * w).sum() / w.sum().clamp(min=1)
+    ``fwd`` (B,) marks the forward events. ``s`` is (B, 1), ``mu`` and ``sig`` are (B,); ``kap`` is (B, 1) per
+    event or (B, n_out) per outgoing slot, and ``pw`` has its shape or is None.
 
-        if not self.gen_base.tanh_theta:
-            return l_scale + l_edep
+    Used for letting flows from old configs start close to the data (``set_moment_prior``).
+    """
+    z  = 2 ** 0.5 * torch.erfinv(torch.linspace(
+        -0.995, 0.995, 100, device=s.device))  # N(0,1) quantile nodes
+    v  = (ds_t.am.out_p & fwd.unsqueeze(-1)).float()
+    n  = v.sum(-1).clamp(min=1)
+    ev = (v.sum(-1) > 0).float()
 
-        tb   = (z.abs() / kap.unsqueeze(-1)).tanh()          # (B, 1, nodes) or (B, K, nodes) per slot
+    u_b = 1 - (z.abs() * s).tanh().mean(-1)
+    u_t = (ds_t.f.out_cc[..., 0] * v).sum(-1) / n
+    l_scale = ((u_b - u_t) ** 2 * ev).sum() / ev.sum().clamp(min=1)
+
+    ed_t = ds_t.f.edep
+    w    = fwd.float() * (ed_t > 0)
+    ly   = torch.logit((ed_t.float() / flow.gen_base.e_dep_max).clamp(1e-4, 1 - 1e-4))
+    l_edep = ((sig.log() + (ly - mu) ** 2 / (2 * sig ** 2))
+              * w).sum() / w.sum().clamp(min=1)
+
+    if not flow.gen_base.tanh_theta:
+        return l_scale + l_edep
+
+    tb   = (z.abs() / kap.unsqueeze(-1)).tanh()          # (B, 1, nodes) or (B, K, nodes) per slot
+    if pw is not None:
+        tb = tb.pow(pw.unsqueeze(-1))
+    m1, m2 = tb.mean(-1), tb.square().mean(-1)
+    u_i  = nn.functional.normalize(ds_t.f.in_cc[..., 0, 1:4], dim=-1).unsqueeze(1)
+    p_i  = nn.functional.normalize(ds_t.f.in_cc[..., 0, 4:7], dim=-1).unsqueeze(1)
+    a_m  = (ds_t.f.out_cc[..., 1:4] * u_i).sum(-1).clamp(-1, 1).acos()
+    a_p  = (ds_t.f.out_cc[..., 4:7] * p_i).sum(-1).clamp(-1, 1).acos()
+    ang  = (a_m + a_p) / 2 / torch.pi
+    den  = ev.sum().clamp(min=1)
+    if kap.shape[-1] > 1:   # per-slot prior: match each slot's own moments (ang_species)
+        vs = v.sum().clamp(min=1)
+        l_kappa = (((m1 - ang) ** 2) * v).sum() / vs
         if pw is not None:
-            tb = tb.pow(pw.unsqueeze(-1))
-        m1, m2 = tb.mean(-1), tb.square().mean(-1)
-        u_i  = nn.functional.normalize(ds_t.f.in_cc[..., 0, 1:4], dim=-1).unsqueeze(1)
-        p_i  = nn.functional.normalize(ds_t.f.in_cc[..., 0, 4:7], dim=-1).unsqueeze(1)
-        a_m  = (ds_t.f.out_cc[..., 1:4] * u_i).sum(-1).clamp(-1, 1).acos()
-        a_p  = (ds_t.f.out_cc[..., 4:7] * p_i).sum(-1).clamp(-1, 1).acos()
-        ang  = (a_m + a_p) / 2 / torch.pi
-        den  = ev.sum().clamp(min=1)
-        if kap.shape[-1] > 1:   # per-slot prior: match each slot's own moments (ang_species)
-            vs = v.sum().clamp(min=1)
-            l_kappa = (((m1 - ang) ** 2) * v).sum() / vs
-            if pw is not None:
-                l_kappa = l_kappa + (((m2 - ang.square()) ** 2) * v).sum() / vs
-        else:
-            l_kappa = ((m1.squeeze(-1) - (ang * v).sum(-1) / n) ** 2 * ev).sum() / den
-            if pw is not None:
-                l_kappa = l_kappa + (
-                    (m2.squeeze(-1) - (ang.square() * v).sum(-1) / n) ** 2 * ev).sum() / den
-        l_kappa = l_kappa * (self.rc.config.get("base_conf") or {}).get("ang_weight", 1.0)
-        return l_scale + l_edep + l_kappa
-
-    def _set_prior(self, ds_t) -> None:
-        """Sets the sampler's parameters to this batch's prior from the moment head; without a head it sets nothing.
-
-        ``kappa`` and ``ang_pow`` are one per event, under ``ang_species`` one per outgoing slot. While the head is
-        being fitted (trainable, the field in training mode), the batch's moment loss is left in ``_base_head_loss``
-        for ``pretrain_base``, and the sampler gets detached values.
-        """
-        if not hasattr(self, "base_head"):
-            return
-        if _lik(self.rc):
-            return super()._set_prior(ds_t)
-        self._base_head_loss = None
-        fwd   = ds_t.m.full[:, self.rc.n_prefix] == 0
-        learn = self.model.training and next(self.base_head.parameters()).requires_grad
-        keep = (lambda v: v.detach()) if learn else (lambda v: v)
-        with torch.set_grad_enabled(learn or torch.is_grad_enabled()):
-            s, mu, sig, kap, pw, _ = self.base_head_params(ds_t)
-            if kap.shape[-1] > 1:   # ang_species: one column per species -> one value per slot
-                idx = self._species_idx(ds_t.f.out_p[..., -1], kap.shape[-1])
-                kap = kap.gather(1, idx)
-                pw  = None if pw is None else pw.gather(1, idx)
-            if learn:
-                self._base_head_loss = self._base_moment_loss(ds_t, fwd, s, mu, sig, kap, pw)
-        self.gen_base.sm_scale = keep(s)
-        self.gen_base.edep_mu  = keep(mu)
-        self.gen_base.edep_sig = keep(sig)
-        self.gen_base.kappa    = keep(kap)
-        self.gen_base.ang_pow  = None if pw is None else keep(pw)
-        self.gen_base.sm_pow   = 1.0
-
-    def pretrain_base(self, batches, lr: float | None = None, steps: int | None = None) -> float:
-        """Fits the moment head alone on ``batches`` with Adam, then freezes it.
-
-        Each batch goes through ``gen_base_wrapper`` with the OT coupling off; ``_set_prior`` leaves its moment loss
-        in ``_base_head_loss``.
-
-        Args:
-            batches: the training batches (``DataStruct``), one step each.
-            lr:      the learning rate; None: 1e-2.
-            steps:   the number of steps over which the learning rate cosine-anneals to ``lr / 100``; None: constant.
-
-        Returns:
-            The last step's moment loss; nan when no batch held a forward event.
-        """
-        if _lik(self.rc):
-            return super().pretrain_base(batches, lr=lr, steps=steps)
-        lr           = 1e-2 if lr is None else lr
-        opt          = torch.optim.Adam(self.base_head.parameters(), lr=lr)
-        sched        = None if steps is None else torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, lr / 100)
-        was_training = self.model.training
-        rc           = self.rc
-        self.rc      = replace(rc, ot_coupling=False)
-        self.model.train()
-        ot = float("nan")
-        try:
-            for ds_t in batches:
-                if rc.dir_zoom:
-                    fwd_z = ds_t.m.full[:, rc.n_prefix] == 0
-                    ds_t = DataStruct(self._zoom_dirs(ds_t.f.full, ds_t.am.full, fwd_z, pdgids=ds_t.f.pdgids),
-                                      ds_t.m.full, ds_t.am.full)
-                opt.zero_grad()
-                self._base_head_loss = None   # stays None when the batch has no forward event
-                self.gen_base_wrapper(ds_t)
-                if self._base_head_loss is None:
-                    continue
-                self._base_head_loss.backward()
-                opt.step()
-                if sched is not None:
-                    sched.step()
-                ot = self._base_head_loss.item()
-        finally:
-            self.model.train(was_training)
-            self.rc = rc
-        self.base_head.requires_grad_(False)
-        self._base_head_loss = None
-        return ot
-
-    def _pretrain_base_if_needed(self) -> None:
-        """Fits the moment head before the flow trains, unless there is none or it is frozen already.
-
-        ``setup`` calls this. Rank 0 fits the head on its device (the data stays on the CPU, moved per batch) and
-        broadcasts the weights; every rank ends with the head frozen.
-        """
-        if _lik(self.rc):
-            return super()._pretrain_base_if_needed()
-        if (self.rc.base_pretrain_batches and getattr(self, "_trainer", None)
-                and hasattr(self, "base_head") and next(self.base_head.parameters()).requires_grad):
-            if self.trainer.is_global_zero:
-                dev = self.trainer.strategy.root_device
-                self.base_head.to(dev)
-                loader = self._make_loader(
-                    self._train_ds, shuffle=True, bs=self.rc.base_pretrain_bs
-                )
-                final = self.pretrain_base((b.to(dev) for _, b in zip(  # one reshuffled epoch after another
-                    range(self.rc.base_pretrain_batches), chain.from_iterable(repeat(loader)))),
-                    steps=self.rc.base_pretrain_batches)
-                self.base_head.cpu()
-                print(f"base_head: pretrained on {self.rc.base_pretrain_batches} "
-                      f"batches (final moment loss {final:.4f}), frozen")
-            sd = self.trainer.strategy.broadcast(
-                {k: v.cpu() for k, v in self.base_head.state_dict().items()}, src=0)
-            self.base_head.load_state_dict(sd)
-            self.base_head.requires_grad_(False)
+            l_kappa = l_kappa + (((m2 - ang.square()) ** 2) * v).sum() / vs
+    else:
+        l_kappa = ((m1.squeeze(-1) - (ang * v).sum(-1) / n) ** 2 * ev).sum() / den
+        if pw is not None:
+            l_kappa = l_kappa + (
+                (m2.squeeze(-1) - (ang.square() * v).sum(-1) / n) ** 2 * ev).sum() / den
+    l_kappa = l_kappa * flow.rc.base_conf.get("ang_weight", 1.0)
+    return l_scale + l_edep + l_kappa
 
 
-def load_legacy_base_head(head: nn.Sequential, hs: dict) -> None:
-    """Loads the state dict ``hs`` of a one-hidden-layer ``base_head`` with fewer outputs than ``head``.
+def pretrain_moment_head(flow, batches, steps: int) -> float:
+    """Fits the moment head alone on ``batches`` with Adam, then freezes it.
 
-    Copies the output rows that ``hs`` has and leaves the others at their initial values. Call under
-    ``torch.no_grad()``: it copies into parameter slices in place.
+    Each batch goes through ``gen_base_wrapper``, whose ``_set_prior`` leaves the moment loss in ``_base_head_loss``.
+
+    Used for giving the flow of an old config a prior that fits the data (``pretrain_base``).
+
+    Args:
+        batches: the training batches (``DataStruct``), one step each.
+        steps:   the number of steps over which the learning rate cosine-anneals from 1e-2 to 1e-4.
+
+    Returns:
+        The last batch's moment loss; NaN if there was none.
     """
-    n_old = hs["2.weight"].shape[0]
-    head[0].load_state_dict({"weight": hs["0.weight"], "bias": hs["0.bias"]})
-    head[-1].weight[:n_old].copy_(hs["2.weight"])
-    head[-1].bias[:n_old].copy_(hs["2.bias"])
+    opt          = torch.optim.Adam(flow.base_head.parameters(), lr=1e-2)
+    sched        = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, eta_min=1e-4)
+    was_training = flow.model.training
+    flow.model.train()
+    last_loss = float("nan")
+    try:
+        for ds_t in batches:
+            ds_t = flow.frame.zoomed(ds_t)
+            opt.zero_grad()
+            flow.gen_base_wrapper(ds_t)
+            flow._base_head_loss.backward()
+            opt.step()
+            sched.step()
+            last_loss = flow._base_head_loss.item()
+    finally:
+        flow.model.train(was_training)
+    flow.base_head.requires_grad_(False)
+    flow._base_head_loss = None
+    return last_loss
+
+
+# ---- temporary: old names that files still use until they change too -------------------------------------------------
+
+class LegacyBaseDist:
+    """What ``LEGOLtng`` and its training step, its solvers and ``scripts/train.py`` still expect of the base."""
+
+    frame = property(lambda self: self)   # for ``frame.zoomed``: ``cfm/frame.py`` is not there yet
+
+    def zoomed(self, ds_t):
+        fwd, am = ds_t.m.is_forward, ds_t.am.full
+        if self.rc.dir_zoom:    ds_t = ds_t.replace(f=self._zoom_dirs(ds_t.f.full, am, fwd, pdgids=ds_t.f.pdgids))
+        if self.rc.energy_zoom: ds_t = ds_t.replace(f=self._zoom_energy(ds_t.f.full, am, fwd))
+        return ds_t
+
+    def gen_base_wrapper(self, ds_t, all_forward=False, rng=None):   # in training with the OT coupling
+        ds_t = DataStruct.of(ds_t)
+        x0   = super().gen_base_wrapper(ds_t, all_forward, rng)
+        if self.rc.ot_coupling and self.model.training:
+            x0 = ot_couple(x0.detach(), ds_t, self.rc.manifold, self.rc.ot_coupling)
+        return x0
+
+    def _pretrain_base_if_needed(self):
+        from legofmt.base.nn_fit import pretrain_base_if_needed
+        rc, self.rc = self.rc, replace(self.rc, ot_coupling=False)   # the fit needs no coupling
+        try: pretrain_base_if_needed(self)
+        finally: self.rc = rc
+
+    def base_head_params(self, ds_t):
+        return self.run_base_head(ds_t)
+
+    def _edep_whiten(self, f, ds_t, inverse=False, drawn=False):
+        return self._whiten_edep_with_prior(f, ds_t, inverse, prior_is_set=drawn)
+
+    _draw_prior = property(lambda self: self._sample_prior, lambda self, f: setattr(self, "_sample_prior", f))

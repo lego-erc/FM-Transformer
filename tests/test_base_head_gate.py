@@ -1,6 +1,6 @@
 """When ``LEGOLtng`` gets a ``base_head`` (the legacy moment head, ``legacy/base_nn.py``).
 
-``base_head_params`` reads the Z/A/Size conditioning scalars, so a head can only
+``run_base_head`` reads the Z/A/Size conditioning scalars, so a head can only
 be built when the dataset carries them. Without them, a model that only has the
 ``base_pretrain_batches`` default gets no head, and a model with a saved
 ``base_conf.base_head`` raises. A saved head is rebuilt and frozen.

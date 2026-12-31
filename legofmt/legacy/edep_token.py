@@ -1,24 +1,48 @@
-"""E_dep tokens superseded by the plain ``model_conf.edep_whiten`` (:mod:`legofmt.base.edep_whiten`), kept so older
+"""E_dep tokens superseded by the plain ``model_conf.edep_whiten`` (``base/edep_whiten.py``), kept so older
 configs and checkpoints still run unchanged:
 
-    not whitened   the flow carries the deposit itself, and the base samples it as ``e_dep_max sigmoid(mu + sig z)``
-    options        ``edep_whiten_global: [c, s]`` uses one ``(mu, sig) = (c, s)`` for every event,
-                   ``edep_whiten_max_sig`` caps the unit, ``edep_whiten_feed`` writes ``(mu, log unit)`` onto the
-                   token's two direction channels for the field to read
+```
+not whitened   the flow carries the deposit itself, and the base samples it as ``e_dep_max sigmoid(mu + sig z)``
+options        ``edep_whiten_global: [c, s]`` uses one ``(mu, sig) = (c, s)`` for every event,
+               ``edep_whiten_max_sig`` caps the unit, ``edep_whiten_feed`` writes ``(mu, log unit)`` onto the
+               token's two direction channels for the network to read
+```
 
-``LegacyEdepToken`` precedes ``BaseDist`` in ``LEGOLtng``'s bases; on a model whitened without an option each
-override defers to ``BaseDist``. Either way ``gen_base_wrapper`` returns the token in the unit the flow carries it in.
+``BaseDist`` reaches ``edep_as_deposit`` and ``whiten_legacy`` in one line each (``rc.edep_is_legacy``). Either way
+``gen_base_wrapper`` returns the token in the unit the flow carries it in.
 """
 
 import torch
 from torch import Tensor, nn
 
-from legofmt.data.struct import DataStruct, _F
+from legofmt.data.struct import EDEP_TOKEN, DataStruct, _F
 
 
-def _plain(rc) -> bool:
-    return (rc.edep_whiten and rc.edep_whiten_max_sig is None and rc.edep_whiten_global is None
-            and not rc.edep_whiten_feed)
+def edep_as_deposit(flow, x0: Tensor) -> Tensor:
+    """Returns ``x0`` with the prior's E_dep sample ``z`` as a deposit ``e_dep_max sigmoid(mu + sig z)``.
+
+    Used for starting old flows from a deposit on the scale that they were trained on (``BaseDist._sample_prior``).
+    """
+    mu, sig = flow.gen_base.edep_mu, flow.gen_base.edep_sig
+    z  = _F(x0).edep
+    x0 = x0.clone()   # z still reads the sample
+    _F(x0).edep.copy_(flow.gen_base.e_dep_max * torch.sigmoid(mu + sig * z))
+    return x0
+
+
+def whiten_legacy(flow, f: Tensor, ds_t: DataStruct, inverse: bool = False) -> Tensor:
+    """Gets each event's E_dep prior from the base head and whitens the E_dep token of ``f`` with the legacy options.
+
+    A wrapper around ``whiten_edep_options``, which needs the prior's ``mu`` and ``sig``. Without ``edep_whiten`` it
+    returns ``f`` as it is. Arguments as in ``BaseDist._whiten_edep_with_prior``.
+
+    Used for running old flows, which carry the deposit on another scale than today's
+    (``BaseDist._whiten_edep_with_prior``).
+    """
+    if not flow.rc.edep_whiten:
+        return f
+    _, mu, sig, _, _, _ = flow.run_base_head(ds_t)   # by position: a legacy head returns a plain tuple
+    return whiten_edep_options(f, ds_t.m.edep == 1, mu, sig, flow.gen_base.e_dep_max, flow.rc, inverse)
 
 
 def whiten_edep_options(f: Tensor, generated: Tensor, mu: Tensor, sig: Tensor, e_dep_max: float, rc,
@@ -30,6 +54,8 @@ def whiten_edep_options(f: Tensor, generated: Tensor, mu: Tensor, sig: Tensor, e
     replaces every event's ``(mu, sig)``. ``edep_whiten_feed`` writes ``(mu, log unit)`` onto the token's direction
     channels (``inverse``: the (1, 1, 1) filler). Arguments and result as in ``whiten_edep``; ``rc`` is the resolved
     config.
+
+    Used for running old flows that were trained with a variant of today's deposit scale (``whiten_legacy``).
     """
     if rc.edep_whiten_global is not None:
         c, s = rc.edep_whiten_global
@@ -39,7 +65,7 @@ def whiten_edep_options(f: Tensor, generated: Tensor, mu: Tensor, sig: Tensor, e
     e    = _F(f).edep
     if inverse:
         back = e_dep_max * torch.sigmoid(mu + unit*e)
-        new  = torch.where(e > -4.5*sd, back, torch.zeros_like(e))       # below -4.5 sd: no deposit
+        new  = torch.where(e <= -4.5*sd, 0.0, back)                      # below -4.5 sd: no deposit; a NaN stays NaN
     else:
         frac = (e / e_dep_max).clamp(1e-6, 1 - 1e-6)
         y    = (torch.logit(frac) - mu) / unit
@@ -47,49 +73,14 @@ def whiten_edep_options(f: Tensor, generated: Tensor, mu: Tensor, sig: Tensor, e
     f = f.clone()                              # e still reads the caller's tensor
     _F(f).edep.copy_(torch.where(generated, new, e))
     if rc.edep_whiten_feed:
-        ones, token = torch.ones_like(mu), f[..., 1, 1:7]
+        ones, token = torch.ones_like(mu), f[..., EDEP_TOKEN, 1:7]
         code = torch.cat([nn.functional.normalize(torch.stack((a, ones, 0 * ones), -1), dim=-1)
                           for a in (mu, torch.log(unit))], -1)
         token.copy_(torch.where(generated.unsqueeze(-1), torch.ones_like(token) if inverse else code, token))
     return f
 
 
+# ---- temporary: old names that files still use until they change too -------------------------------------------------
+
 class LegacyEdepToken:
-    """``BaseDist`` methods for an E_dep token that is not whitened or is whitened with an option."""
-
-    def _draw_prior(self, ds_t: DataStruct, rng) -> Tensor:
-        """Samples the prior as ``BaseDist`` does, with the E_dep token as a deposit ``e_dep_max sigmoid(mu + sig z)``.
-
-        ``BaseDist`` leaves ``z`` on the token: the unit a model whitened without an option carries.
-        """
-        x0 = super()._draw_prior(ds_t, rng)
-        if _plain(self.rc):
-            return x0
-        mu, sig = self.gen_base.edep_mu, self.gen_base.edep_sig
-        x0[:, 1, 0] = self.gen_base.e_dep_max * torch.sigmoid(mu + sig * x0[:, 1, 0])
-        return x0
-
-    def gen_base_wrapper(self, ds_t, all_forward: bool = False, rng=None) -> Tensor:
-        """Samples ``x_0`` as ``BaseDist`` does.
-
-        With a whitening option the sampled deposit is then whitened like the data.
-        """
-        if not isinstance(ds_t, DataStruct):
-            ds_t = DataStruct(*ds_t)
-        x0 = super().gen_base_wrapper(ds_t, all_forward=all_forward, rng=rng)
-        if _plain(self.rc) or not self.rc.edep_whiten:
-            return x0
-        return self._edep_whiten(x0, ds_t)
-
-    def _edep_whiten(self, f: Tensor, ds_t: DataStruct, inverse: bool = False, drawn: bool = False) -> Tensor:
-        """Whitens the generated E_dep token of ``f`` with the options (``whiten_edep_options``).
-
-        A token that is not whitened is returned as it is. Arguments as in ``BaseDist._edep_whiten``; ``drawn`` is
-        read only on a model whitened without an option.
-        """
-        if _plain(self.rc):
-            return super()._edep_whiten(f, ds_t, inverse, drawn)
-        if not self.rc.edep_whiten:
-            return f
-        _, mu, sig, _, _, _ = self.base_head_params(ds_t)   # by position: a legacy head returns a plain tuple
-        return whiten_edep_options(f, ds_t.m.edep == 1, mu, sig, self.gen_base.e_dep_max, self.rc, inverse)
+    """Empty: ``LEGOLtng`` still names it among its bases."""
