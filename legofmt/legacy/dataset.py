@@ -12,7 +12,7 @@ the names ``PackedData`` has (``tokens`` / ``pad_token`` / ``prefix_token``).
 import torch
 from torch import Tensor
 
-from legofmt.compat import edep_margin_keys as edep_margin_of   # temporary: compat.py's old name
+from legofmt.compat import edep_margin_of
 from legofmt.data.struct import DataStruct, layout_of, n_prefix, set_layout
 from legofmt.data.write.cut import GetLEGOData
 from legofmt.data.write.norm import DataPrep

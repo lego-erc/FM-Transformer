@@ -3,8 +3,8 @@
 ``DataPrep.prep`` writes every energy in MeV, and ``DataPrep.norm_e`` puts
 them on the model scale when ``load_dataset`` loads the file. So one dataset
 can feed models with different ``max_energy``, and a dataset can be generated
-before any model exists. The padded files here are files from before
-(``as_file_from_before``): they store the outgoing energy as a cutoff-only log
+before any model exists. The padded files here are older ones
+(``as_older_file``): they store the outgoing energy as a cutoff-only log
 ratio, which needs no conversion either.
 """
 
@@ -16,10 +16,12 @@ import math
 import pytest
 import torch
 
-from test_helpers import MANIFOLD, _prep_config, as_file_from_before
+from legofmt.config import resolve_legoltng_config, resolve_mult_config
 from legofmt.data.load.packed import load_dataset
-from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import _F
+from legofmt.data.write.norm import DataPrep
+from legofmt.main.modules import LEGOLtng
+from test_helpers import _fresh_config, _prep_config, as_older_file
 
 CUTOFF = 10.0
 E_IN, E_OUT, E_DEP = 200.0, 50.0, 60.0
@@ -44,7 +46,7 @@ def _raw(n=4):
 def dataset_dir(tmp_path):
     """A dataset directory written by a ``DataPrep`` that knows no model's ``max_energy``."""
     ds = load_dataset(data=_raw(), prep=DataPrep(_prep_config()), cutoff_mev=CUTOFF).data
-    torch.save(as_file_from_before((ds.f.full, ds.m.full, ds.am.full), CUTOFF), tmp_path / "data_prepped.pt")
+    torch.save(as_older_file((ds.f.full, ds.m.full, ds.am.full), CUTOFF), tmp_path / "data_prepped.pt")
     (tmp_path / "meta.json").write_text(json.dumps({
         "ntokens": ds.f.full.shape[1], "particles": [22.0, 2212.0],
         "particles_in": [2212.0], "cutoff_mev": CUTOFF,
@@ -93,38 +95,60 @@ def test_loading_without_a_dataprep_gives_the_file_verbatim(dataset_dir, prep) -
 def test_setup_normalises_the_training_data(dataset_dir) -> None:
     """``LEGOLtng.setup`` loads the dataset with a ``DataPrep``: without one the stored
     file reaches the model in MeV, silently."""
-    from legofmt.main.modules import LEGOLtng
-    cfg = {"dl_conf": {"lds_args": {"data": str(dataset_dir), "cutoff_mev": CUTOFF},
-                       "bs": 2, "num_workers": 0},
-           "val_conf": {"val_frac": 0.5, "seed": 0},
-           "base_conf": {"kappa": 8.0, "base_dist": "poles", "scale_dist": "uniform"},
-           "model_conf": {"manifold": MANIFOLD, "max_energy": 300.0,
-                          "model_args": {"h_dim": 16, "nlayers": 1, "nhead": 2,
-                                         "in_dim": 7, "ff_mult": 1, "dropout": 0.0}},
-           "opt_conf": {"opt": "schedulefree", "lr": 1e-3}}
-    model = LEGOLtng(cfg)
+    model = LEGOLtng(_fresh_config(dataset_dir))
     model.setup()
     f = model._train_ds.ds.data.f
     assert float(_F(f.full).in_p[..., 0, 0][0]) == pytest.approx(_in_scalar(), abs=1e-5)
     assert float(_F(f.full).edep[0]) == pytest.approx(E_DEP / 300.0, abs=1e-6)
 
 
-# --- legacy files ---------------------------------------------------------
-# Datasets written before this split (everything up to rp_kin_*) already carry
-# the normalisation. norm_e detects that and passes them through. Normalised a
-# second time, every incoming energy would collapse to 0: the log of an
-# already-normalised value is negative.
+@pytest.mark.parametrize("conf, names", [({"cond_scalars": ["Z"]}, "cond_scalars"),
+                                         ({"cond_dims": {"Density": 3}}, "cond_dims")])
+@pytest.mark.parametrize("resolve, section", [(resolve_legoltng_config, "model_conf"),
+                                              (resolve_mult_config, "mm_conf")])
+def test_a_fresh_config_must_name_the_datasets_scalars(dataset_dir, resolve, section, conf, names) -> None:
+    """Else the model would read the density as Z, without an error."""
+    cfg = {"dl_conf": {"lds_args": {"data": str(dataset_dir)}}, section: {"model_args": {}, **conf}}
+    with pytest.raises(ValueError, match=names):
+        resolve(cfg)
+
+
+@pytest.mark.parametrize("resolve, section", [(resolve_legoltng_config, "model_conf"),
+                                              (resolve_mult_config, "mm_conf")])
+def test_the_energy_scale_must_reach_the_datasets_largest(dataset_dir, resolve, section) -> None:
+    """Else every event above ``max_energy`` would be trained as one of ``max_energy``."""
+    cfg = {"dl_conf": {"lds_args": {"data": str(dataset_dir)}}, section: {"model_args": {}, "max_energy": 299.0}}
+    with pytest.raises(ValueError, match="max_energy"):   # meta.json: 300
+        resolve(cfg)
+
+
+@pytest.mark.parametrize("asked, got", [(None, 5), (3, 5), (300, 300)])
+def test_the_field_has_room_for_the_datasets_longest_event(dataset_dir, asked, got) -> None:
+    """``model_args.max_seq_l`` can ask for more tokens than its 5, not for fewer."""
+    assert resolve_legoltng_config(_fresh_config(dataset_dir, {"max_seq_l": asked})).max_seq_l == got
+
+
+def test_an_empty_base_conf_is_its_defaults(dataset_dir) -> None:
+    """A YAML's ``base_conf:`` with nothing under it."""
+    assert resolve_legoltng_config({**_fresh_config(dataset_dir), "base_conf": None}).base_conf == {}
+
+
+# ---- legacy files ----------------------------------------------------------------------------------------------------
+
+# Datasets written before this split already carry the normalisation. norm_e detects that and passes them through.
+# Normalised a second time, every incoming energy would collapse to 0: the log of an already-normalised value is
+# negative.
 
 def _legacy(dataset_dir, max_energy=300.0):
-    """Returns the same events as a file from before the split stores them: both MeV channels normalised."""
+    """Returns the same events as an older file stores them: both MeV channels normalised."""
     return DataPrep(_prep_config(max_energy=max_energy)).norm_e(
-        torch.load(dataset_dir / "data_prepped.pt", weights_only=False), out_mev=False)
+        torch.load(dataset_dir / "data_prepped.pt", weights_only=False), out_energy_mev=False)
 
 
 def test_already_normalised_file_is_passed_through(dataset_dir) -> None:
     legacy = _legacy(dataset_dir)
     with pytest.warns(DeprecationWarning, match="already carries"):
-        again = DataPrep(_prep_config(max_energy=300.0)).norm_e(legacy, out_mev=False)
+        again = DataPrep(_prep_config(max_energy=300.0)).norm_e(legacy, out_energy_mev=False)
     assert torch.equal(again[0], legacy[0])
 
 

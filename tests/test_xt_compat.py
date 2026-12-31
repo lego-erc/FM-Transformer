@@ -6,10 +6,9 @@ import pytest
 import torch
 from x_transformers.attend import Attend
 
-from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
 from legofmt import compat
+from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
 from legofmt.config import resolve_legoltng_config, resolve_mult_config
-
 from test_helpers import _tiny_config
 
 needs_qk_norm_fix = pytest.mark.skipif(compat.XT_VERSION < compat.XT_QK_NORM_FIX,
@@ -58,7 +57,7 @@ def test_mult_checkpoint_shared_model_args_cubed_once():
 @pytest.mark.parametrize("qk_scale, expected", [(1000, torch.float32), (10, torch.bfloat16)])
 def test_attention_kernel_dtype_under_autocast(monkeypatch, qk_scale, expected):
     seen, orig = [], Attend.forward
-    # fp32_attention wraps the bound forward, so record the dtype the kernel itself receives
+    # fp32_attention_if_needed wraps the bound forward, so record the dtype the kernel itself receives
     monkeypatch.setattr(Attend, "forward",
                         lambda self, q, k, v, *a, **kw: (seen.append(q.dtype), orig(self, q, k, v, *a, **kw))[1])
     vf = CFMTrafo_x(h_dim=16, nhead=2, max_seq_l=5, ntypes=5, in_dim=7, nlayers=1, npdgids=2, attn_qk_norm=True,

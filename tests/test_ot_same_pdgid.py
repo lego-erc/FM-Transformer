@@ -80,11 +80,6 @@ def test_ot_coupling_rejects_unknown_methods() -> None:
         LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling="hungarian"))
 
 
-def test_exact_ahead_is_not_implemented_yet() -> None:
-    with pytest.raises(NotImplementedError, match="exact_ahead"):
-        LEGOLtng(_tiny_config({"max_seq_l": 7}, ot_coupling="exact_ahead"))
-
-
 def _blocked_cost(B: int, groups: tuple[int, ...]) -> torch.Tensor:
     """Costs (B, n, n) as ot_couple builds them: squared distances of random 7-d points, slots of different groups
     (species, or padding as the last group) blocked by the 1e6; the identity pairs every slot within its group."""

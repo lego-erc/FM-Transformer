@@ -328,7 +328,7 @@ def packed_prep(**kw) -> DataPrep:
                      "energy_kin": True, "max_energy": 300.0, **kw})
 
 
-def as_file_from_before(t: tuple, cutoff: float = 10.0) -> tuple:
+def as_older_file(t: tuple, cutoff: float = 10.0) -> tuple:
     """Returns padded tensors as a dataset file from before stores them: the outgoing energy on the legacy log scale.
 
     The padding takes the scale too, as the legacy ``prep`` gave it.
@@ -343,10 +343,10 @@ def write_two_dirs(tmp_path: Path, cond=PACKED_COND, layers=True) -> tuple[Path,
     """Writes the same ``prepped_padded`` events to three dataset directories and returns their paths.
 
     ``pad/`` holds only ``data_prepped.pt``, ``pk/`` only ``data_packed.pt`` and ``both/`` both files; each has a
-    ``meta.json``. They are files from before (``as_file_from_before``), so the padded and the packed file hold the
+    ``meta.json``. They are files from before (``as_older_file``), so the padded and the packed file hold the
     same tensors.
     """
-    t = as_file_from_before(prepped_padded(cond, layers))
+    t = as_older_file(prepped_padded(cond, layers))
     packed = pack(*t[:3], n_prefix=len(cond) + 1, edep_layers=t[3] if layers else None, out_energy_mev=False)
     meta = {"ntokens": t[0].shape[1], "particles": [22.0, 2212.0], "particles_in": [2212.0],
             "cutoff_mev": 10.0, "cond_scalars": list(cond), "energy_kin": True, "max_energy": 300.0}

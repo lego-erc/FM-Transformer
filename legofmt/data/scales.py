@@ -27,7 +27,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from legofmt.compat import edep_margin_keys as edep_margin_of   # temporary: compat.py's old name
+from legofmt.compat import edep_margin_of
 from legofmt.data.struct import _F, species_values, vocab_index
 from legofmt.geometry.energy_proj import EnergyProjections
 from legofmt.legacy.norm import (HAND_SET_EXCESS_LAYER_SCALE, HAND_SET_EXCESS_MARGIN_SCALE, denorm_out_energy_log,
