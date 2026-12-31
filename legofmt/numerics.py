@@ -99,8 +99,7 @@ def hold_above_(lv: Tensor, floor) -> Tensor:
     return lv
 
 
-detach_at_pole = detach_at_pole_if_grad   # temporary: geometry/geom_trafos.py still uses the old name
-held           = hold_above_              # temporary: cfm/flow_map.py and main/train_step.py still do
+held = hold_above_   # temporary: cfm/flow_map.py and main/train_step.py still use the old name
 
 
 # ---- plumbing --------------------------------------------------------------------------------------------------------

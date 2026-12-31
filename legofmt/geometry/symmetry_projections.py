@@ -1,157 +1,186 @@
-"""``CubeSymmetry`` and ``CuboidSymmetry``: rotate an event's directions into one canonical frame (``canon_sym``).
-
-A cube has six rotations, one per face, indexed by the face the incoming position points at; the canonical face is +x.
-The flow rotates a batch before it runs and back afterwards (``LEGOLtng._enter_frame`` / ``_leave_frame``); the
-multiplicity model rotates its input (``MultModel.proj_in``).
-
-``g`` (0..7) applies an element of the canonical face's stabiliser on top: the dihedral group on the in-face axes
-y, z. Sampled per event (``sym_aug``), it is an augmentation in training and a random canonical frame in generation,
-so the model's output distribution carries the exact in-face symmetry of the data.
-
-A cuboid with a three-edge ``Size`` takes ``CuboidSymmetry`` instead (``canon_symmetry`` picks the class from the
-token layout). It has two steps, both read off the incoming position:
+"""The canonical frame (``canon_sym``): every event's incoming position on the +x face.
 
 ```
-mirror   every axis the position is negative on is mirrored (x -> -x): no component of the position is negative
-swap     the axis of the face the position points at becomes x, the other two axes keep their order: the face is +x
+canonicalize   v' = Q v,   v = Q^T v'   Q: one orthogonal matrix per event, for all its directions
+Q              S_g M                    M: the map that the incoming position picks,  S_g: a symmetry of the +x face
 ```
 
-Every event then has its incoming position in the same quadrant of the same face, the (+, +) quadrant of +x.
+A cube (``CubeSymmetry``): ``M`` is the rotation of the face the position points at, one of six.
 
-A mirror leaves the cuboid as it is. The swap does not: ``Size`` holds one edge per axis, (x, y, z), so its three
-numbers are swapped like the axes (``permute_size``). ``DataPrep`` stores a cuboid with its longest edge on x, its
-shortest on z: a 50 x 30 x 10 cuboid whose position points at the y face reaches the model as 30 x 50 x 10.
+A cuboid with a three-edge ``Size`` (``CuboidSymmetry``): ``M`` is a mirror, then a swap:
 
-A cube has 48 symmetries: 6 orders of its axes x 8 mirrors. ``DataPrep``'s order of the edges fixes the 6, the
-mirrors here the 8 (2 opposite faces x 4 quadrants of a face). The swap fixes none, it names the axes.
+```
+mirror  every axis the position is negative on is mirrored (x -> -x): no component of the position is negative
+swap    the axis of the face the position points at becomes x, the other two axes keep their order: the face is +x
+```
+
+Every event then has its incoming position in the same quadrant of the same face, the (+, +) quadrant of +x. A mirror
+leaves the cuboid as it is. The swap does not: ``Size`` holds one edge per axis, (x, y, z), so its three numbers are
+swapped like the axes (``canonicalize_size``). ``DataPrep`` stores a cuboid with its longest edge on x, its shortest on
+z: a 50 x 30 x 10 cuboid whose position points at the y face reaches the model as 30 x 50 x 10. One event can be
+written in 48 ways (6 orders of the axes x 8 mirrors), and one is left: ``DataPrep`` picks the order, the mirrors here
+the signs. Two are left on a face with two equal edges (a square plate's large face): nothing orders those two axes.
+
+``g`` (0..7) is one of the 8 symmetries of the +x face, which mirror and swap y and z. Sampled per event
+(``sym_aug``), it is an augmentation in training and a random canonical frame in generation, so the model's output
+distribution has the exact symmetry of the data within the face.
+
+The flow takes a batch into the canonical frame before it runs and back afterwards (``cfm/frame.py``); the multiplicity
+model takes its input there (``MultModelBase.proj_in``).
 """
 
 import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
 
-from legofmt.data.struct import cond_dim
+from legofmt.data.struct import cond_dim   # temporary, as canon_symmetry's default
+from legofmt.rng import randint_like
 
 
-class CubeSymmetry:
-    """The cube rotations that bring a face onto the canonical (+x) one, and that face's stabiliser."""
+X, Y, Z = 1, 2, 3   # the axes in the tables below; -X is the mirrored one
 
-    cuboid = False   # True: a three-edge Size has to be permuted along with the axes (``CuboidSymmetry``)
 
-    # one rotation per face, indexed 2 * axis + (the face is on the negative side)
-    _R = torch.tensor([
-        [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
-        [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
-        [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
-        [[0, 0, 1], [1, 0, 0], [0, 1, 0]],
-        [[0, 0, -1], [1, 0, 0], [0, -1, 0]],
-    ], dtype=torch.float32)
+def canonicalize(v: Tensor, Q: Tensor, inverse: bool = False) -> Tensor:
+    """Takes the vectors ``v`` (B, ..., 3) into the canonical frame by their event's ``Q`` (B, 3, 3), or back.
 
-    # stabiliser of the canonical (+x) face: identity, 3 rotations about x, 4 reflections
-    _S = torch.tensor([
-        [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
-        [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
-        [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
-        [[1, 0, 0], [0, -1, 0], [0, 0, 1]],
-        [[1, 0, 0], [0, 1, 0], [0, 0, -1]],
-        [[1, 0, 0], [0, 0, 1], [0, 1, 0]],
-        [[1, 0, 0], [0, 0, -1], [0, -1, 0]],
-    ], dtype=torch.float32)
+    The components are only swapped and mirrored, and this sum of products does that exactly. Under autocast a matmul
+    would round them to bf16, a direction by up to 0.2 degrees.
+
+    Used for models that need not learn an event in every orientation (``Frame``, ``MultModelBase``).
+    """
+    matrix    = Q.mT if inverse else Q
+    per_event = (len(v), *(1,) * (v.dim() - 2), 3, 3)   # one matrix for all of an event's vectors
+    return (matrix.to(v).reshape(per_event) * v.unsqueeze(-2)).sum(-1)
+
+
+def canonicalize_size(size: Tensor, Q: Tensor, inverse: bool = False) -> Tensor:
+    """Swaps a cuboid's edges ``size`` (B, 3) like the axes: ``|Q| size``, as a mirror leaves an edge as it is.
+
+    A wrapper around ``canonicalize`` that gives it ``|Q|``.
+
+    Used for keeping each edge on its axis when the axes are swapped (``Frame``, ``MultModelBase``).
+    """
+    return canonicalize(size, torch.abs(Q), inverse)
+
+
+def axes_to_matrices(axes: list[tuple[int, int, int]]) -> Tensor:
+    """Builds a matrix from each triple of ``axes``, (n, 3, 3): the triple names the old axes of the new x, y, z.
+
+    ``(Y, -X, Z)``: the new x is the old y, the new y the old x mirrored, and z stays.
+
+    Used for writing the rotations and mirrors of a cuboid as readable tables (e.g. ``CubeSymmetry``).
+    """
+    signed_axes = torch.tensor(axes)
+    axis        = torch.abs(signed_axes) - 1
+    sign        = torch.sign(signed_axes)
+    return (F.one_hot(axis, 3) * sign.unsqueeze(-1)).float()
+
+
+# The symmetries S_g of the +x face.
+FACE_SYMMETRIES = axes_to_matrices([
+    (X,  Y, Z), (X, -Z,  Y), (X, -Y, -Z), (X,  Z, -Y),   # the rotations about x by 0, 90, 180 and 270 degrees
+    (X, -Y, Z), (X,  Y, -Z), (X,  Z,  Y), (X, -Z, -Y),   # the reflections
+])
+
+
+class CubeSymmetry(nn.Module):
+    """Picks for each event of a cube the matrix ``Q`` that takes its incoming position onto the +x face.
+
+    A cube could take the maps of ``CuboidSymmetry`` too, but keeps six rotations of its own: models were trained in
+    this frame, and those without ``sym_aug`` generate worse events in the cuboid's.
+    """
+
+    cuboid = False   # True: a three-edge Size is swapped along with the axes (``canonicalize_size``)
+
+    MAPS_TO_X = axes_to_matrices([   # M: six rotations, from the face
+        ( X,  Y,  Z),                # +x
+        (-X, -Y,  Z),                # -x
+        ( Y, -X,  Z),                # +y
+        (-Y,  X,  Z),                # -y
+        ( Z,  X,  Y),                # +z
+        (-Z,  X, -Y),                # -z
+    ])
 
     def __init__(self) -> None:
-        self._cache: dict = {}
+        super().__init__()
+        Q_table = FACE_SYMMETRIES @ self.MAPS_TO_X.unsqueeze(1)   # Q for each M and g, (maps, 8, 3, 3)
+        self.register_buffer("Q_table", Q_table, persistent=False)
 
-    def _mat(self, like, face, g):
-        """Returns each event's matrix (B, 3, 3): its face's rotation, then the stabiliser element ``g`` if given."""
-        r = self._rot(like)[face]
-        return r if g is None else self._rot(like, "_S")[g] @ r
+    def forward(self, pos: Tensor, g: Tensor | int = 0) -> Tensor:
+        """Returns each event's ``Q`` (B, 3, 3), picked by its incoming position ``pos`` (B, 3).
+
+        ``g`` (B,), 0 .. 7, is the symmetry of the +x face applied on top; 0, the default, applies none.
+
+        Used for bringing every event into the one orientation that the models know (``Frame``, ``MultModelBase``).
+        """
+        return self.Q_table.to(pos)[self.map_index(pos), g]
+
+    def sample(self, pos: Tensor, rng, stream: int) -> Tensor:
+        """Returns each event's ``Q`` with a random symmetry ``g`` of the +x face on top (``sym_aug``).
+
+        A wrapper around ``forward`` that samples its ``g``: with torch's noise or, with an ``rng`` (``EventRNG``),
+        keyed on the event at ``stream``.
+
+        Used for giving the events the exact symmetry of the data: an augmentation in training, a random frame in
+        generation (``Frame``, ``MultModelBase``).
+        """
+        g = randint_like(len(FACE_SYMMETRIES), pos[:, 0], rng, stream)
+        return self(pos, g)
+
+    def map_index(self, pos: Tensor) -> Tensor:
+        """Returns each event's row of ``MAPS_TO_X``, by the face ``pos`` points at: 2 * axis + (the negative side).
+
+        Separate from ``forward`` so that ``CuboidSymmetry`` can override it.
+        """
+        axis     = torch.abs(pos).argmax(-1, keepdim=True)
+        negative = pos.gather(-1, axis) < 0
+        return (2 * axis + negative).squeeze(-1)
+
+    # temporary: main/modules.py and multiplicity/model.py still hand over ``map_index`` and ``g``, not ``Q``
 
     def pick_map(self, pos):
-        """Picks each event's rotation from its incoming position ``pos``: returns the face ``pos`` points at,
-        2 * (its dominant axis) + (it is negative there)."""
-        axis = torch.abs(pos).argmax(-1)
-        neg  = _component(pos, axis) < 0
-        return 2 * axis + neg.long()
+        return self.map_index(pos)
 
-    def canonicalize(self, dirs, face, g=None):
-        """Rotates ``dirs`` (B, ..., 3) into the canonical frame of each event's ``face``, then by ``g`` if given."""
-        return torch.einsum("b...i,bij->b...j", dirs, self._mat(dirs, face, g).mT)
+    def canonicalize(self, v, face, g=None, inverse=False):
+        return canonicalize(v, self.Q_table.to(v)[face, 0 if g is None else g], inverse)
 
-    def uncanonicalize(self, dirs, face, g=None):
-        """Inverts ``canonicalize``."""
-        return torch.einsum("b...i,bij->b...j", dirs, self._mat(dirs, face, g))
+    def uncanonicalize(self, v, face, g=None):
+        return self.canonicalize(v, face, g, inverse=True)
 
-    def _rot(self, like: torch.Tensor, name: str = "_R") -> torch.Tensor:
-        """Returns the matrix table ``name`` on the device and dtype of ``like`` (cached)."""
-        key = (name, like.device, like.dtype)
-        r = self._cache.get(key)
-        if r is None:
-            r = self._cache[key] = getattr(self, name).to(like)
-        return r
+    def permute_size(self, size, face, g=None, inverse=False):
+        return canonicalize_size(size, self.Q_table.to(size)[face, 0 if g is None else g], inverse)
 
 
 class CuboidSymmetry(CubeSymmetry):
-    """A cuboid's mirrors and axis swaps: they bring the incoming position into the (+, +) quadrant of the +x face.
-    ``permute_size`` permutes ``Size`` along with the axes.
+    """Picks for each event of a cuboid the matrix ``Q`` that takes its incoming position onto the +x face.
 
-    An event's map is one mirror, then one swap:
-
-    ```
-    _MIRROR   the 8 mirrors: mirror 4 * (x mirrored) + 2 * (y mirrored) + (z mirrored) has -1 on the mirrored axes
-    _SWAP     the 3 swaps, one per stored axis that becomes x: the rows of a swap are the new axes (x, y, z), so
-              swap 0 keeps (x, y, z), swap 1 gives (y, x, z) and swap 2 gives (z, x, y)
-    _R        the 24 maps: map 8 * swap + mirror
-    ```
-
-    ``pick_map`` picks each event's map from its incoming position. The inherited ``canonicalize`` applies the map to
-    the event's directions and ``uncanonicalize`` undoes it; both take the map as ``face``. ``permute_size`` applies
-    the map's swap to ``Size``, which the flow and the multiplicity model do when ``cuboid`` is set.
+    It mirrors and swaps the axes, and the three edges of ``Size`` are swapped along with them (``canonicalize_size``).
     """
 
     cuboid = True
 
-    _MIRROR = torch.tensor([
-        [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        [[1, 0, 0], [0, 1, 0], [0, 0, -1]],
-        [[1, 0, 0], [0, -1, 0], [0, 0, 1]],
-        [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
-        [[-1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
-        [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
-        [[-1, 0, 0], [0, -1, 0], [0, 0, -1]],
-    ], dtype=torch.float32)
+    MIRRORS = axes_to_matrices([
+        ( X, Y, Z), ( X, Y, -Z), ( X, -Y, Z), ( X, -Y, -Z),
+        (-X, Y, Z), (-X, Y, -Z), (-X, -Y, Z), (-X, -Y, -Z),
+    ])
+    SWAPS     = axes_to_matrices([(X, Y, Z), (Y, X, Z), (Z, X, Y)])   # x, y or z becomes x
+    MAPS_TO_X = (SWAPS.unsqueeze(1) @ MIRRORS).flatten(0, 1)
 
-    _SWAP = torch.tensor([
-        [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        [[0, 1, 0], [1, 0, 0], [0, 0, 1]],
-        [[0, 0, 1], [1, 0, 0], [0, 1, 0]],
-    ], dtype=torch.float32)
+    def map_index(self, pos: Tensor) -> Tensor:
+        """Returns each event's row of ``MAPS_TO_X``: 8 * (the axis of its face) + (its negative axes, as bits).
 
-    _R = (_SWAP.unsqueeze(1) @ _MIRROR).flatten(0, 1)
-
-    def pick_map(self, pos):
-        """Picks each event's map from its incoming position ``pos`` (B, 3): the mirror of the axes ``pos`` is negative
-        on, and the swap that makes its dominant axis (the face it points at) x. Returns 8 * swap + mirror."""
+        Overrides ``CubeSymmetry.map_index``.
+        """
         neg_x, neg_y, neg_z = (pos < 0).long().unbind(-1)
         mirror = 4 * neg_x + 2 * neg_y + neg_z
         swap   = torch.abs(pos).argmax(-1)
         return 8 * swap + mirror
 
-    def permute_size(self, size, face, g=None, inverse=False):
-        """Permutes ``size`` (B, 3), each cuboid's edge per axis, along with the axes of ``canonicalize``: by the
-        event's map without its signs, as a mirror leaves an edge as it is. ``inverse``: back, as ``uncanonicalize``."""
-        swap = torch.abs(self._mat(size, face, g))
-        return torch.einsum("bi,bij->bj", size, swap if inverse else swap.mT)
 
+def canon_symmetry(cuboid: bool | None = None) -> CubeSymmetry:
+    """Picks the symmetry class and constructs it: ``CuboidSymmetry`` for a three-edge ``Size``, else ``CubeSymmetry``.
 
-def canon_symmetry() -> CubeSymmetry:
-    """Returns the symmetry of the token layout: a ``CuboidSymmetry`` when ``Size`` holds three edges, else a
-    ``CubeSymmetry``."""
-    return CuboidSymmetry() if cond_dim("Size") == 3 else CubeSymmetry()
-
-
-# ---- plumbing --------------------------------------------------------------------------------------------------------
-
-def _component(v: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-    """Returns each vector's component ``idx``: ``v[..., idx]`` per row."""
-    return v.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+    Used for bringing events into one orientation, whether in a cube or in a cuboid (``Frame``, ``MultModelBase``).
+    """
+    if cuboid is None: cuboid = cond_dim("Size") == 3   # temporary: main/modules.py and multiplicity/model.py
+    return CuboidSymmetry() if cuboid else CubeSymmetry()

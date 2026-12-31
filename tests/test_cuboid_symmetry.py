@@ -3,7 +3,7 @@ event's eight mirror images share it, the cuboid's edges are swapped like the ax
 import torch
 import torch.nn.functional as F
 
-from legofmt.geometry.symmetry_projections import CuboidSymmetry
+from legofmt.geometry.symmetry_projections import CuboidSymmetry, canonicalize, canonicalize_size
 
 
 def _events(n: int = 500) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -16,38 +16,34 @@ def _events(n: int = 500) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tor
 
 
 def test_the_position_lands_in_the_positive_quadrant_of_the_canonical_face() -> None:
-    cs = CuboidSymmetry()
     _, pos, _, order = _events()
-    assert torch.equal(cs.canonicalize(pos, cs.pick_map(pos)), torch.abs(pos).gather(-1, order))
+    assert torch.equal(canonicalize(pos, CuboidSymmetry()(pos)), torch.abs(pos).gather(-1, order))
 
 
 def test_the_edges_are_swapped_like_the_axes() -> None:
-    cs = CuboidSymmetry()
     _, pos, size, order = _events()
-    assert torch.equal(cs.permute_size(size, cs.pick_map(pos)), size.gather(-1, order))
+    assert torch.equal(canonicalize_size(size, CuboidSymmetry()(pos)), size.gather(-1, order))
 
 
 def test_the_eight_mirror_images_of_an_event_share_one_canonical_frame() -> None:
-    cs = CuboidSymmetry()
+    sym = CuboidSymmetry()
     dirs, pos, size, _ = _events()
-    face = cs.pick_map(pos)
+    Q = sym(pos)
     for flip in torch.cartesian_prod(*[torch.tensor([1.0, -1.0])] * 3):
-        mirrored = cs.pick_map(pos * flip)
-        assert torch.equal(cs.canonicalize(dirs * flip, mirrored), cs.canonicalize(dirs, face))
-        assert torch.equal(cs.permute_size(size, mirrored), cs.permute_size(size, face))
+        mirrored = sym(pos * flip)
+        assert torch.equal(canonicalize(dirs * flip, mirrored), canonicalize(dirs, Q))
+        assert torch.equal(canonicalize_size(size, mirrored), canonicalize_size(size, Q))
 
 
 def test_directions_and_edges_round_trip() -> None:
-    cs = CuboidSymmetry()
     dirs, pos, size, _ = _events()
-    face = cs.pick_map(pos)
-    for g in (None, torch.randint(8, (len(pos),))):   # g: a symmetry of the canonical face on top (sym_aug)
-        assert torch.equal(cs.uncanonicalize(cs.canonicalize(dirs, face, g), face, g), dirs)
-        assert torch.equal(cs.permute_size(cs.permute_size(size, face, g), face, g, inverse=True), size)
+    for g in (0, torch.randint(8, (len(pos),))):   # g: a symmetry of the +x face on top (sym_aug)
+        Q = CuboidSymmetry()(pos, g)
+        assert torch.equal(canonicalize(canonicalize(dirs, Q), Q, inverse=True), dirs)
+        assert torch.equal(canonicalize_size(canonicalize_size(size, Q), Q, inverse=True), size)
 
 
 def test_an_axis_the_position_is_zero_on_is_not_mirrored() -> None:
     """A position at the centre of the -x face: only x is mirrored."""
-    cs = CuboidSymmetry()
     pos, dirs = torch.tensor([[-1.0, 0.0, 0.0]]), torch.tensor([[0.5, 0.6, 0.7]])
-    assert torch.equal(cs.canonicalize(dirs, cs.pick_map(pos)), torch.tensor([[-0.5, 0.6, 0.7]]))
+    assert torch.equal(canonicalize(dirs, CuboidSymmetry()(pos)), torch.tensor([[-0.5, 0.6, 0.7]]))
