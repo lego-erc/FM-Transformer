@@ -173,9 +173,7 @@ def merge(out_dir: str, max_out: float = float("inf")) -> None:
         keep_largest(out_excess, chunk_out_excess)
     events = concat(chunks)
     del chunks
-    # in random order: they come by chunk and density point
-    events = events.select(torch.randperm(len(events), generator=torch.Generator().manual_seed(0)))
-    events.shuffled = True   # temporary: these two lines become ``events = events.in_random_order()``
+    events = events.in_random_order()   # they come by chunk and density point
     torch.save(events.to_dict(), f"{out_dir}/data_packed.pt")
     write_meta(out_dir, events, prep.cond_dims, edep_excess, out_excess)
 

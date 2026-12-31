@@ -1,31 +1,36 @@
-"""Under DDP every rank must build the same shuffled list of batches.
+"""``ShuffledBatchSampler``: the order of a training run's batches depends on the seed and the epoch only.
 
-Lightning wraps ``make_loader``'s batch sampler in ``DistributedSamplerWrapper``, which hands rank ``r`` every W-th
-batch of the list that rank built itself. With the shuffle drawn from each rank's global RNG (an unseeded run, or
-rank 0 after it pretrained the base head) the lists differ and the shards overlap: on 2 GPUs a quarter of every epoch
-is never seen and another quarter is seen twice.
+Under DDP every rank must build the same list of batches, of which it takes every W-th. With the shuffle drawn from each
+rank's global RNG (an unseeded run, or rank 0 after it pretrained the base head) the lists would differ and the shares
+overlap: on 2 GPUs a quarter of every epoch would never be seen and another quarter would be seen twice.
 """
 
-import pytest
 import torch
-from lightning.fabric.utilities.distributed import DistributedSamplerWrapper
 
-from legofmt.data.load.loader import loader_seed, make_loader
+from legofmt.data.load.loader import ShuffledBatchSampler, loader_seed
 
 
-@pytest.mark.parametrize("wrapper_shuffle", [False, True])
-def test_ddp_ranks_partition_every_epoch(wrapper_shuffle: bool) -> None:
+def test_ddp_ranks_partition_every_epoch() -> None:
     N, W, bs = 4096, 2, 64
     seen = [[], []]  # per epoch
     for rank in range(W):
         torch.manual_seed(1000 + rank)  # each rank's global RNG is in another state
-        loader = make_loader(range(N), bs=bs, shuffle=True, num_workers=0, batched_sampler=True, seed=3)
-        sampler = DistributedSamplerWrapper(loader.sampler, num_replicas=W, rank=rank, shuffle=wrapper_shuffle)
+        sampler = ShuffledBatchSampler(N, bs, seed=3, rank=rank, world_size=W)
         for epoch in range(2):
             sampler.set_epoch(epoch)
-            seen[epoch] += [i for b in sampler for i in b]
+            batches = list(sampler)
+            assert len(batches) == len(sampler) == N // bs // W
+            seen[epoch] += [i for b in batches for i in b]
     for epoch, s in enumerate(seen):
-        assert sorted(s) == list(range(N)), f"epoch {epoch}: overlapping shards"
+        assert sorted(s) == list(range(N)), f"epoch {epoch}: overlapping shares"
+    assert seen[0] != seen[1]
+
+
+def test_only_batches_without_a_partner_on_every_rank_are_left_out() -> None:
+    """On one device the last batch of an epoch holds the remaining events; two ranks share 4 of these 5 batches."""
+    assert sorted(len(b) for b in ShuffledBatchSampler(45, 10)) == [5, 10, 10, 10, 10]
+    ranks = [list(ShuffledBatchSampler(45, 10, rank=r, world_size=2)) for r in range(2)]
+    assert [[len(b) for b in batches] for batches in ranks] == [[10, 10], [10, 10]]
 
 
 def test_loader_seed_resolution(monkeypatch) -> None:

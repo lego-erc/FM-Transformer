@@ -10,9 +10,9 @@ from pathlib import Path
 
 import torch
 
+from legofmt.data.load.packed import PackedData, load_dataset
 from test_helpers import write_two_dirs
 from test_load_fraction import _run, _write_mev_file
-from legofmt.data.load.packed import PackedData, load_dataset
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,7 +42,7 @@ def test_shuffle_script_permutes_and_marks(tmp_path) -> None:
     _shuffle(pk / "data_packed.pt", tmp_path / "shuffled.pt")
     out = _read(tmp_path / "shuffled.pt")
     assert out.shuffled and not whole.shuffled and not (tmp_path / "shuffled.pt.part").exists()
-    assert "shuffled" not in whole.to_dict()   # an unshuffled file stays readable by a legofmt from before the field
+    assert "shuffled" not in whole.to_dict()   # an older legofmt, without the field, can read an unshuffled file
     assert _equal(out, whole.select(torch.randperm(len(whole), generator=torch.Generator().manual_seed(0))))
 
 

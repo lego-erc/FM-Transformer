@@ -1,6 +1,6 @@
 """Exact incoming pdgids: float32 rounds d (1000010020) and t (1000010030) to one value, which matches both: the float
 token channel gave each the sum of their E_dep margins and the widest outgoing margin of all. The packed file's int32
-``pdgid`` field keeps them apart in ``norm_e``. ``GenerateOut`` reads the conditioning's species as vocabulary indices
+``pdgid`` field keeps them apart in ``norm_e``. ``GenerateOut`` reads the conditioning's species as species indices
 on request (``cond_pid_is_idx``)."""
 
 from __future__ import annotations
@@ -11,8 +11,7 @@ import torch
 
 from legofmt.data.load.packed import PackedData
 from legofmt.data.write.norm import DataPrep
-
-from test_helpers import MANIFOLD, PACKED_COND
+from test_helpers import PACKED_COND, _prep_config
 from test_physical_output import _cond, _gen
 
 D, T, ALPHA = 1000010020, 1000010030, 1000020040
@@ -21,14 +20,13 @@ OUT_MARGIN = {D: {22: 3.0}, T: {22: 40.0}, ALPHA: {22: 90.0}, 22: {22: 0.0}, 221
 
 
 def _prep() -> DataPrep:
-    return DataPrep({"cutoff_mev": 0.1, "manifold": MANIFOLD, "proj_ray": False, "cond_scalars": list(PACKED_COND),
-                     "energy_kin": True, "max_energy": 2000.0, "edep_log_min": 1e-6, "edep_margin": True,
-                     "edep_excess_mev": EDEP_MARGIN, "edep_cap_odds": 1000.0, "out_margin": True,
-                     "out_excess_mev": OUT_MARGIN})
+    return DataPrep(_prep_config(cutoff_mev=0.1, cond_scalars=list(PACKED_COND), max_energy=2000.0, edep_log_min=1e-6,
+                                 edep_margin=True, edep_excess_mev=EDEP_MARGIN, edep_cap_odds=1000.0, out_margin=True,
+                                 out_excess_mev=OUT_MARGIN))
 
 
 def _packed(guns: list[int]) -> PackedData:
-    """Two events per gun at E_in 100 MeV: the gun, then a gamma; the same E_dep (6 MeV) and outgoing energy (20 MeV)."""
+    """Two events per gun at E_in 100 MeV, the gun, then a gamma: the same E_dep (6 MeV) and E_out (20 MeV)."""
     n, P = 2 * len(guns), len(PACKED_COND) + 1
     gun = torch.tensor(guns).repeat_interleave(2)
     tok = torch.ones(n, 3, 8)
@@ -63,7 +61,8 @@ def test_exact_values_are_bit_identical_to_before() -> None:
     prep, new = _prep(), _packed([22, 2212, 11])
     old = copy.deepcopy(new)
     new.norm_e(prep)
-    f = prep.norm_e(old._prefix_and_incoming(), inplace=True, out_mev=True)[0]   # the pre-change call: channel 7's pid
+    batch = (old._prefix_and_incoming(), None, None)
+    f = prep.norm_e(batch, inplace=True, out_energy_mev=True)[0]                 # the pre-change call: channel 7's pid
     out = torch.ones(old.tokens.shape[0], dtype=torch.bool)
     out[old.offsets[:-1]] = False                                                # the pre-change _norm_out_energy
     e_in, pid_in = (old.incoming[:, c].repeat_interleave(old.n_out) for c in (0, -1))
@@ -85,7 +84,7 @@ def test_a_file_without_the_int32_field_reads_channel_7() -> None:
 
 
 def test_generate_reads_cond_pid_as_index(tmp_path) -> None:
-    """A prepped ``cond`` whose pdgid column holds the vocabulary index generates what the same ``cond`` with the
+    """A prepped ``cond`` whose pdgid column holds the species index generates what the same ``cond`` with the
     pdgid does."""
     gen = _gen(tmp_path)
     cond = gen._model_cond(_cond(gen, 8), False)

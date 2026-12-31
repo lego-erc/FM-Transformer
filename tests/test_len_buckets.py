@@ -498,7 +498,7 @@ def test_the_pack_bucket_is_never_merged() -> None:
     lengths = torch.cat((torch.randint(4, 9, (1000,), generator=torch.Generator().manual_seed(0)),
                          torch.tensor([10, 15])))
     s = LengthBucketBatchSampler(lengths, (8, 12, 16), bs=4, max_tokens=64, min_batches=16, pack_delta=-1)
-    assert (s.bucket_of[:1000] == 0).all() and s.pack[2] > 0
+    assert (s.bucket_of[:1000] == 0).all() and s.n_batches[0] > 0
     assert s.bucket_of[1000:].tolist() == [2, 2]   # the longer buckets still merge among themselves
 
 

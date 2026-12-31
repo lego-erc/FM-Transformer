@@ -13,8 +13,8 @@ from pathlib import Path
 
 import torch
 
-from test_helpers import PACKED_COND, packed_prep, write_two_dirs
 from legofmt.data.load.packed import PackedData, load_dataset
+from test_helpers import PACKED_COND, packed_prep, write_two_dirs
 
 N_EVENTS, N_OUT = 200_000, 20
 FRAC = 0.02   # a mapped file counts the pages it touched (16 around each read) in its RSS: 0.1 of the events touch most
@@ -46,8 +46,8 @@ _RUN = textwrap.dedent("""
     import torch
     sys.path.insert(0, "tests")
     from test_helpers import packed_prep
-    from legofmt.data.load import packed
     from legofmt.data.load.packed import PackedData, load_dataset
+    from legofmt.rng import fixed_shuffle
 
     mode, path, frac = sys.argv[1], sys.argv[2], float(sys.argv[3])
     prep = packed_prep()
@@ -61,7 +61,7 @@ _RUN = textwrap.dedent("""
         ev = PackedData.from_dict(torch.load(path, map_location="cpu", weights_only=False))
         ev.norm_e(prep)
         if frac < 1.0:
-            ev = ev.select(packed._fixed_subset(len(ev), frac, "cpu"))
+            ev = ev.select(fixed_shuffle(len(ev))[:int(len(ev) * frac)])
     else:
         ev = load_dataset(path, prep=prep, frac=frac)
     peak = hwm() - base

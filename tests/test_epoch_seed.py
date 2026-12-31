@@ -1,5 +1,4 @@
-"""``epoch_seed``: the length-bucket sampler's shuffle seed of an epoch. ``seed + epoch`` drew one shuffle for
-``(seed, epoch + 1)`` and ``(seed + 1, epoch)``."""
+"""``epoch_seed``: the shuffle seed of an epoch, which the samplers of the training batches use."""
 
 from __future__ import annotations
 
@@ -9,7 +8,7 @@ from legofmt.data.load.loader import LengthBucketBatchSampler, epoch_seed
 
 
 def test_epoch_seed_no_collision() -> None:
-    """(seed, epoch) and (seed + 1, epoch - 1) used to draw one shuffle: ``seed + epoch`` is the same."""
+    """(seed, epoch) and (seed + 1, epoch - 1) give different shuffles, which ``seed + epoch`` would not."""
     assert all(epoch_seed(s, e + 1) != epoch_seed(s + 1, e) for s in range(5) for e in range(5))
     lengths, orders = torch.arange(64) % 7 + 3, []
     for seed, epoch in ((1, 2), (2, 1)):

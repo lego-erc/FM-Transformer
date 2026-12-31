@@ -6,8 +6,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from legofmt.data.struct import DataStruct, _F, set_layout
 from legofmt.data.load.packed import without
+from legofmt.data.struct import DataStruct, _F, set_layout
 
 
 def _interacting_only(ds):

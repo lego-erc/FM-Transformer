@@ -9,9 +9,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from test_helpers import prepped_padded
 from legofmt.data.load.packed import PACKED_FORMAT, PACKED_VERSION, PackedData, is_packed
 from legofmt.data.write.pack import concat, pack
+from test_helpers import prepped_padded
 
 CONDS = [("Density",), ("Density", "Z", "A", "Size")]
 
@@ -63,7 +63,8 @@ def test_concat_equals_packing_whole(cond) -> None:
 
 
 @pytest.mark.parametrize("cond", CONDS)
-@pytest.mark.parametrize("idx", [torch.tensor([5, 1, 2]), torch.tensor([], dtype=torch.long)])   # some events, none
+@pytest.mark.parametrize("idx", [torch.tensor([5, 1, 2]), torch.tensor([], dtype=torch.long),   # some events, none
+                                 torch.tensor([True, False, True, True, False, False])])        # those of a mask
 def test_select_equals_unpack_of_index(cond, idx) -> None:
     p = _pack(prepped_padded(cond, layers=True), cond, True)
     assert _equal(p.select(idx).unpack(), p.unpack(idx))

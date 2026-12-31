@@ -33,7 +33,6 @@ whole process; resolving a config and constructing a ``DataPrep`` or a ``Generat
 
 import torch
 from torch import Tensor
-from torch.utils.data._utils.collate import default_collate_fn_map   # temporary, for the last lines of this file
 
 EDEP_TOKEN = 1   # the place of the E_dep token
 
@@ -437,40 +436,7 @@ def with_dirs(x, tokens, mom=None, pos=None):
     return replace_channels(x, tokens, mom=mom, pos=pos)
 
 
-def cond_slot(name: str) -> int:
-    """Returns the index of the token that holds ``name``.
-
-    The first conditioning token is token 0; the others are shifted by one, because token 1 is E_dep.
-
-    Raises:
-        ValueError: ``name`` is not a conditioning value.
-    """
-    if name not in _COND_AT:
-        raise ValueError(f"{name!r} not in cond_scalars {cond_scalars()}")
-    return _COND_AT[name][0]
-
-
-def cond_channels(name: str) -> int | slice:
-    """Returns the channel of ``name`` in its token, or the slice of its channels when it has several values."""
-    _, c, w = _COND_AT[name]
-    return c if w == 1 else slice(c, c + w)
-
-
 def cond_positions() -> tuple[list[int], list[int]]:
     """Returns the token and the channel of every conditioning value, in the order of ``cond_scalars``."""
     at = [(s, c + k) for s, c, w in _COND_AT.values() for k in range(w)]
     return [s for s, _ in at], [c for _, c in at]
-
-
-def _collate(batch, *, collate_fn_map=None) -> DataStruct:
-    """Stacks single events to a batch: torch's default collate for a ``DataStruct``."""
-    e = [s.edep_layers for s in batch]
-    return DataStruct(
-        torch.stack([s.f.full  for s in batch]),
-        torch.stack([s.m.full  for s in batch]),
-        torch.stack([s.am.full for s in batch]),
-        None if e[0] is None else torch.stack(e),
-    )
-
-
-default_collate_fn_map[DataStruct] = _collate   # data/load/loader.py still needs it for ``batched_sampler: false``

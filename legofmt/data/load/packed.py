@@ -1,26 +1,24 @@
-"""A dataset without its padding (each event's real tokens plus where they start), and reading it from its file.
+"""A dataset without its padding: ``PackedData``, and ``load_dataset``, which reads one from its file.
 
-    load_dataset       a dataset directory or file -> PackedData, on the model scale
-    PackedData         the events; ``dataset[idx]`` pads a batch of them to a ``DataStruct``
-    EventView          some of a dataset's events, by index: the train / validation split, ``without``
-    without            the view without the pass-through events, the absorbed events or both
-                       (``model_conf.exclude_passthrough``, ``model_conf.exclude_absorbed``)
-    event_heads        every event cut to its prefix and incoming tokens, without padding it
-    is_packed          whether a loaded object is a packed dataset
-
-Everything in a padded ``(f, m, am)`` but its particle tokens follows from a few numbers per event and two template
-tokens:
+Padded tensors ``(f, m, am)`` repeat themselves: all prefix tokens are one template but for their values, all padding
+tokens another but for channel 0, and the masks follow from the number of tokens. A packed dataset holds each number
+once. Event ``i`` pads to
 
 ```
-prefix tokens    [prefix[i, j], *prefix_token[1:]]           a token holds one value each
-                 [*prefix[i, j, :W], *prefix_token[W:]]      a conditioning token holds several: W the most
-am               True on the first n_prefix + 1 + n_out tokens
-m                am, with its first n_prefix + 1 entries [0, 1, 0, ...]
-padding tokens   [pad_e0[i], *pad_token[1:]]
+        prefix tokens, j < n_prefix          the incoming and outgoing tokens     padding, up to L tokens
+f       [*prefix[i, j], *prefix_token[W:]]   tokens[offsets[i]:offsets[i + 1]]    [pad_e0[i], *pad_token[1:]]
+am      True                                 True                                 False
+m       loss_mask(am, n_prefix)
 ```
 
-Packing (``legofmt.data.write.pack``) copies those values, so ``unpack`` gives the padded tensors back bit for bit;
-it refuses tensors for which that would not hold.
+``W`` is the largest number of values that a prefix token holds. ``unpack`` builds the padded tensors; ``pack``
+(``data/write/pack.py``) takes them apart, and refuses any that ``unpack`` would not give back.
+
+``dataset[idx]`` is a batch of events, padded: a ``DataStruct``. An ``EventView`` is a part of a dataset, e.g. its
+validation events (``split_val``) or its events ``without`` the pass-throughs.
+
+This is how the events are stored. The packed rows of ``len_mode: pack``, several events in one row of the encoder's
+sequence, are something else (``cfm/packing.py``).
 """
 
 from __future__ import annotations
@@ -28,151 +26,57 @@ from __future__ import annotations
 import json
 import os
 import warnings
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cached_property
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from legofmt.data.struct import DataStruct, cond_channels, cond_slot, loss_mask, n_prefix
-from legofmt.legacy.dataset import PaddedData, token_names
+from legofmt.data.struct import DataStruct, _F, loss_mask, n_prefix, smallest_bucket   # n_prefix: temporary
+from legofmt.legacy.dataset import PaddedData, rename_old_fields
+from legofmt.rng import fixed_shuffle
 
-PACKED_FORMAT = "lego-packed"
+PACKED_FORMAT  = "lego-packed"
 PACKED_VERSION = 1
-
-
-def is_packed(obj) -> bool:
-    """Returns whether ``obj`` is a packed dataset as ``torch.load`` gives it (``PackedData.to_dict``)."""
-    return isinstance(obj, dict) and obj.get("format") == PACKED_FORMAT
 
 
 @dataclass
 class PackedData:
-    """A prepped dataset of N events without its padding; ``unpack`` pads events back to ``L`` tokens.
+    """N events with R particles in all, without their padding.
 
-    ``dataset[idx]`` with a batch of event indices gives a ``DataStruct``. The per-event accessors (``lengths``,
-    ``n_out``, ``edep``, ...) answer without padding anything; ``data`` materialises the whole padded dataset. Every
-    energy is in MeV as the file stores it, and on the model scale once ``norm_e`` has run; a file from before stores
-    the outgoing energy on the legacy log scale already (``out_energy_mev`` false).
+    The accessors (``lengths``, ``n_out``, ``edep``, ...) answer for all events without padding anything. Every energy
+    is in MeV as the file stores it, and on the model scale once ``norm_e`` has run.
     """
 
-    prefix: Tensor         # (N, n_prefix) channel 0 of the prefix tokens; (N, n_prefix, W) their first W channels,
-                           # when a conditioning token holds W > 1 values
+    prefix: Tensor         # (N, n_prefix) the prefix tokens' values; (N, n_prefix, W) when a token holds W > 1 of them
     tokens: Tensor         # (R, 8) the incoming and outgoing tokens of all events, back to back
     offsets: Tensor        # (N + 1,) event i's tokens are tokens[offsets[i]:offsets[i + 1]]
-    pad_e0: Tensor         # (N,) channel 0 of the event's padding tokens (NaN: the event has none)
-    pad_token: Tensor      # (8,) channels 1: of every padding token (channel 0: ``pad_e0``)
-    prefix_token: Tensor   # (8,) channels 1: (W:) of every prefix token (channel 0, 0:W: ``prefix``)
+    pad_e0: Tensor         # (N,) channel 0 of the event's padding tokens: 1 (in an older file a number that depends
+                           # on E_in); NaN: the event has no padding
+    pad_token: Tensor      # (8,) the token that all padding shares, but for channel 0 (``pad_e0``)
+    prefix_token: Tensor   # (8,) the token that all prefix tokens share, but for their values (channels 0 .. W - 1)
     n_prefix: int          # the number of prefix tokens
-    L: int                 # the tokens per event in the padded layout
+    L: int                 # the length that the events are padded to, in tokens
     edep_layers: Tensor | None = None   # (N, n_layers) the per-layer E_dep, when the dataset carries it
-    out_energy_mev: bool = False        # the outgoing energy is in MeV, until norm_e; false: a file from before
+    out_energy_mev: bool = False        # the outgoing energy is in MeV, until norm_e; an older file has it on the
+                                        # legacy log scale
     pdgid: Tensor | None = None         # (R,) int32 every token's exact PDG id (float32 rounds a nucleus' 10 digits)
     shuffled: bool = False              # the events are in random order, so its first events are a random subset
-    # The training's length buckets (``dl_conf.len_buckets``), set by the LightningModule; no field, so no file stores
-    # it. ``unpack`` pads a batch to the shortest of them that holds its longest event, the length the training trims
-    # it to, instead of to L. None: to L.
+    # The lengths a batch may be padded to (``dl_conf.len_buckets``), set by the LightningModule; None: L alone. It is
+    # no field, so no file stores it.
     len_buckets = None
 
     def __len__(self) -> int:
-        return self.prefix.shape[0]
+        return len(self.prefix)
 
     def __getitem__(self, idx: int | Tensor) -> DataStruct:
         return DataStruct(*self.unpack(idx))
 
-    @cached_property
-    def data(self) -> DataStruct:
-        """The whole dataset as padded tensors, materialised here, once."""
-        gb = len(self) * self.L * 41 / 1e9   # bytes per token of the padded tensors: f 8 * 4, m 8, am 1
-        warnings.warn(f"materialising the packed dataset as padded tensors (~{gb:.1f} GB); "
-                      "index it or use its accessors instead", UserWarning, stacklevel=3)
-        return DataStruct(*self.unpack())
-
-    # ---- per-event fields, without padding anything ------------------------------------------------------------
-
-    @property
-    def lengths(self) -> Tensor:
-        """Tokens per event in the padded layout (prefix + incoming + outgoing), (N,)."""
-        return self.n_prefix + self.offsets.diff()
-
-    @property
-    def n_out(self) -> Tensor:
-        """Outgoing particles per event, (N,)."""
-        return self.offsets.diff() - 1
-
-    @property
-    def prefix_values(self) -> Tensor:
-        """The prefix tokens' values of every event, (N, n_prefix, W): ``prefix`` as a view, W = 1 for a 2-D one."""
-        return torch.atleast_3d(self.prefix)
-
-    @property
-    def edep(self) -> Tensor:
-        """The E_dep token's value of every event, (N,)."""
-        return self.prefix_values[:, 1, 0]
-
-    def cond(self, name: str) -> Tensor:
-        """Returns the conditioning value(s) ``name`` of every event, (N,) or (N, cond_dim)."""
-        return self.prefix_values[:, cond_slot(name), cond_channels(name)]
-
-    @property
-    def incoming(self) -> Tensor:
-        """The incoming particle's token of every event, (N, 8)."""
-        return self.tokens[self.offsets[:-1]]
-
-    @property
-    def pdgids(self) -> Tensor:
-        """Every token's PDG id, (R,): the exact ``pdgid``, or channel 7 of a file without it."""
-        return self.tokens[:, 7] if self.pdgid is None else self.pdgid
-
-    def species_counts(self, ptypes: Tensor) -> Tensor:
-        """Counts the outgoing particles of each species per event, ``(N, len(ptypes))`` int16.
-
-        ```
-        counts[i, j] = the number of event i's outgoing tokens with pdgid ptypes[j]
-        ```
-
-        Raises:
-            ValueError: ``ptypes`` holds pdgid 0, which is the padding's.
-        """
-        ptypes = torch.as_tensor(ptypes)
-        if (ptypes == 0).any():
-            raise ValueError("pdgid 0 is the padding's: a padded file would count its padded tokens")
-        event, pid = self._outgoing()
-        return torch.stack([torch.bincount(event[pid == p], minlength=len(self)).to(torch.int16) for p in ptypes], -1)
-
-    def select(self, idx: Tensor) -> "PackedData":
-        """Returns the events ``idx`` (a 1-D index, repeats allowed) as a packed dataset of their own.
-
-        ```
-        lens[k]                   = offsets[idx[k] + 1] - offsets[idx[k]]        new event k is old event idx[k]
-        offsets'[k + 1]           = offsets'[k] + lens[k]
-        tokens'[offsets'[k] + r]  = tokens[offsets[idx[k]] + r]                   r < lens[k]
-        ```
-
-        Every tensor is a copy, the two template tokens too: none keeps a mapped file (``load_dataset``'s ``frac``) in
-        use.
-        """
-        idx = torch.as_tensor(idx, dtype=torch.long)
-        lens = self.offsets[idx + 1] - self.offsets[idx]
-        offsets = F.pad(lens.cumsum(0), (1, 0))
-        src = (self.offsets[idx] - offsets[:-1]).repeat_interleave(lens) + torch.arange(int(offsets[-1]))
-        return PackedData(prefix=self.prefix[idx], tokens=self.tokens[src], offsets=offsets, pad_e0=self.pad_e0[idx],
-                          pad_token=self.pad_token.clone(), prefix_token=self.prefix_token.clone(),
-                          n_prefix=self.n_prefix, L=self.L,
-                          edep_layers=None if self.edep_layers is None else self.edep_layers[idx],
-                          out_energy_mev=self.out_energy_mev, pdgid=None if self.pdgid is None else self.pdgid[src])
-
     def unpack(self, idx=slice(None)) -> tuple:
         """Pads the events ``idx`` to ``L`` tokens; with ``len_buckets``, to the shortest bucket that holds them all.
 
-        ```
-        f[i, j]    = [prefix[i, j], *prefix_token[1:]]       j < n_prefix
-                   = tokens[offsets[i] + j - n_prefix]       then the event's own lens[i] tokens
-                   = [pad_e0[i], *pad_token[1:]]             then padding, up to L
-        am[i, j]   = j < n_prefix + lens[i]                  lens[i] = offsets[i + 1] - offsets[i]
-        m          = loss_mask(am, n_prefix)
-        ```
+        Used for training on a dataset that is stored without its padding (e.g. ``__getitem__``).
 
         Args:
             idx: an index into the event axis (an int, a slice, an index tensor); what it selects is the batch shape.
@@ -181,50 +85,181 @@ class PackedData:
             ``(f, m, am)``: (..., L, 8) float32, (..., L) int64 and (..., L) bool; the events' ``edep_layers`` as a
             4th tensor when the dataset carries it.
         """
-        P, L, W = self.n_prefix, self.L, self.prefix_values.shape[-1]
-        start = self.offsets[:-1][idx]
-        lens = self.offsets[1:][idx] - start
+        P, L, W  = self.n_prefix, self.L, self.prefix_values.shape[-1]
+        start    = self.offsets[:-1][idx]
+        n_tokens = P + self.offsets[1:][idx] - start
         if self.len_buckets is not None:
-            buckets = torch.as_tensor(self.len_buckets)
-            L = min(L, int(buckets[torch.searchsorted(buckets, (lens + P).max())]))
-        f = torch.empty(*lens.shape, L, 8)
-        f[..., :P, :] = self.prefix_token                  # the prefix
-        f[..., :P, :W] = self.prefix_values[idx]
-        f[..., P:, :] = self.pad_token                     # the rest as padding ...
-        f[..., P:, 0] = self.pad_e0[idx].unsqueeze(-1)
-        am = torch.arange(L) < (lens + P).unsqueeze(-1)
-        valid = am[..., P:]                                # ... except the event's own tokens
-        f[..., P:, :][valid] = self.tokens[(start.unsqueeze(-1) + torch.arange(L - P))[valid]]
+            L = min(L, int(smallest_bucket(n_tokens.max(), self.len_buckets)))
+        am = torch.arange(L) < n_tokens.unsqueeze(-1)
+
+        f = torch.empty(*n_tokens.shape, L, 8)
+        prefix, particles = f.split((P, L - P), dim=-2)   # views
+        prefix[...]       = self.prefix_token
+        prefix[..., :W]   = self.prefix_values[idx]
+        particles[...]    = self.pad_token                # padding everywhere ...
+        particles[..., 0] = self.pad_e0[idx].unsqueeze(-1)
+
+        is_particle = am[..., P:]
+        stored_at   = start.unsqueeze(-1) + torch.arange(L - P)
+        particles[is_particle] = self.tokens[stored_at[is_particle]]   # ... but on the event's own tokens
+
         out = (f, loss_mask(am, P), am)
-        return out if self.edep_layers is None else out + (self.edep_layers[idx],)
+        return out if self.edep_layers is None else (*out, self.edep_layers[idx])
 
-    def norm_e(self, prep) -> None:
-        """Applies ``prep.norm_e`` to all events at once, in place: what it gives the padded tensors.
+    @cached_property
+    def data(self) -> DataStruct:
+        """The whole dataset as padded tensors: wraps ``unpack``, and warns of the memory they take.
 
-        ``prep.norm_e`` gets only the prefix and incoming tokens, padded, and the E_dep token, the incoming energy and
-        ``edep_layers`` are written back. The outgoing energy, in MeV, takes ``prep.norm_out_energy`` here, before the
-        incoming energy is written back: it reads it in MeV.
+        Cached, so that they are made only once.
+
+        Used for training the legacy model that predicts the incoming species (``inverse_tensors``).
         """
-        P, W = self.n_prefix, self.prefix_values.shape[-1]
-        pid_in = self.pdgids[self.offsets[:-1]]   # int32: exact (float32 merges d and t); a file without it: channel 7
-        f, _, _, *edep_layers = prep.norm_e(self._prefix_and_incoming(), inplace=True, out_mev=self.out_energy_mev,
-                                            pid_in=pid_in)
-        if self.out_energy_mev:
-            self._norm_out_energy(prep)
-        self.prefix = f[:, :P, :W].reshape(self.prefix.shape).clone()
-        self.tokens[self.offsets[:-1], 0] = f[:, P, 0]   # the incoming energy
-        if edep_layers:
-            self.edep_layers = edep_layers[0]
+        gb = len(self) * self.L * 41 / 1e9   # bytes per token of the padded tensors: f 8 * 4, m 8, am 1
+        warnings.warn(f"materialising the packed dataset as padded tensors (~{gb:.1f} GB); "
+                      "index it or use its accessors instead", UserWarning, stacklevel=3)
+        return DataStruct(*self.unpack())
 
-    def to_dict(self) -> dict:
-        """Returns the fields plus format and version: what a packed file stores."""
-        stored = {f.name: getattr(self, f.name) for f in fields(self)   # not the cached ``data``; ``shuffled`` only
-                  if f.name != "shuffled" or self.shuffled}               # when true, so older checkouts read the rest
-        return {"format": PACKED_FORMAT, "version": PACKED_VERSION, **stored}
+    # ---- per-event values, without padding anything ------------------------------------------------------------------
+
+    @property
+    def lengths(self) -> Tensor:
+        """Each event's number of tokens without padding, (N,): its prefix, incoming and outgoing tokens.
+
+        Used for batching events of similar length, which need little padding (``LEGOLtng``).
+        """
+        return self.n_prefix + self.offsets.diff()
+
+    @property
+    def n_out(self) -> Tensor:
+        """Outgoing particles per event, (N,).
+
+        Used for finding pass-through and absorbed events, which the flow need not learn (e.g. ``without``).
+        """
+        return self.offsets.diff() - 1
+
+    @property
+    def prefix_values(self) -> Tensor:
+        """The prefix tokens' values of every event, (N, n_prefix, W): ``prefix`` as a view, W = 1 for a 2-D one.
+
+        Used for reading datasets of cubes and of cuboids with the same code (e.g. ``unpack``).
+        """
+        return torch.atleast_3d(self.prefix)
+
+    @property
+    def edep(self) -> Tensor:
+        """The E_dep token's value of every event, (N,), a view.
+
+        Used for recognising pass-through events, which deposit nothing (e.g. ``passed_through``).
+        """
+        return _F(self.prefix_values).edep
+
+    def cond(self, name: str) -> Tensor:
+        """Returns the conditioning value(s) ``name`` of every event, (N,) or (N, cond_dim).
+
+        Used for conditioning the models on each event's material and size (``_load_events``, ``LEGOLtng``).
+        """
+        return _F(self.prefix_values).cond(name)
+
+    @property
+    def incoming(self) -> Tensor:
+        """The incoming particle's token of every event, (N, 8).
+
+        Used for conditioning the models on the incoming particle (``_load_events``, ``_prefix_and_incoming``).
+        """
+        return self.tokens[self.offsets[:-1]]
+
+    @property
+    def cut_after_incoming(self) -> DataStruct:
+        """Every event cut after its incoming token: its prefix and incoming tokens, (N, n_prefix + 1, 8).
+
+        Used for saving memory where only an event's conditions are needed (``nn_fit._cont_of_events``).
+        """
+        f  = self._prefix_and_incoming()
+        am = torch.ones(f.shape[:2], dtype=torch.bool)
+        return DataStruct(f, loss_mask(am, self.n_prefix), am, self.edep_layers)
+
+    @property
+    def pdgids(self) -> Tensor:
+        """Every token's PDG id, (R,): the exact ``pdgid``, or channel 7 of a file without it.
+
+        Used for telling nuclei apart, whose long PDG ids are rounded in the tokens (e.g. ``species_counts``).
+        """
+        return self.tokens[:, 7] if self.pdgid is None else self.pdgid
+
+    @property
+    def in_pdgid(self) -> Tensor:
+        """The incoming particle's PDG id of every event, (N,), as exact as ``pdgids``.
+
+        Used for making counts and energy limits depend on the incoming species (``_load_events``, ``norm_e``).
+        """
+        return self.pdgids[self.offsets[:-1]]
+
+    def species_counts(self, ptypes: Tensor) -> Tensor:
+        """Counts the outgoing particles of each species per event, ``(N, len(ptypes))`` int16.
+
+        Used for training the multiplicity models, which learn to sample these counts (``_load_events``).
+
+        Raises:
+            ValueError: ``ptypes`` holds pdgid 0, which is the padding's.
+        """
+        ptypes = torch.as_tensor(ptypes)
+        if (ptypes == 0).any():
+            raise ValueError("pdgid 0 is the padding's: a padded file would count its padded tokens")
+        event  = torch.arange(len(self)).repeat_interleave(self.n_out)   # of every outgoing particle
+        pid    = self.pdgids[_packed_outgoing_mask(self.offsets)]
+        counts = []
+        for p in ptypes:
+            n_of_p = torch.bincount(event[pid == p], minlength=len(self))
+            counts.append(n_of_p.to(torch.int16))
+        return torch.stack(counts, dim=-1)
+
+    # ---- some of the events ------------------------------------------------------------------------------------------
+
+    def select(self, idx: Tensor) -> PackedData:
+        """Returns the events ``idx`` (a mask, or a 1-D index, repeats allowed) as a packed dataset of their own.
+
+        Every tensor is a copy, the two template tokens too: none keeps a mapped file (``load_dataset``'s ``frac``) in
+        use.
+
+        Used for training on a part of a large dataset with only that part in memory (e.g. ``_random_subset``).
+        """
+        idx       = torch.as_tensor(idx)
+        start     = self.offsets[:-1][idx]
+        n_own     = self.offsets[1:][idx] - start
+        offsets   = F.pad(n_own.cumsum(0), (1, 0))
+        # token t of the selection, one of event k's, is token t + shift[k] of ``self``
+        shift     = start - offsets[:-1]
+        stored_at = torch.arange(int(offsets[-1])) + shift.repeat_interleave(n_own)
+        return replace(
+            self,
+            prefix=self.prefix[idx],
+            tokens=self.tokens[stored_at],
+            offsets=offsets,
+            pad_e0=self.pad_e0[idx],
+            pad_token=self.pad_token.clone(),
+            prefix_token=self.prefix_token.clone(),
+            edep_layers=None if self.edep_layers is None else self.edep_layers[idx],
+            pdgid=None if self.pdgid is None else self.pdgid[stored_at],
+            shuffled=False,
+        )
+
+    def in_random_order(self) -> PackedData:
+        """Returns the events in the order ``rng.fixed_shuffle``, marked ``shuffled``: wraps ``select``.
+
+        From a file in this order ``load_dataset``'s ``frac`` takes the same events as from the original one, and reads
+        only its start.
+
+        Used for loading a random part of a large dataset without reading all of it (e.g. ``scripts/gen_data.py``).
+        """
+        return replace(self.select(fixed_shuffle(len(self))), shuffled=True)
+
+    # ---- from the file, and to it ------------------------------------------------------------------------------------
 
     @classmethod
-    def from_dict(cls, d: dict) -> "PackedData":
+    def from_dict(cls, d: dict) -> PackedData:
         """Constructs the dataset from a packed file's dict.
+
+        Used for loading a dataset from disk, also an old one whose fields have other names (e.g. ``load_dataset``).
 
         Raises:
             ValueError: not a packed file of this version.
@@ -232,47 +267,84 @@ class PackedData:
         if not is_packed(d) or d.get("version") != PACKED_VERSION:
             raise ValueError(f"not a {PACKED_FORMAT} v{PACKED_VERSION} file: "
                              f"format={d.get('format')!r} version={d.get('version')!r}")
-        d = token_names(d)   # legacy: a file that names the fields ``rows`` / ``pad_row`` / ``prefix_row``
+        d = rename_old_fields(d)   # legacy: a file that names the fields ``rows`` / ``pad_row`` / ``prefix_row``
         return cls(**{k: v for k, v in d.items() if k not in ("format", "version")})
 
-    # ---- plumbing ------------------------------------------------------------------------------------------------
+    def norm_e(self, prep) -> None:
+        """Puts the energies on the model scale, in place, as ``prep.norm_e`` does for the padded tensors.
+
+        The outgoing energies are converted here, the others by ``prep.norm_e``, on the prefix and incoming tokens
+        alone.
+
+        Used for training models with different energy scales on the same dataset (``load_dataset``).
+        """
+        in_mev = self.out_energy_mev   # kept: ``_norm_out_energy`` resets the field
+        if in_mev:
+            self._norm_out_energy(prep)   # first, while the incoming energy they refer to is in MeV
+
+        layers = [] if self.edep_layers is None else [self.edep_layers]
+        batch  = (self._prefix_and_incoming(), None, None, *layers)   # no masks: a GiB for 20M events, and not read
+        # no outgoing tokens are in it: out_energy_mev only tells norm_e whether the file is an older one
+        f, _, _, *scaled_layers = prep.norm_e(batch, inplace=True, out_energy_mev=in_mev, pid_in=self.in_pdgid)
+
+        P, W = self.n_prefix, self.prefix_values.shape[-1]
+        self.prefix_values.copy_(f[:, :P, :W])
+        self.tokens[self.offsets[:-1], 0] = f[:, P, 0]   # the incoming tokens
+        if scaled_layers:
+            self.edep_layers = scaled_layers[0]
+
+    def to_dict(self) -> dict:
+        """Returns what a packed file stores: the format, its version and the fields.
+
+        Used for saving a dataset in a form that is recognised when it is loaded (e.g. ``scripts/gen_data.py``).
+        """
+        stored = {"format": PACKED_FORMAT, "version": PACKED_VERSION,
+                  **{field.name: getattr(self, field.name) for field in fields(self)}}
+        if not self.shuffled:
+            del stored["shuffled"]   # so that an older legofmt, which does not know the field, reads the file
+        return stored
+
+    # ---- plumbing ----------------------------------------------------------------------------------------------------
+
+    def _prefix_and_incoming(self) -> Tensor:
+        """Returns every event's prefix and incoming tokens, (N, n_prefix + 1, 8).
+
+        Shared by ``norm_e`` and ``cut_after_incoming``.
+        """
+        P, W = self.n_prefix, self.prefix_values.shape[-1]
+        f = torch.empty(len(self), P + 1, 8)
+        f[:, :P]     = self.prefix_token
+        f[:, :P, :W] = self.prefix_values
+        f[:, P]      = self.incoming
+        return f
 
     def _norm_out_energy(self, prep, block: int = 1 << 22) -> None:
-        """Puts every outgoing token's energy on the model scale, in place (``prep.norm_out_energy``), ``block`` events
-        at a time: its float64 temporaries stay a few GB for a 100M-event file."""
-        for a in range(0, len(self), block):
-            off = self.offsets[a:a + block + 1]
-            lo, hi = int(off[0]), int(off[-1])
-            tok, pid, first = self.tokens[lo:hi], self.pdgids[lo:hi], off[:-1] - lo   # views of this block's tokens
-            out = torch.ones(hi - lo, dtype=torch.bool)
-            out[first] = False   # an event's first token is its incoming particle
-            e_in, pid_in = (v.repeat_interleave(off.diff() - 1) for v in (tok[first, 0], pid[first]))
-            tok[out, 0] = prep.norm_out_energy(tok[out, 0], e_in, pid_in, pid[out])
-        self.out_energy_mev = False
+        """Puts every outgoing particle's energy on the model scale (``prep.norm_out_energy``), in place.
 
-    def _outgoing(self) -> tuple[Tensor, Tensor]:
-        """Returns each outgoing token's event index and pdgid, in token order."""
-        ev = torch.arange(len(self)).repeat_interleave(self.offsets.diff())
-        out = torch.ones(self.tokens.shape[0], dtype=torch.bool)
-        out[self.offsets[:-1]] = False   # an event's first token is its incoming particle
-        return ev[out], self.pdgids[out]
+        It takes ``block`` events at a time: the float64 temporaries stay a few GB for a file of 100M events.
 
-    def _prefix_and_incoming(self) -> tuple:
-        """Returns every event's prefix and incoming tokens as a padded batch ``(f, None, None[, edep_layers])``.
-
-        ``f`` is (N, n_prefix + 1, 8). The masks are None: ``norm_e`` does not read them, and for 20M events they
-        take a GiB.
+        Part of ``norm_e``.
         """
-        N, P, W = len(self), self.n_prefix, self.prefix_values.shape[-1]
-        v = torch.empty(N, P + 1, 8)
-        v[:, :P] = self.prefix_token
-        v[:, :P, :W] = self.prefix_values
-        v[:, P] = self.incoming
-        return (v, None, None) + (() if self.edep_layers is None else (self.edep_layers,))
+        for start in range(0, len(self), block):
+            offsets    = self.offsets[start:start + block + 1]
+            first, end = int(offsets[0]), int(offsets[-1])
+            energy     = self.tokens[first:end, 0]   # a view: the block's tokens
+            pid        = self.pdgids[first:end]
+            is_out     = _packed_outgoing_mask(offsets)
+
+            incoming = offsets[:-1] - first
+            n_out    = offsets.diff() - 1
+            e_in     = energy[incoming].repeat_interleave(n_out)   # of each outgoing particle's event
+            pid_in   = pid[incoming].repeat_interleave(n_out)
+            energy[is_out] = prep.norm_out_energy(energy[is_out], e_in, pid_in, pid[is_out])
+        self.out_energy_mev = False
 
 
 class EventView:
-    """The events ``idx`` of a dataset, without copying them: ``view[i]`` is ``ds[idx[i]]``."""
+    """A wrapper around a dataset, or another view, that shows only its events ``idx``: ``view[i]`` is ``ds[idx[i]]``.
+
+    Nothing is copied.
+    """
 
     def __init__(self, ds, idx: Tensor) -> None:
         self.ds, self.idx = ds, idx
@@ -283,43 +355,59 @@ class EventView:
     def __getitem__(self, i):
         return self.ds[self.idx[i]]
 
+    @property
+    def lengths(self) -> Tensor:
+        return self.ds.lengths[self.idx]
 
-def without(ds, passthrough: bool = False, absorbed: bool = False) -> EventView:
-    """Returns the view of ``ds`` without the events the flow does not train on.
+    @property
+    def cut_after_incoming(self) -> DataStruct:
+        return self.ds.cut_after_incoming[self.idx]
 
-    ```
-    passthrough   no deposit and exactly one outgoing particle      model_conf.exclude_passthrough
-    absorbed      no outgoing particle                               model_conf.exclude_absorbed
-    ```
+    @property
+    def edep_layers(self) -> Tensor:
+        return self.ds.edep_layers[self.idx]
+
+
+def passed_through(ds) -> Tensor:
+    """Returns which events of a dataset are pass-throughs, (N,) bool: no deposit and exactly one outgoing particle.
+
+    Used for leaving pass-through events to the multiplicity model (``without``, ``_load_events``).
     """
+    return (ds.edep <= 0) & (ds.n_out == 1)
+
+
+def without(ds, passthrough: bool = False, absorbed: bool = False):
+    """Returns ``ds`` without the events that the flow does not train on, as an ``EventView`` of the others.
+
+    ```
+    passthrough   ``passed_through``         model_conf.exclude_passthrough
+    absorbed      no outgoing particle       model_conf.exclude_absorbed
+    ```
+
+    With neither flag it is ``ds`` itself.
+
+    Used for training and testing the flow only on events that it has to generate (``LEGOLtng``).
+    """
+    if not (passthrough or absorbed):
+        return ds
     keep = torch.ones(len(ds), dtype=torch.bool)
     if passthrough:
-        keep &= (ds.edep.flatten() > 0) | (ds.n_out != 1)
+        keep &= ~passed_through(ds)
     if absorbed:
         keep &= ds.n_out > 0
     return EventView(ds, keep.nonzero(as_tuple=True)[0])
 
 
-def event_heads(ds) -> DataStruct:
-    """Returns every event of ``ds`` cut to its prefix and incoming tokens, ``(N, n_prefix + 1)``: the batch of all
-    its events trimmed to them, without padding an event to its outgoing tokens. For an ``EventView``, of its events.
-    """
-    if isinstance(ds, EventView):
-        return event_heads(ds.ds)[ds.idx]
-    if not isinstance(ds, PackedData):
-        return ds.trim(n_prefix() + 1)   # a padded dataset (legacy) holds them already
-    f, _, _, *edep_layers = ds._prefix_and_incoming()
-    am = torch.ones(f.shape[:2], dtype=torch.bool)
-    return DataStruct(f, loss_mask(am, ds.n_prefix), am, *edep_layers)
-
-
 def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu", shard=None, **cut_args) -> PackedData:
     """Loads a dataset file, puts its MeV values on the model scale and keeps a fixed fraction of its events.
 
+    Used for training and testing both models on stored Geant4 events (e.g. ``LEGOLtng``, ``_load_events``).
+
     Args:
         data:     a dataset directory (its packed file) or a ``.pt`` file, stored in MeV. Legacy: a padded file, the
-            padded tensors in memory, or a raw dict (cut with ``cut_args``).
+            padded tensors in memory, or a raw dict (cut with ``cut_args``; its energies stay in MeV).
         prep:     the ``DataPrep`` whose ``norm_e`` puts the MeV values on the model scale; None: read as stored.
+            A ``DataPrep`` also sets the token layout; without one, call ``set_layout`` before using a batch's names.
         frac:     the fraction of the events to keep, the same random subset every run (a ``shuffled`` file: its first
             events, read in one piece); None: all of them.
         device:   of ``frac``'s generator.
@@ -332,63 +420,93 @@ def load_dataset(data: str | dict | tuple, *, prep=None, frac=None, device="cpu"
     Raises:
         TypeError: a packed dataset not read from its file, or a ``prep`` without ``norm_e``.
     """
-    from_file, subset = isinstance(data, str), bool(frac and frac < 1.0)
+    from_file = isinstance(data, str)
+    subset    = bool(frac and frac < 1.0)
     if from_file:
-        data = torch.load(_dataset_file(data, shard), map_location="cpu", weights_only=False, mmap=subset)
+        data = torch.load(dataset_file(data, shard), map_location="cpu", weights_only=False, mmap=subset)
     if not is_packed(data):   # legacy: padded tensors, raw particles
-        return PaddedData.read(data, prep, frac, device, inplace=from_file, **cut_args)
+        return PaddedData.read(data, prep, frac, device, from_file=from_file, **cut_args)
 
-    _check_packed_args(from_file, prep)
-    events = PackedData.from_dict(data)
-    if subset and events.shuffled:   # before norm_e, which writes in place: the subset's tensors are copies
-        events = events.select(torch.arange(int(len(events) * frac)))   # the start of each mapped tensor only
-    elif subset:
-        s, order = _fixed_subset(len(events), frac, device).sort()   # read the mapped pages in file order,
-        events = events.select(s).select(order.argsort())            # then put the events in the subset's order
-    if prep is not None:
-        events.norm_e(prep)   # MeV -> the model scale
-    return events
-
-
-# ---- plumbing --------------------------------------------------------------------------------------------------------
-
-def _fixed_subset(n: int, frac: float, device) -> Tensor:
-    """Returns the indices of a random fraction ``frac`` of ``n`` events, the same every run."""
-    idx = torch.randperm(n, device=device, generator=torch.Generator(device=device).manual_seed(0))[:int(n * frac)]
-    return idx.cpu()
-
-
-def _check_packed_args(from_file: bool, prep) -> None:
-    """Raises if a packed dataset was not read from its file, or if ``prep`` has no ``norm_e``.
-
-    Raises:
-        TypeError: in either case.
-    """
     if not from_file:
         raise TypeError("a packed dataset is read from its file: pass the path")
     if prep is not None and not hasattr(prep, "norm_e"):
         raise TypeError("a packed dataset takes a prep with norm_e (a DataPrep) or none")
+    events = PackedData.from_dict(data)
+    if subset:
+        events = _random_subset(events, int(len(events) * frac), device)
+    if prep is not None:
+        events.norm_e(prep)   # in place: a subset's tensors are copies, not the mapped file
+    return events
 
 
-def _dataset_file(directory: str, shard: int | None = None) -> str:
-    """Returns the dataset file a path names: a ``.pt`` file as it is, a sharded directory's file of ``shard``, a
-    directory's packed file, else its padded one.
+def is_packed(obj) -> bool:
+    """Returns whether ``obj`` is a packed dataset as ``torch.load`` gives it (``PackedData.to_dict``).
+
+    Used for loading older kinds of datasets too, which hold padding or raw particles (e.g. ``load_dataset``).
+    """
+    return isinstance(obj, dict) and obj.get("format") == PACKED_FORMAT
+
+
+def dataset_file(path: str, shard: int | None = None) -> str:
+    """Returns the dataset file that ``path`` names, a ``.pt`` file or a dataset directory.
+
+    A file is taken as it is. Of a directory it is the file of ``shard``, or without one the packed file, or the padded
+    one where there is no packed file.
+
+    Used for naming a dataset in a config by its directory alone (``load_dataset``, ``scripts/preflight.py``).
 
     Raises:
         ValueError: the packed file is stale: it sits next to a padded one whose meta.json lacks ``"format": "packed"``
             (the padded file was written after it).
     """
-    if directory.endswith(".pt"):
-        return directory
+    if path.endswith(".pt"):
+        return path
     if shard is not None:
-        return f"{directory}/data_packed_{shard:02d}.pt"
-    packed, padded = directory + "/data_packed.pt", directory + "/data_prepped.pt"
+        return f"{path}/data_packed_{shard:02d}.pt"
+    packed, padded = f"{path}/data_packed.pt", f"{path}/data_prepped.pt"
     if not os.path.exists(packed):
         return padded
-    meta = directory + "/meta.json"
+    meta = f"{path}/meta.json"
     if os.path.exists(padded) and os.path.exists(meta):
         with open(meta) as fh:
             if json.load(fh).get("format") != "packed":
-                raise ValueError(f"{directory}: data_packed.pt is stale (meta.json was written for data_prepped.pt); "
+                raise ValueError(f"{path}: data_packed.pt is stale (meta.json was written for data_prepped.pt); "
                                  "delete it or pass the file explicitly")
     return packed
+
+
+# ---- plumbing --------------------------------------------------------------------------------------------------------
+
+def _packed_outgoing_mask(offsets: Tensor) -> Tensor:
+    """Returns the mask of the outgoing particles among the tokens of consecutive events: all but each event's first.
+
+    ``offsets`` is those events' part of ``PackedData.offsets``; the mask is over ``tokens[offsets[0]:offsets[-1]]``.
+
+    Shared by ``PackedData.species_counts`` and ``PackedData._norm_out_energy``.
+    """
+    n_tokens = int(offsets[-1] - offsets[0])
+    incoming = offsets[:-1] - offsets[0]
+    is_out   = torch.ones(n_tokens, dtype=torch.bool)
+    is_out[incoming] = False
+    return is_out
+
+
+def _random_subset(events: PackedData, n: int, device) -> PackedData:
+    """Returns ``n`` random events, the same every run; a memory-mapped file is read from front to back.
+
+    The first ones of a ``shuffled`` file are such a subset: only the start of each stored tensor is read.
+
+    Part of ``load_dataset``.
+    """
+    if events.shuffled:
+        return events.select(torch.arange(n))
+    chosen = fixed_shuffle(len(events), device)[:n].cpu()
+    in_file_order, order = chosen.sort()
+    subset = events.select(in_file_order)
+    return subset.select(order.argsort())   # in the order of ``chosen``
+
+
+# ---- temporary: old names that files still use until they change too -------------------------------------------------
+
+def event_heads(ds):
+    return ds.cut_after_incoming if hasattr(ds, "cut_after_incoming") else ds.trim(n_prefix() + 1)
