@@ -59,9 +59,8 @@ def test_factory_groups_and_scheduler_scales_both_lrs():
     assert opt.param_groups[1]["lr"] == pytest.approx(KW["adamw_lr"] * 0.5)
 
 
-def test_freezing_a_matrix_after_the_first_step_does_not_break_the_shape_cache() -> None:
-    """The shape groups index the parameters that carry a gradient: a cache keyed on the parameter group
-    alone goes stale when a 2-D parameter loses its gradient after the first step, and indexes past the end."""
+def test_a_matrix_can_be_frozen_after_the_first_step() -> None:
+    """The stacks hold the parameters that carry a gradient: they change when a matrix loses its own."""
     a, b, c = (torch.nn.Parameter(torch.randn(8, 4)) for _ in range(3))
     opt = muon_factory([a, b, c], lr=1e-3)
     for p in (a, b, c):
@@ -70,7 +69,7 @@ def test_freezing_a_matrix_after_the_first_step_does_not_break_the_shape_cache()
     b.requires_grad_(False); b.grad = None          # freeze one of the three
     for p in (a, c):
         p.grad = torch.randn_like(p)
-    opt.step()                                       # an IndexError with a cache per group
+    opt.step()
     assert torch.isfinite(a).all() and torch.isfinite(c).all()
 
 
