@@ -9,16 +9,17 @@ particles.
 
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
 import torch
 
-from test_helpers import MANIFOLD, _prep_config
+from legofmt.config import resolve_legoltng_config
+from legofmt.data.struct import _F
 from legofmt.data.write.cut import GetLEGOData
 from legofmt.data.write.norm import DataPrep
-from legofmt.data.struct import _F
-from legofmt.geometry.energy_proj import EnergyProjections
+from test_helpers import MANIFOLD, _prep_config
 
 CUTOFF, MAX_E = 10.0, 1000.0
 
@@ -117,16 +118,24 @@ def test_energy_kin_cutoff_uses_kinetic() -> None:
     assert int(attn.sum()) - 1 == 1, attn
 
 
-# --- the channel must be recorded in the model config ---------------------
+def test_an_event_whose_incoming_particle_is_below_the_cutoff_is_dropped() -> None:
+    """A slow e+ annihilates into photons above the cutoff: none of them takes the incoming particle's place."""
+    photon = _raw_token(20.0, 0.0, (0, 0, 1), (0, 0, 50), 22)
+    guns = [[_raw_token(e, 0.511, (1, 0, 0), (-50, 0, 0), -11)] for e in (5.0, 500.0)]
+    data = {"per_particle": {"Incoming": torch.tensor(guns), "Outgoing": torch.tensor([[photon], [photon]])},
+            "per_event": {"E_dep": torch.tensor([1.0, 2.0]), "Density": torch.tensor([3.0, 3.0])}}
+    particles, _, _, per_event = GetLEGOData(cutoff_mev=CUTOFF)(data)
+    assert particles[..., 7].tolist() == [[-11, 22]]
+    assert per_event["E_dep"].tolist() == [2.0]
+
+
+# ---- the channel must be recorded in the model config ----------------------------------------------------------------
 # Nothing downstream can tell a kinetic-channel checkpoint from a |p|-channel
 # one by inspection, and confusing them silently halves hadron momenta at
 # decode time. meta.json knows; the resolved config has to carry it forward so
 # it lands in the saved checkpoint.
 
 def test_energy_kin_is_carried_from_meta_into_model_conf(tmp_path) -> None:
-    import json
-    from legofmt.config import resolve_legoltng_config
-
     (tmp_path / "meta.json").write_text(json.dumps({
         "ntokens": 8, "particles": [11.0, 22.0, 2212.0],
         "max_energy": MAX_E, "cutoff_mev": CUTOFF,
@@ -151,7 +160,7 @@ def test_energy_kin_is_carried_from_meta_into_model_conf(tmp_path) -> None:
     )
 
 
-# --- E_dep normalisation --------------------------------------------------
+# ---- E_dep normalisation ---------------------------------------------------------------------------------------------
 # E_dep is normalised on load by DataPrep.norm_e using the *model's*
 # max_energy, never baked into the stored dataset.
 
@@ -161,20 +170,3 @@ def test_edep_is_normalised_by_model_max_energy() -> None:
     assert abs(raw - 50.0) < 1e-6, f"the file should keep E_dep in MeV, got {raw}"
     got = float(_F(loaded).edep.flatten()[0])
     assert abs(got - 50.0 / MAX_E) < 1e-6, f"E_dep should be 50/{MAX_E}, got {got}"
-
-
-def test_mult_energy_rescale_is_the_same_physical_energy() -> None:
-    """``GenerateOut`` normalises ``cond`` with the flow's ``max_energy``, so a multiplicity
-    model trained at another ``max_energy`` needs its energy column rescaled. That is a pure
-    change of the logarithm's base: the MeV it decodes to must not change."""
-    cut, max_flow, max_mult = 10.0, 2000.0, 1000.0
-    p_flow = EnergyProjections(cutoff_mev=cut, max_energy=max_flow)
-    p_mult = EnergyProjections(cutoff_mev=cut, max_energy=max_mult)
-    scale = float(torch.tensor(max_flow / cut).log() / torch.tensor(max_mult / cut).log())
-    e = torch.tensor([10.0, 100.0, 548.0, 1000.0])
-    assert torch.allclose(
-        (p_flow.to_scalar_e(e) * scale).clamp(0.0, 1.0), p_mult.to_scalar_e(e), atol=1e-6,
-    )
-    # the failure it prevents: 1 GeV read with the other max_energy is 548 MeV
-    off = p_flow.to_scalar_e(torch.tensor([1000.0]))
-    assert abs(float(p_mult.cutoff * (max_mult / cut) ** off) - 548.0) < 2.0

@@ -1,6 +1,6 @@
 """Exact PDG ids: a nucleus' 10-digit code is not exact in float32 (deuteron and triton both round to 1000010048), so a
 packed file keeps every token's id as int32 beside its float32 tokens, and ``LEGOLtng.setup`` turns them into
-vocabulary indices once (``rc.pdgid_is_idx``)."""
+species indices once (``rc.pdgid_is_idx``)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from dataclasses import replace
 
 import torch
 
-from test_helpers import _fake_batch, _tiny_config, prepped_padded
 from legofmt.data.load.packed import PackedData
 from legofmt.data.struct import DataStruct
 from legofmt.data.write.pack import concat, pack
 from legofmt.main.modules import LEGOLtng
+from test_helpers import _fake_batch, _tiny_config, prepped_padded
 
 D, T, ALPHA = 1000010020, 1000010030, 1000020040   # deuteron, triton, alpha
 P = 2                                               # prefix tokens of ("Density",)
@@ -59,7 +59,7 @@ def test_convert_pdgids_keeps_nuclei_of_the_vocabulary() -> None:
 
 
 def test_index_mode_step_matches_raw_ids() -> None:
-    """The same batch as raw ids and as vocabulary indices gives the same training loss."""
+    """The same batch as raw ids and as species indices gives the same training loss."""
     model = LEGOLtng(_tiny_config())
     raw = _fake_batch()
     idx = DataStruct(raw.f.full.clone(), raw.m.full, raw.am.full)

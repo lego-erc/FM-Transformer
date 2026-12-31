@@ -31,6 +31,21 @@ def _prep_config(**kw) -> dict:
             "energy_kin": True, **kw}
 
 
+def _fresh_config(data_dir, model_args: dict | None = None, **model_conf) -> dict:
+    """Returns the config of a new tiny flow on the dataset ``data_dir``.
+
+    The ``model_conf`` keywords are set on its ``model_conf``; ``model_args`` is merged into ``model_conf.model_args``.
+    """
+    return {"dl_conf": {"lds_args": {"data": str(data_dir), "cutoff_mev": 10.0}, "bs": 2, "num_workers": 0},
+            "val_conf": {"val_frac": 0.5, "seed": 0},
+            "base_conf": {"kappa": 8.0, "base_dist": "poles", "scale_dist": "uniform"},
+            "model_conf": {"manifold": MANIFOLD, "max_energy": 300.0,
+                           "model_args": {"h_dim": 16, "nlayers": 1, "nhead": 2, "in_dim": 7, "ff_mult": 1,
+                                          "dropout": 0.0, **(model_args or {})},
+                           **model_conf},
+            "opt_conf": {"opt": "schedulefree", "lr": 1e-3}}
+
+
 def _tiny_config(model_args: dict | None = None, **model_conf) -> dict:
     """Returns the checkpoint dict of a tiny flow: 2 layers, ``h_dim`` 16, pdgids [22, 211, 2212].
 

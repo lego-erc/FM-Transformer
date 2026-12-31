@@ -105,7 +105,7 @@ def _slab_event() -> tuple[torch.Tensor, torch.Tensor]:
 
 def test_prep_stores_positions_as_unit_box_directions() -> None:
     cc, e_kin = _slab_event()
-    pos = _prep(SLAB).cc_trafo(cc, e_kin=e_kin)[..., 4:7]
+    pos = _prep(SLAB).particle_tokens(cc, e_kin=e_kin)[..., 4:7]
     want = F.normalize(torch.tensor([[[1.0, 0.6, 0.0], [1.0, 0.8, 0.2]]]), dim=-1)
     assert torch.allclose(pos, want, atol=1e-5)
 
@@ -115,7 +115,7 @@ def test_prep_cube_box_matches_the_default() -> None:
     cc = cc.clone()
     cc[0, 0, 3:] = torch.tensor([-50.0, 30.0, 0.0])
     cc[0, 1, 3:] = torch.tensor([50.0, 40.0, 10.0])
-    assert torch.equal(_prep([100.0] * 3).cc_trafo(cc, e_kin=e_kin), _prep().cc_trafo(cc, e_kin=e_kin))
+    assert torch.equal(_prep([100.0] * 3).particle_tokens(cc, e_kin=e_kin), _prep().particle_tokens(cc, e_kin=e_kin))
 
 
 def test_generate_preps_the_incoming_like_prep(tmp_path) -> None:
@@ -165,7 +165,7 @@ def test_cuboid_dim_comes_from_meta(tmp_path) -> None:
 
 def test_to_cuboid_maps_stored_directions_back_onto_the_box() -> None:
     cc, e_kin = _slab_event()
-    pos = _prep(SLAB).cc_trafo(cc, e_kin=e_kin)[..., 4:7]
+    pos = _prep(SLAB).particle_tokens(cc, e_kin=e_kin)[..., 4:7]
     out = GeomTrafos().to_cuboid(torch.cat((torch.zeros_like(pos), pos), -1), d=torch.tensor(SLAB) / 2)[..., 3:]
     # the incoming particle is stored at the point where its ray leaves the cuboid, (5, 30, 0)
     assert torch.allclose(out, torch.tensor([[[5.0, 30.0, 0.0], [5.0, 40.0, 10.0]]]), atol=1e-4)
@@ -227,7 +227,7 @@ def test_prep_takes_a_cuboid_from_sizes_three_edges() -> None:
     assert torch.equal(_F(f).cond("A"), torch.full((2,), 39.95))
     yzx = cc[..., [1, 2, 0, 4, 5, 3]]   # the slab event in its sorted frame
     for b, edges, c in ((0, SLAB_SORTED, yzx), (1, CUBE, cc)):   # (each DataPrep sets the global layout: last)
-        want = _prep(edges).cc_trafo(c[b:b + 1], e_kin=e_kin[b:b + 1])[0]
+        want = _prep(edges).particle_tokens(c[b:b + 1], e_kin=e_kin[b:b + 1])[0]
         assert torch.allclose(f[b, 4:, :7], want, atol=1e-6)
 
 

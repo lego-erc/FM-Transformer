@@ -1,6 +1,8 @@
 """The cut on raw particles: the step before ``DataPrep.prep``.
 
-    {per_particle: {Incoming, Outgoing}, per_event}  ->  (particles, m, am, per_event)
+```
+{per_particle: {Incoming, Outgoing}, per_event}  ->  (particles, m, am, per_event)
+```
 
 A raw particle is ``[E_kin, p (3), x (3), pdgid]`` (MeV, mm). The particles of at least ``cutoff_mev`` move to the
 front of their event, and NaN pads the rest.
@@ -11,7 +13,7 @@ from torch import Tensor
 
 
 class GetLEGOData:
-    """The cut of a raw dataset at ``cutoff_mev``, padded with NaN.
+    """Cuts a raw dataset, whose events are padded with NaN, at the energy ``cutoff_mev``.
 
     Args:
         cutoff_mev:    the energy [MeV] below which a particle is dropped.
@@ -22,21 +24,22 @@ class GetLEGOData:
     """
 
     def __init__(self, cutoff_mev=10.0, min_particles=0, device="cpu", energy_kin=True, dtype=torch.float32):
-        self.cutoff_mev = cutoff_mev
+        self.cutoff_mev    = cutoff_mev
         self.min_particles = min_particles
-        self.dev = device
-        self.energy_kin = energy_kin
-        self.dtype = dtype
+        self.dev           = device
+        self.energy_kin    = energy_kin
+        self.dtype         = dtype
 
-    def __call__(self, data: dict, n_events: int | None = None) -> tuple[Tensor, Tensor, Tensor, dict]:
+    def __call__(self, data: dict) -> tuple[Tensor, Tensor, Tensor, dict]:
         """Drops the particles below ``cutoff_mev`` and the events left with at most ``min_particles`` particles.
 
-        The incoming particle is cut and counted like the others.
+        An event whose incoming particle is below the cutoff is dropped too.
+
+        Used for making a dataset whose particles all fit on the models' energy scales (e.g. ``scripts/gen_data.py``).
 
         Args:
-            data:     ``{per_particle: {Incoming, Outgoing}, per_event}``: (N, 1, 8) and (N, n, 8) raw particles, and
-                the per-event tensors by name.
-            n_events: keep a fixed random subset of this many events; None: all of them.
+            data: ``{per_particle: {Incoming, Outgoing}, per_event}``: (N, 1, 8) and (N, n, 8) raw particles, and the
+                per-event tensors by name.
 
         Returns:
             ``(particles, m, am, per_event)``: (N, 1 + n_out, 8) particles, the incoming one first and NaN as
@@ -44,33 +47,30 @@ class GetLEGOData:
         """
         raw       = data["per_particle"]
         particles = torch.cat((raw["Incoming"], raw["Outgoing"]), dim=-2).to(self.dtype)
-        per_event = data["per_event"]
         energy    = particles[..., 0] if self.energy_kin else particles[..., 1:4].norm(dim=-1)   # false: legacy
 
-        cut, n = _to_front(particles, keep=energy >= self.cutoff_mev)   # n: the particles kept, incoming included
-        events = n > self.min_particles
-        if n_events is not None:
-            events = _fixed_subset(events, n_events)
-        cut, per_event = cut[events], {k: v[events] for k, v in per_event.items()}
+        keep              = energy >= self.cutoff_mev
+        particles, n_kept = _to_front(particles, keep)
+        events            = keep[:, 0] & (n_kept > self.min_particles)   # keep[:, 0]: the incoming particle's
+        particles         = particles[events]
+        per_event = {k: v[events].to(self.dev) for k, v in data["per_event"].items()}
 
-        am = ~cut.isnan().any(-1)   # True on a real particle
-        m  = am.long()
-        m[:, 0] = 0                     # 1 on those the flow generates: all but the incoming one
-        return cut.to(self.dev), m.to(self.dev), am.to(self.dev), {k: v.to(self.dev) for k, v in per_event.items()}
+        am = ~particles.isnan().any(-1)   # True on a real particle
+        m  = am.long()                    # 1 on those that the flow generates:
+        m[:, 0] = 0                       # all but the incoming one
+        return particles.to(self.dev), m.to(self.dev), am.to(self.dev), per_event
 
 
 # ---- plumbing --------------------------------------------------------------------------------------------------------
 
 def _to_front(particles: Tensor, keep: Tensor) -> tuple[Tensor, Tensor]:
-    """Returns each event's kept particles moved to its front, NaN after them, and how many there are."""
-    n     = keep.sum(-1)
-    front = torch.arange(int(n.max()), device=n.device) < n.unsqueeze(1)   # the first n positions of each event
-    cut   = torch.full_like(particles[:, :int(n.max())], torch.nan)
-    cut[front] = particles[keep]
-    return cut, n
+    """Returns each event's kept particles moved to its front, NaN after them, and how many there are.
 
-
-def _fixed_subset(events: Tensor, n_events: int) -> Tensor:
-    """Returns the indices of ``n_events`` random events among those ``events`` marks, the same every run."""
-    events = events.nonzero()[:, 0]
-    return events[torch.randperm(len(events), generator=torch.Generator().manual_seed(0))[:n_events]]
+    Part of ``GetLEGOData.__call__``.
+    """
+    n_kept = keep.sum(-1)
+    most   = int(n_kept.max())
+    filled = torch.arange(most, device=n_kept.device) < n_kept.unsqueeze(1)   # each event's first n_kept places
+    front  = torch.full_like(particles[:, :most], torch.nan)
+    front[filled] = particles[keep]   # both masks go event by event, with n_kept entries in each
+    return front, n_kept

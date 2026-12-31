@@ -19,12 +19,10 @@ import json
 import pytest
 import torch
 
-from legofmt.data.write.norm import DataPrep
-from legofmt.data.struct import _F
-from legofmt.main.generate import GenerateOut
-from legofmt.main.modules import LEGOLtng
 from legofmt.config import resolve_legoltng_config
-
+from legofmt.data.struct import _F
+from legofmt.data.write.norm import DataPrep
+from legofmt.main.generate import GenerateOut
 from test_helpers import MANIFOLD, _fake_batch, _fill_edep, _gun_cond, _save_flow_ckpt, _save_mult_ckpt, _tiny_config
 
 
@@ -35,7 +33,7 @@ def _prep(margin: bool = True, edep_cap_odds: float | None = 1000.0, **model_con
 
 @pytest.fixture
 def gen(tmp_path) -> GenerateOut:
-    return GenerateOut(str(_save_flow_ckpt(tmp_path, LEGOLtng)), str(_save_mult_ckpt(tmp_path)), device="cpu")
+    return GenerateOut(str(_save_flow_ckpt(tmp_path)), str(_save_mult_ckpt(tmp_path)), device="cpu")
 
 
 def test_margin_species_keeps_the_log_token_for_the_others() -> None:
@@ -72,6 +70,13 @@ def test_zero_is_zero_and_the_cap_is_the_edge() -> None:
     assert u[0] == 0 and u[1] == 1 and u[2] == 1                     # no deposit stays 0; >= cap -> the edge u = 1
     E = dp.denorm_edep_margin(torch.tensor([-0.1, 1.0, 1.7]), e_in, pid)
     assert E[0] == 0 and (E[1:] == 1000.0).all()                     # the edge is the cap itself: a full absorption
+
+
+@pytest.mark.parametrize("margin", [True, False])
+def test_the_nan_of_a_failed_solve_decodes_to_nan(margin: bool) -> None:
+    """Not to 0 MeV, which looks like an event that deposits nothing."""
+    nan, e_in, pid = torch.tensor([[torch.nan], [1000.0], [11.0]])
+    assert _prep(margin).denorm_edep_margin(nan, e_in, pid).isnan()
 
 
 def test_the_scale_starts_at_e_min() -> None:
@@ -184,7 +189,8 @@ def test_g4_api_hands_out_the_log_scale_token(gen, monkeypatch) -> None:
 @pytest.mark.parametrize("pid, clamped", [(22, False), (2212, True)])
 def test_the_mev_clamp_applies_to_the_log_token_species_only(gen, monkeypatch, pid, clamped) -> None:
     """With ``edep_margin_species`` [11, -11, 22] a photon's margin token is capped by construction and left alone,
-    while a proton's layer-scale token is still clamped at E_in (+ its ``HAND_SET_EXCESS_MEV``, 0 for protons)."""
+    while a proton's layer-scale token is still clamped at E_in (+ its ``HAND_SET_EXCESS_LAYER_SCALE``, 0 for
+    protons)."""
     gen.dp.edep_margin, gen.dp.edep_margin_species = True, [11, -11, 22]
     monkeypatch.setattr(gen.model, "forward", _fill_edep(1.0))
     sols, _, _ = gen(_gun_cond(pid, batch=64))
@@ -197,11 +203,11 @@ def test_the_mev_clamp_applies_to_the_log_token_species_only(gen, monkeypatch, p
         assert (token[flowed] == 1.0).all()
 
 
-# --- data-driven margin: model_conf.edep_excess_mev ---------------------------------------------------------------
+# ---- data-driven margin: model_conf.edep_excess_mev ------------------------------------------------------------------
 # Per incoming species, the largest E_dep - E_in [MeV] in the training data (meta.json edep_excess_max_mev, written by
 # gen_data.py; for a dataset whose meta.json lacks the key, computed from data_prepped.pt when a fresh training
-# starts). It takes the place of the hand-set HAND_SET_MARGIN_MEV / HAND_SET_EXCESS_MEV; a checkpoint without it keeps
-# those constants.
+# starts). It takes the place of the hand-set HAND_SET_EXCESS_MARGIN_SCALE / HAND_SET_EXCESS_LAYER_SCALE; a checkpoint
+# without it keeps those constants.
 
 def _raw_file(e_in, pid, edep) -> torch.Tensor:
     """Returns the tokens of a stored file (before ``norm_e``): the incoming kinetic energy and E_dep in MeV."""

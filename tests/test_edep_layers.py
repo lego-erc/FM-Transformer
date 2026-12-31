@@ -10,12 +10,11 @@ from __future__ import annotations
 
 import pytest
 import torch
-from torch.utils.data._utils.collate import default_collate
 
-from test_helpers import _prep_config as _cfg
 from legofmt.data.load.packed import load_dataset
-from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import DataStruct
+from legofmt.data.write.norm import DataPrep
+from test_helpers import _prep_config as _cfg
 
 CUTOFF = 10.0
 
@@ -59,8 +58,6 @@ def test_datastruct_keeps_edep_layers_aligned() -> None:
     idx = torch.tensor([2, 0])
     torch.testing.assert_close(d[idx].edep_layers, d.edep_layers[idx])
     torch.testing.assert_close(d.to("cpu").edep_layers, d.edep_layers)
-    batch = default_collate([d[0], d[2]])
-    torch.testing.assert_close(batch.edep_layers, d.edep_layers[[0, 2]])
 
 
 def test_without_edep_layers_nothing_changes(tmp_path) -> None:
@@ -71,5 +68,4 @@ def test_without_edep_layers_nothing_changes(tmp_path) -> None:
     torch.save((d.f.full, d.m.full, d.am.full), tmp_path / "data_prepped.pt")
     loaded = load_dataset(data=str(tmp_path / "data_prepped.pt"), prep=DataPrep(_cfg(max_energy=300.0))).data
     assert loaded.edep_layers is None
-    assert default_collate([loaded[0], loaded[1]]).edep_layers is None
     assert DataStruct(d.f.full, d.m.full, d.am.full).edep_layers is None

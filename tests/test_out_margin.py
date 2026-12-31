@@ -8,7 +8,7 @@ e   = 1 - log(e_out / cutoff) / log(cap / cutoff)
 The log form of the margin scale, turned round, so that 0 is still the cap and 1 the cutoff: the legacy log scale with
 its top raised by the pair's margin. A pair without a margin keeps the legacy scale exactly, and the margin lets a decay
 or capture product carry more than E_in. A dataset stores the outgoing energy in MeV, and ``norm_e`` encodes it when
-the dataset is loaded; a file from before stores the legacy log scale, which only a model without the key can read.
+the dataset is loaded; an older file stores the legacy log scale, which only a model without the key can read.
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from legofmt.data.write.norm import DataPrep
 from legofmt.data.write.pack import pack
 from legofmt.main.generate import GenerateOut
 from legofmt.main.modules import LEGOLtng
-from test_helpers import (MANIFOLD, PACKED_COND, _gun_cond, _save_flow_ckpt, _save_mult_ckpt, packed_prep,
-                          prepped_padded, write_two_dirs)
+from test_helpers import (PACKED_COND, _fresh_config, _gun_cond, _prep_config, _save_flow_ckpt, _save_mult_ckpt,
+                          packed_prep, prepped_padded, write_two_dirs)
 
 CUT, E_IN = 0.1, 1000.0
 # pi+ decay at rest: nu_mu 29.8 MeV, then the mu+ decay's e+ up to 52.8 MeV
@@ -34,8 +34,7 @@ TABLE = {211: {14: 29.8, -11: 52.8, 22: 0.0}, 11: {22: 0.0}}
 
 
 def _prep(margin: bool = True, table=TABLE, cutoff: float = CUT) -> DataPrep:
-    return DataPrep({"cutoff_mev": cutoff, "manifold": MANIFOLD, "proj_ray": False, "cond_scalars": ["Density"],
-                     "max_energy": 2000.0, "out_margin": margin, "out_excess_mev": table})
+    return DataPrep(_prep_config(cutoff_mev=cutoff, max_energy=2000.0, out_margin=margin, out_excess_mev=table))
 
 
 def _t(*values: float) -> torch.Tensor:
@@ -47,7 +46,7 @@ def _scale(x: float, cap: float) -> float:
     return 1 - math.log(x / CUT) / math.log(cap / CUT)
 
 
-# ---- the scale ------------------------------------------------------------------------------------------------------
+# ---- the scale -------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("pid_out", [11.0, 22.0])
 def test_a_pair_without_a_margin_keeps_the_legacy_log_scale(pid_out: float) -> None:
@@ -105,6 +104,12 @@ def test_a_pair_missing_from_the_table_takes_the_widest_margin_of_its_incoming_s
     assert float(dp.norm_out_energy(_t(11.0), _t(10.0), _t(11), _t(2112))) == 0.0
 
 
+def test_an_empty_table_caps_every_particle_at_the_incoming_energy() -> None:
+    """No particle of another species leaves in the whole dataset, so it has no pair with a margin."""
+    dp = _prep(table={})
+    assert float(dp.norm_out_energy(_t(E_IN), _t(E_IN), _t(2212), _t(22))) == 0.0
+
+
 def test_without_the_key_the_legacy_log_scale() -> None:
     """``e = 1 - log(e_out / cutoff) / log(e_in / cutoff)``, held in [0, 1]: what a dataset stored before."""
     x = torch.tensor([0.1, 5.0, 500.0, 1000.0, 1200.0])
@@ -119,7 +124,7 @@ def test_the_key_needs_the_margins() -> None:
         _prep(table=None)
 
 
-# ---- the margins: the data's largest excess per pair ----------------------------------------------------------------
+# ---- the margins: the data's largest excess per pair -----------------------------------------------------------------
 
 def test_the_margins_are_the_data_maximum_per_pair() -> None:
     """Per pair of incoming and outgoing species, the largest ``e_out - e_in`` of a stored file, 0 where no particle
@@ -139,7 +144,7 @@ def test_the_margins_are_the_data_maximum_per_pair() -> None:
     assert got[11] == {22: 0.0}
 
 
-# ---- the dataset: stored in MeV, encoded when loaded ----------------------------------------------------------------
+# ---- the dataset: stored in MeV, encoded when loaded -----------------------------------------------------------------
 
 def _mev_dir(tmp_path):
     """Writes a dataset directory as ``scripts/gen_data.py`` does: the packed events in MeV, and meta.json with the
@@ -178,8 +183,8 @@ def test_norm_e_encodes_what_prep_writes() -> None:
     assert torch.equal(_F(f).out_energy[~real], stored.out_energy[~real])
 
 
-def test_a_dataset_from_before_cannot_take_the_margin_scale(tmp_path) -> None:
-    """A file from before stores the legacy log scale, clamped at E_in: the MeV that the margin scale needs are gone."""
+def test_an_older_dataset_cannot_take_the_margin_scale(tmp_path) -> None:
+    """An older file stores the legacy log scale, clamped at E_in: the MeV that the margin scale needs are gone."""
     pad, pk, _ = write_two_dirs(tmp_path)
     prep = packed_prep(out_margin=True, out_excess_mev={2212: {22: 0.0}})
     for d in (pad, pk):
@@ -197,19 +202,7 @@ def test_a_fresh_model_takes_the_margins_from_meta_json(tmp_path) -> None:
     assert len(model._train_ds) + len(model._val_ds) == 6
 
 
-def _fresh_config(data_dir, **model_conf) -> dict:
-    """Returns a fresh flow config on the dataset ``data_dir``, with the ``model_conf`` keys set."""
-    return {"dl_conf": {"lds_args": {"data": str(data_dir), "cutoff_mev": 10.0}, "bs": 2, "num_workers": 0},
-            "val_conf": {"val_frac": 0.34, "seed": 0},
-            "base_conf": {"kappa": 8.0, "base_dist": "poles", "scale_dist": "uniform"},
-            "model_conf": {"manifold": MANIFOLD, "max_energy": 300.0,
-                           "model_args": {"h_dim": 16, "nlayers": 1, "nhead": 2, "in_dim": 7, "ff_mult": 1,
-                                          "dropout": 0.0},
-                           **model_conf},
-            "opt_conf": {"opt": "schedulefree", "lr": 1e-3}}
-
-
-# ---- generation -----------------------------------------------------------------------------------------------------
+# ---- generation ------------------------------------------------------------------------------------------------------
 
 GEN_TABLE = {22: {211: 5.0}}   # the tiny flow's species: 22, 211, 2212
 
@@ -218,12 +211,12 @@ GEN_TABLE = {22: {211: 5.0}}   # the tiny flow's species: 22, 211, 2212
 def test_generated_energies_decode_between_the_scale_ends(tmp_path) -> None:
     """``dp.denorm_out_energy`` turns a generated outgoing energy into MeV: at most the pair's cap, and at least the
     cutoff, which e = 1 decodes to."""
-    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, LEGOLtng, out_margin=True, out_excess_mev=GEN_TABLE)),
+    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, out_margin=True, out_excess_mev=GEN_TABLE)),
                       str(_save_mult_ckpt(tmp_path)), device="cpu")
     out = gen.gen_model_w_g4_args(64, torch.tensor([[0.0, 0.0, -1.0]]), torch.tensor([[0.0, 0.0, 1.0]]),
                                   torch.tensor([150.0]), torch.tensor([1.0]), torch.tensor([1.0]), torch.tensor([22]))
     o = out["per_particle"]["Outgoing"]
-    pid = gen.pdgids_of(o[..., -1]).to(o)   # the species channel holds vocabulary indices
+    pid = gen.pdgids_of(o[..., -1]).to(o)   # the species channel holds species indices
     E = gen.dp.denorm_out_energy(o[..., 0], torch.full_like(pid[:, :1], 150.0), torch.full_like(pid[:, :1], 22.0), pid)
     cap = 150.0 + 5.0 * (pid == 211)
     real = pid != 0
@@ -234,7 +227,7 @@ def test_generated_energies_decode_between_the_scale_ends(tmp_path) -> None:
 @torch.no_grad()
 def test_the_legacy_energy_balance_refuses_the_margin_scale(tmp_path) -> None:
     """``odeint_conf.energy_balance`` decodes the outgoing energy on the legacy log scale."""
-    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, LEGOLtng, out_margin=True, out_excess_mev=GEN_TABLE)),
+    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, out_margin=True, out_excess_mev=GEN_TABLE)),
                       str(_save_mult_ckpt(tmp_path)), device="cpu")
     gen.model.rc.odeint_conf["energy_balance"] = True
     with pytest.raises(ValueError, match="energy_balance"):

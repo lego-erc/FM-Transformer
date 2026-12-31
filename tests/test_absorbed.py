@@ -18,8 +18,7 @@ import torch
 from legofmt.data.struct import _F
 from legofmt.main.generate import GenerateOut, absorbed_deposit
 from legofmt.main.modules import LEGOLtng
-from test_helpers import _gun_cond, _save_flow_ckpt, _save_mult_ckpt, _tiny_config, write_two_dirs
-from test_out_margin import _fresh_config
+from test_helpers import _fresh_config, _gun_cond, _save_flow_ckpt, _save_mult_ckpt, _tiny_config, write_two_dirs
 
 # the tiny configs here have a 10 MeV cutoff, at which the key warns (test_the_key_warns_at_a_high_cutoff)
 pytestmark = pytest.mark.filterwarnings("ignore:model_conf.exclude_absorbed:UserWarning")
@@ -36,7 +35,7 @@ def test_an_absorbed_event_deposits_everything() -> None:
 def test_absorbed_events_skip_the_flow_only_with_the_key(tmp_path, monkeypatch, exclude: bool) -> None:
     """Events 0 and 2 get no outgoing particle. With the key the flow sees only event 1, and the other two deposit
     their E_in; without it the flow generates all three, as it was trained to."""
-    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, LEGOLtng, exclude_absorbed=exclude)),
+    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, exclude_absorbed=exclude)),
                       str(_save_mult_ckpt(tmp_path)), device="cpu")
     seen = []
     monkeypatch.setattr(gen.model, "forward", lambda batch, *_, rng=None: seen.append(len(batch[0])) or batch)
@@ -60,7 +59,7 @@ def test_training_leaves_the_absorbed_events_out(tmp_path) -> None:
 def test_the_key_refuses_an_edep_ae() -> None:
     """An edep_ae samples the E_dep layers from the latents the flow generates, which an absorbed event never gets."""
     with pytest.raises(ValueError, match="exclude_absorbed"):
-        LEGOLtng(_tiny_config(exclude_absorbed=True, edep_ae={"path": "unused.pt"}))
+        LEGOLtng(_tiny_config(exclude_absorbed=True, edep_ae={"config": {"K": 2}, "state_dict": {}}))
 
 
 

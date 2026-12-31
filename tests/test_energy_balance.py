@@ -13,10 +13,11 @@ from __future__ import annotations
 import pytest
 import torch
 
-from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import _F, set_layout
+from legofmt.data.write.norm import DataPrep
 from legofmt.geometry.energy_proj import EnergyProjections
-from legofmt.legacy.generate import _balance_energy
+from legofmt.legacy.generate import _balance_energy, _exit_outward
+from legofmt.legacy.norm import HAND_SET_EXCESS_LAYER_SCALE
 
 CUT, MAX, EDEP_MIN = 0.1, 2000.0, 1e-6
 COND = ("Density", "Z", "A", "Size")
@@ -155,9 +156,8 @@ def test_edep_cap_covers_every_gun_species_above_geant4() -> None:
     """``GenerateOut`` caps E_dep at E_in + excess for every incoming species. The hand-set excess is never below the
     largest one Geant4 shows on the 0.1 MeV plates (n 2.3 MeV: capture; pi+ 70.5, pi- 142.5: the pion mass), and it
     is bounded, so a neutron or pion deposit cannot create energy in a chain."""
-    from legofmt.legacy.norm import HAND_SET_EXCESS_MEV
     g4_max = {11: 0.0, -11: 1.022, 22: 0.0, 2212: 0.001, 2112: 2.263, 211: 70.513, -211: 142.498}
-    assert all(HAND_SET_EXCESS_MEV.get(pid, -1.0) >= m - 1e-3 for pid, m in g4_max.items())
+    assert all(HAND_SET_EXCESS_LAYER_SCALE.get(pid, -1.0) >= m - 1e-3 for pid, m in g4_max.items())
 
 
 def test_padding_stays_padding(codec) -> None:
@@ -184,7 +184,6 @@ def _exit_event(tokens: list[tuple[list[float], list[float]]], L: int = 12) -> t
 def test_exit_momentum_is_mirrored_out_of_its_face() -> None:
     """A particle that leaves through a face moves outward (in Geant4 always). One that the flow sends back into its
     exit face would enter the next slab moving away from it: an input the multiplicity model was not trained on."""
-    from legofmt.legacy.generate import _exit_outward
     f = _exit_event([([0.6, 0.0, -0.8], [0.1, 0.2, 50.0]),    # +z face, moving -z: mirrored
                      ([0.6, 0.0, 0.8], [0.1, 0.2, 50.0]),     # +z face, moving +z: kept
                      ([-0.5, 0.5, 0.7], [1.0, 0.2, 0.3]),     # +x face, moving -x: mirrored

@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from test_helpers import MANIFOLD
 from legofmt.data.write.norm import DataPrep
+from test_helpers import MANIFOLD
 
 CFG = {
     "manifold": MANIFOLD,

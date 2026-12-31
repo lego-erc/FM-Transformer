@@ -13,17 +13,16 @@ from __future__ import annotations
 import pytest
 import torch
 
-from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import _F
+from legofmt.data.write.norm import DataPrep
 from legofmt.main.generate import GenerateOut
-from legofmt.main.modules import LEGOLtng
 from test_helpers import _fill_edep, _gun_cond, _save_flow_ckpt, _save_mult_ckpt
 
 
 @pytest.fixture(scope="module")
 def generator(tmp_path_factory: pytest.TempPathFactory) -> GenerateOut:
     tmp = tmp_path_factory.mktemp("ceiling_ckpts")
-    return GenerateOut(str(_save_flow_ckpt(tmp, LEGOLtng)), str(_save_mult_ckpt(tmp)), device="cpu")
+    return GenerateOut(str(_save_flow_ckpt(tmp)), str(_save_mult_ckpt(tmp)), device="cpu")
 
 
 @torch.no_grad()
