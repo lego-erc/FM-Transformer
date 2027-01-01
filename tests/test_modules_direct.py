@@ -216,7 +216,7 @@ def test_flow_map_ladder_is_anchored_at_zero() -> None:
     supervised, teacher = set(), set()
     orig = model.model.vf.forward
 
-    def spy(x, mask, attn_mask, types, pdgids_, t=None, d=None):
+    def spy(x, mask, attn_mask, types, pdgids_, t=None, d=None, **_):
         out = orig(x, mask, attn_mask, types, pdgids_, t=t, d=d)
         if d is not None:
             vals = {round(float(v), 8) for v in d.expand_as(mask)[mask == 1]}
@@ -333,7 +333,7 @@ def _steps_asked(model, calls: int = 40) -> tuple[set, set]:
     predicted, teacher = set(), set()
     orig = model.model.vf.forward
 
-    def spy(x, mask, attn_mask, types, pdgids_, t=None, d=None):
+    def spy(x, mask, attn_mask, types, pdgids_, t=None, d=None, **_):
         if d is not None:
             vals = {round(float(v), 8) for v in d.expand_as(mask)[mask == 1]}
             (predicted if torch.is_grad_enabled() else teacher).update(vals)
@@ -411,7 +411,7 @@ def _forward_log(model) -> list[tuple[bool, int, set]]:
     """Records every field call as (with gradient, events, the events told a step d > 0); returns the live list."""
     calls, orig = [], model.model.vf.forward
 
-    def spy(x, mask, attn_mask, types, pdgids_, t=None, d=None):
+    def spy(x, mask, attn_mask, types, pdgids_, t=None, d=None, **_):
         stepped = set() if d is None else set((d.reshape(len(d), -1)[:, 0] > 0).nonzero().flatten().tolist())
         calls.append((torch.is_grad_enabled(), len(x), stepped))
         return orig(x, mask, attn_mask, types, pdgids_, t=t, d=d)
@@ -532,23 +532,6 @@ def test_every_param_gets_grad_even_when_flow_map_is_gated_off(gs, learned_loss_
         model._step(_fake_batch(), 0).backward()
     missing = [n for n, p in model.named_parameters() if p.grad is None]
     assert not missing, f"global_step={gs} left params without grad: {missing}"
-
-
-def test_cond_init_scale_and_zero_biases() -> None:
-    """The embedding is the mean of three maps, indexed by the token's mask, type and pdgid, so each weight needs std
-    sqrt(3) x Xavier for the mean to be a Xavier map from ``in_dim`` to ``h_dim`` (``xavier_normal_`` on the 4-D
-    tensors takes its fan from dims 0 and 1 and comes out 17x too low). The biases start at zero: Xavier-sized random
-    biases are ~4x the signal from ``x``."""
-    vf = LEGOLtngVelocity(_tiny_config()).model.vf
-    h, ind = vf.h_dim, vf.in_dim
-    target = (2.0 / (ind + h)) ** 0.5
-    for name in ("cond_w_mask", "cond_w_types", "cond_w_pdgids"):
-        eff = getattr(vf, name).detach().std().item() * 3 ** 0.5 / 3
-        assert abs(eff - target) / target < 0.25, f"{name}: effective std {eff:.4f} vs {target:.4f}"
-    for name in ("cond_bi_mask", "cond_bi_types", "cond_bi_pdgids",
-                 "cond_bo_mask", "cond_bo_types", "cond_bo_pdgids"):
-        p = getattr(vf, name).detach()
-        assert float(p.abs().sum()) == 0.0, f"{name} is not zero-init"
 
 
 def test_flow_map_under_learned_loss_weights() -> None:

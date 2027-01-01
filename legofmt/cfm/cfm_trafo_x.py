@@ -1,50 +1,54 @@
-"""The flow's velocity field: a transformer over the event's padded token sequence.
+"""The flow's network: a transformer over the event's tokens that predicts their velocity.
 
 ```
-tokens     [z | g_1 .. g_K | c | x_1 .. x_L]           x: the event's tokens; optional: z, the event's latent,
-                                                       g, the geometry tokens, and c, the pooled conditioning scalars
+tokens     x_0 .. x_(L-1)                                       the event's tokens (data/struct.py)
 
-embed      h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])     c_ik: token i's mask value, type and species index (k = 1, 2, 3);
-                                                       W_k and b_k hold one linear map per value. No matmul here nor in
-                                                       the read-out: its TF32 or bf16 noise (~1e-3 of the input) is the
-                                                       size of the field's resolution floor
-           h_i = h_i + P [z_i, sin(f z_i), cos(f z_i)]  energy_feats, outgoing tokens: z_i its ln(E / cutoff), scaled;
-                                                       f log-spaced frequencies
-           h_z = lat_in z,   h_g = GeomEncoder(),   h_c = CondPool(conditioning scalars)
+time       emb(t, d) = sinusoid(t) + step_gain sin(d freqs_d)   t, d: the event's time and step size
+           emb_i     = emb(t, d) on a generated token, emb(1, 0) on a conditioning one
 
-time       h_i = h_i + emb_i,   emb_i = emb(t, d) on a generated token, emb(1, 0) on a conditioning one
-           emb(t, d) = sinusoid(t) + step_gain sin(d freqs_d)
+embed      h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik]) + emb_i      c_i1, c_i2, c_i3: token i's mask value, its type and
+                                                                its species index; W_k and b_k hold
+                                                                one projection into h_dim for each value of c_ik
 
-encoder    h = Encoder(h | emb)                         every block's adaptive RMSNorm / layer scale reads emb_i
+encoder    h   = Encoder(h | emb)                               every block's adaptive RMSNorm / layer scale reads emb_i
 
-read-out   v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])      on a generated token, 0 on a conditioning one
-           v_z = lat_out h_z
+read-out   v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])              on a generated token, 0 on a conditioning one
+
+project    v_i onto the tangent space at x_i                    by ``ProjectModel`` around it (project_model.py)
 ```
 
-A generated token (``mask == 1``) is one the flow moves: the outgoing tokens, the E_dep token, the latent. A
-conditioning token holds data and is not moved, so its time embedding is that of ``t = 1, d = 0``: the conditioning
-scalar tokens, the incoming token, the geometry tokens, ``c``. ``(t, d)`` is one time and one step size per event.
+A generated token (``mask == 1``) is one the flow moves: the outgoing tokens, the E_dep token. A conditioning token
+holds data and is not moved, so its time embedding is that of ``t = 1, d = 0``: the conditioning scalar tokens, the
+incoming token.
 
-Five parts are optional:
+The embedding and the read-out use no matmul: in TF32 or bf16 one is off by ~1e-3 of its input, as much as the smallest
+difference between two inputs that the network can resolve.
 
-    step_cond      the step size ``d`` of a flow-map step enters the time embedding
-    geom_encoder   K summary tokens of a layered stack (``geom_encoder.py``), prepended as conditioning tokens
-    lat_dim        the event's latent ``z`` (``model_conf.edep_ae``), prepended as one generated token
-    cond_pool      the conditioning scalars as one token ``c`` (``cond_pool.py``); their own tokens leave the sequence.
-                   Not together with ``geom_encoder`` (``config._check_lego``)
-    energy_feats   each outgoing token's energy in MeV, as ln(E / cutoff) and its sinusoids (``_energy_embed``): a line
-                   sits at one E but at an E_in-dependent value of the energy channel, which the linearly embedded
-                   inputs would have to resolve to ~1e-3. The map ``P`` starts at zero; ``LEGOLtng`` sets the energy
-                   scale the branch decodes E with
+Five parts are optional, each with its key of ``model_conf.model_args``:
 
-The encoder is an x-transformers ``Encoder``. The options ``time_cond: false``, per-token times, ``dim_in_out`` and
-``grad_ckpt`` are legacy (:mod:`legofmt.legacy.cfm_trafo_x`).
+```
+step_cond      the d term of emb(t, d)                          a flow map's step (flow_map.py)
+energy_feats   h_i = h_i + EnergyEmbed(x)_i                     an outgoing token's energy in MeV (energy_embed.py)
+cond_pool      h_0 = CondPool(scalars) + emb(1, 0)              the conditioning scalars as one token, in token 0's
+                                                                place; their other tokens leave (cond_pool.py)
+geom_encoder   h_g = GeomEncoder() + emb(1, 0)                  K conditioning tokens in front of the event's, a summary
+                                                                of a layered stack (geom_encoder.py); by default the
+                                                                scalars' tokens are masked out; not with cond_pool
+lat_dim        h_z = lat_in z + emb(t, d)                       one generated token in front of all: the event's latent
+               v_z = lat_out h_z                                z (edep_ae.py)
 
-``len_mode: pack`` runs the encoder on rows that hold several events each, with attention only within an event
-(``_packed``, ``packing.py``).
+sequence       [h_z | h_g1 .. h_gK | h_0, h_1 .. h_(L-1)]       what the encoder runs on; the last part with cond_pool:
+                                                                [h_0, E_dep, incoming, outgoing_1 ..]
+```
+
+The encoder is an x-transformers ``Encoder``. With ``len_mode: pack`` it runs on rows that hold several events each,
+with attention only within an event (``_packed``, ``packing.py``). The options ``time_cond: false``, ``dim_in_out``,
+``grad_ckpt`` and per-token times are legacy (``legacy/cfm_trafo_x.py``).
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -52,196 +56,105 @@ from torch import Tensor, nn
 from x_transformers import ContinuousTransformerWrapper, Encoder
 
 from legofmt.cfm.cond_pool import CondPool
+from legofmt.cfm.energy_embed import EnergyEmbed
+from legofmt.cfm.event_cond import patch_adaptive_norms, per_event_condition, slot_condition
 from legofmt.cfm.geom_encoder import GeomEncoder
-from legofmt.cfm.event_cond import per_event_condition, per_event_gammas, slot_condition
-from legofmt.compat import fp32_attention, legacy_param_rename, needs_fp32_attention
-from legofmt.data.write.norm import LnOutEnergy
-from legofmt.legacy.cfm_trafo_x import LegacyField
+from legofmt.cfm.packing import token_slots
+from legofmt.compat import fp32_attention_if_needed, rename_legacy_params
+from legofmt.data.struct import EDEP_TOKEN, n_prefix
+from legofmt.legacy.cfm_trafo_x import init_options, legacy_forward, needs_legacy
+
+_IN, _OUT = 0, 1   # ``cond_w_*`` holds a value's two projections along its second axis: W into h_dim, V out of it
 
 
-class CFMTrafo_x(LegacyField):
-    """The flow's velocity field: a transformer over the event's tokens (module docstring).
+class CFMTrafo_x(nn.Module):
+    """The flow's network: a transformer over the event's tokens (module docstring).
 
-    Its arguments are the config's ``model_conf.model_args`` (README); those it does not name go to the
-    x-transformers ``Encoder``.
+    Its arguments are the config's ``model_conf.model_args``; those it does not name go to the x-transformers
+    ``Encoder``, which needs an adaptive norm or layer scale (e.g. ``use_adaptive_rmsnorm: true``) to read the time.
+    The README lists them except ``nvtypes``, the number of mask values (2: conditioning and generated),
+    ``xavier_gain``, a factor on the initial projections, ``lat_dim``, which the config sets to the ``edep_ae``'s K, and
+    the legacy options. The token layout (``struct.set_layout``) must be the model's when it is built.
     """
 
     def __init__(
         self,
         h_dim: int = 256,
         *,
+        nlayers: int = 4,
         nhead: int = 8,
-        max_seq_l: int = 9,
-        nvtypes: int = 2,
-        ntypes: int | None = 4,
-        in_dim: int = 6,
         ff_mult: int = 1,
         dropout: float = 0.1,
-        nlayers: int = 4,
-        xavier_gain: float = 1.0,
+        max_seq_l: int = 9,
+        in_dim: int = 7,
+        nvtypes: int = 2,
+        ntypes: int | None = 4,
         npdgids: int = 1,
-        dim_in_out: int | None = None,
-        time_cond: bool = True,
+        xavier_gain: float = 1.0,
         step_cond: bool = False,
-        grad_ckpt: bool = False,
+        energy_feats: dict | None = None,
+        cond_pool: bool = False,
         geom_encoder: dict | None = None,
         lat_dim: int = 0,
-        cond_pool: int = 0,
-        energy_feats: dict | None = None,
+        time_cond: bool = True,
+        dim_in_out: int | None = None,
+        grad_ckpt: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
-        ntypes = ntypes if ntypes is not None else max_seq_l
-        self.h_dim     = h_dim
-        self.in_dim    = in_dim
-        self.max_seq_l = max_seq_l
-        self.nvtypes   = nvtypes
-        self.ntypes    = ntypes
-        self.npdgids   = npdgids
-        self.step_cond = step_cond
-        self.lat_dim   = lat_dim
+        self.h_dim    = h_dim
+        self.ntypes   = max_seq_l if ntypes is None else ntypes
+        self.npdgids  = npdgids
+        self.n_prefix = n_prefix()
+        scalar_tokens = [i for i in range(self.n_prefix) if i != EDEP_TOKEN]
+        self.register_buffer("scalar_tokens", torch.tensor(scalar_tokens), persistent=False)
 
-        self._add_geometry_tokens(geom_encoder, h_dim)   # ``model_args.geom_encoder``: ``self.geom``, None without one
-        # ``model_args.cond_pool``: the number of prefix tokens (the config sets it from ``true``), 0 without pooling.
-        # E_dep is token 1; every other prefix token holds one conditioning scalar
-        self.n_prefix  = cond_pool
-        self.cond_pool = CondPool(cond_pool - 1, h_dim) if cond_pool else None
+        # The parts, in the order that fixes the initial weights a seed gives.
+        self.geom      = GeomEncoder(h_dim=h_dim, **geom_encoder) if geom_encoder else None
+        self.cond_pool = CondPool(len(scalar_tokens), h_dim) if cond_pool else None
 
-        # the encoder
+        # the encoder; ``vf`` is a checkpoint key, and in ``ProjectModel`` the name of this whole network
         self.vf = ContinuousTransformerWrapper(
-            dim_in=dim_in_out,       # legacy; None: no linear map into and out of the encoder
-            dim_out=dim_in_out,
-            max_seq_len=max_seq_l,
-            emb_dropout=dropout,
-            use_abs_pos_emb=False,
-            attn_layers=Encoder(
-                dim=h_dim,
-                depth=nlayers,
-                heads=nhead,
-                attn_dropout=dropout,
-                ff_dropout=dropout,
-                ff_mult=ff_mult,
-                dim_condition=h_dim,
-                **kwargs,
-            ),
-        )
-        self._per_event_cond = self._patch_encoder(kwargs, time_cond)   # fp32 attention, per-event gammas
+            dim_in=dim_in_out, dim_out=dim_in_out,   # legacy; None: no projection into and out of the encoder
+            max_seq_len=max_seq_l, emb_dropout=dropout, use_abs_pos_emb=False,
+            attn_layers=Encoder(dim=h_dim, depth=nlayers, heads=nhead, ff_mult=ff_mult, dim_condition=h_dim,
+                                attn_dropout=dropout, ff_dropout=dropout, **kwargs))
+        fp32_attention_if_needed(self.vf, kwargs)
+        # whether the encoder's norms are patched to take an event's two conditions once, not per token (event_cond.py)
+        self._per_event_cond = time_cond and patch_adaptive_norms(self.vf.attn_layers)
 
-        # token embedding and read-out: for every value of the mask, the type and the pdgid, one linear map into the
-        # encoder (``cond_w_*[:, 0]``: W, ``cond_bi_*``: b) and one out of it (``cond_w_*[:, 1]``: V, ``cond_bo_*``: a)
-        self.cond_w_mask    = nn.Parameter(torch.empty(nvtypes, 2, h_dim, in_dim))
-        self.cond_bi_mask   = nn.Parameter(torch.empty(nvtypes, h_dim))
-        self.cond_bo_mask   = nn.Parameter(torch.empty(nvtypes, in_dim))
-        self.cond_w_types   = nn.Parameter(torch.empty(ntypes,  2, h_dim, in_dim))
-        self.cond_bi_types  = nn.Parameter(torch.empty(ntypes,  h_dim))
-        self.cond_bo_types  = nn.Parameter(torch.empty(ntypes,  in_dim))
-        self.cond_w_pdgids  = nn.Parameter(torch.empty(npdgids, 2, h_dim, in_dim))
-        self.cond_bi_pdgids = nn.Parameter(torch.empty(npdgids, h_dim))
-        self.cond_bo_pdgids = nn.Parameter(torch.empty(npdgids, in_dim))
-        self._register_load_state_dict_pre_hook(legacy_param_rename)
-
-        # the latent token (``model_conf.edep_ae``); its read-out starts at zero, so an untrained latent has no velocity
+        self.lat_dim = lat_dim
         if lat_dim:
             self.lat_in  = nn.Linear(lat_dim, h_dim)
             self.lat_out = nn.Linear(h_dim, lat_dim)
-            nn.init.zeros_(self.lat_out.weight)
+            nn.init.zeros_(self.lat_out.weight)   # an untrained latent has no velocity
             nn.init.zeros_(self.lat_out.bias)
+        self.energy = EnergyEmbed(h_dim, npdgids, **energy_feats) if energy_feats is not None else None
 
-        # ``model_args.energy_feats`` (n_freq, f_max; the config adds n_prefix): the energy scale (ln(max_energy / cutoff),
-        # margin(pid_in, pid_out) / cutoff per pair of species indices) is LEGOLtng's to set; the map starts at zero, so a
-        # fresh branch leaves the field as it is
-        self.energy = None
-        if energy_feats is not None:
-            self.energy_prefix = energy_feats["n_prefix"]
-            k = energy_feats.get("n_freq", 16)
-            freqs = 2 * torch.pi * energy_feats.get("f_max", 1024.0) ** (torch.arange(k) / (k - 1))   # 1 .. f_max
-            self.register_buffer("energy_freqs", freqs, persistent=False)
-            self.register_buffer("energy_lrange", torch.ones(()))
-            self.register_buffer("energy_margin", torch.zeros(npdgids, npdgids))
-            self.energy_zoom = None   # model_conf.energy_zoom's EnergyZoom, set by LEGOLtng._build_model; None: off
-            self.energy = nn.Linear(1 + 2 * k, h_dim)
-            nn.init.zeros_(self.energy.weight)
-            nn.init.zeros_(self.energy.bias)
+        # The projections into h_dim and out of it, a row per mask value, per type and per species: cond_w = [W, V],
+        # (rows, 2, h_dim, in_dim), cond_bi = b, (rows, h_dim), and cond_bo = a, (rows, in_dim).
+        size = (h_dim, in_dim, xavier_gain)
+        self.cond_w_mask,   self.cond_bi_mask,   self.cond_bo_mask   = _in_out_projections(nvtypes, *size)
+        self.cond_w_types,  self.cond_bi_types,  self.cond_bo_types  = _in_out_projections(self.ntypes, *size)
+        self.cond_w_pdgids, self.cond_bi_pdgids, self.cond_bo_pdgids = _in_out_projections(npdgids, *size)
+        self._register_load_state_dict_pre_hook(rename_legacy_params)
 
-        # Xavier's std times 3 ** 0.5: the mean of the three maps then has Xavier's std
-        w_std = xavier_gain * 3 ** 0.5 * (2.0 / (in_dim + h_dim)) ** 0.5
-        for p in (self.cond_w_mask, self.cond_w_types, self.cond_w_pdgids):
-            nn.init.normal_(p, std=w_std)
-        for p in (
-            self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids,
-            self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids,
-        ):
-            nn.init.zeros_(p)
-
-        # time embedding: sinusoids of t at frequencies from h_dim down to ~1e-4 h_dim; with ``step_cond`` a second set
-        # for d, behind a gain that starts at zero
+        # The time embedding: t's frequencies fall from h_dim to ~1e-4 h_dim, d's rise from 2 pi to 16 pi.
         self.register_buffer("freqs", h_dim * 1e-4 ** (torch.arange(h_dim) / h_dim))
-        self.register_buffer("mask_freqs", torch.arange(h_dim) % 2)
+        self.register_buffer("mask_freqs", torch.arange(h_dim) % 2)   # 1: the channel holds the sine, 0: the cosine
+        self.step_cond = step_cond
         if step_cond:
             self.register_buffer("freqs_d", 2 * torch.pi * 2 ** (torch.arange(h_dim) * 3.0 / h_dim), persistent=False)
             self.step_gain = nn.Parameter(torch.zeros(1))
 
-        self._init_legacy(time_cond, dim_in_out, grad_ckpt)
+        init_options(self, time_cond, dim_in_out, grad_ckpt)   # legacy
 
-    def _embed(self, x: Tensor, c: Tensor) -> Tensor:
-        """Embeds the tokens ``x`` (..., in_dim): ``h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])``, (..., h_dim).
+    # temporary: main/modules.py still sets the energy scale by these names
+    energy_lrange = property(lambda self: self.energy.log_range)
+    energy_margin = property(lambda self: self.energy.margin)
+    energy_zoom   = property(lambda self: self.energy.zoom, lambda self, zoom: setattr(self.energy, "zoom", zoom))
 
-        ``c`` (...) is the tokens' vocabulary entry (``_vocab``).
-        """
-        W = self._maps(c, self.cond_w_mask[:, 0], self.cond_w_types[:, 0], self.cond_w_pdgids[:, 0])
-        b = self._maps(c, self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids)
-        return ((W * x.unsqueeze(-2)).sum(-1) + b) / 3
-
-    def _energy_embed(self, x: Tensor, pdgids: Tensor, gen: Tensor, to_slots=None) -> Tensor:
-        """Embeds ln(E / cutoff) of the outgoing tokens, 0 on the others: (B, L, h_dim).
-
-        ```
-        ln(E/cut) = LnOutEnergy.inv(e)                         e: the energy channel; e_in: the incoming token's;
-                                                               margin: energy_margin[pid_in, pid_out]
-        z = ln(E/cut) / lrange                                 ~[0, 1]
-        P [z, sin(f z), cos(f z)]                              f = 2 pi (1 .. f_max), n_freq log-spaced
-        ```
-
-        With ``energy_zoom`` the generated (``gen``) outgoing tokens carry the zoomed energy ``u'``
-        (``LEGOLtng._zoom_energy``), so ``z`` is read from ``u = EnergyZoom.inv(u')``, the token's energy.
-        ``pdgids`` (B, L, 1) are species indices. ``to_slots`` (``_packed``) copies each token's ``z`` to its slot
-        before the embedding: then (R L + 1, h_dim).
-        """
-        P, pid = self.energy_prefix, pdgids[..., 0].long()
-        out = (torch.arange(x.shape[1], device=x.device) > P)[None, :, None]
-        if self.energy_zoom is not None:
-            u = self.energy_zoom.inv(x[..., :1])
-            x = torch.where(out & gen.unsqueeze(-1), torch.cat((u, x[..., 1:]), dim=-1), x)
-        ln_e = LnOutEnergy(x[:, P:P + 1, 0], self.energy_lrange, self.energy_margin[pid[:, P:P + 1], pid])
-        z   = torch.where(out, (ln_e.inv(x[..., 0]) / self.energy_lrange).unsqueeze(-1), 0.0)
-        z   = z.nan_to_num(0.0)                                  # padding slots
-        if to_slots is not None:
-            z, out = to_slots(torch.cat((z, out.expand_as(z).to(z.dtype)), dim=-1)).split(1, dim=-1)
-            out    = out > 0.5
-        ph  = z * self.energy_freqs
-        feats = torch.cat((z, ph.sin(), ph.cos()), dim=-1).double()
-        emb   = F.linear(feats, self.energy.weight.double(), self.energy.bias.double()).to(z.dtype)
-        return torch.where(out, emb, 0.0)
-
-    def _project_out(self, h: Tensor, gen: Tensor, c: Tensor) -> Tensor:
-        """Reads the velocity out of ``h`` (..., h_dim): ``v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])``, (..., in_dim).
-
-        Zero outside ``gen`` (...), the generated tokens; ``c`` as in ``_embed``.
-        """
-        V = self._maps(c, self.cond_w_mask[:, 1], self.cond_w_types[:, 1], self.cond_w_pdgids[:, 1])
-        a = self._maps(c, self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids)
-        return gen.unsqueeze(-1) * ((V * h.unsqueeze(-1)).sum(-2) + a) / 3
-
-    def _time_emb(self, t: Tensor, d: Tensor | None) -> Tensor:
-        """Computes ``emb(t, d) = sinusoid(t) + step_gain sin(d freqs_d)``: (..., h_dim) for ``t`` and ``d`` (...).
-
-        The ``d`` term is there only with ``step_cond`` and a ``d`` that is not None.
-        """
-        phase = t.unsqueeze(-1) * self.freqs
-        emb   = torch.where(self.mask_freqs.bool(), torch.sin(phase), torch.cos(phase))
-        if self.step_cond and d is not None:
-            emb = emb + self.step_gain * torch.sin(d.unsqueeze(-1) * self.freqs_d)
-        return emb
+    # ---- the velocity ------------------------------------------------------------------------------------------------
 
     def forward(
         self,
@@ -249,13 +162,15 @@ class CFMTrafo_x(LegacyField):
         mask: Tensor,
         attn_mask: Tensor,
         types: Tensor,
-        pdgids: Tensor | None,
+        pdgids: Tensor,
         t: Tensor | None = None,
         d: Tensor | None = None,
         z: Tensor | None = None,
         pack: tuple[Tensor, int] | None = None,
-    ) -> Tensor:
+    ) -> Tensor | tuple[Tensor, Tensor]:
         """Predicts the velocity ``v`` of every token.
+
+        Used for turning a sample of the prior into an event, step by step (``ProjectModel.forward``).
 
         Args:
             x:         (B, L, in_dim), the tokens.
@@ -263,194 +178,270 @@ class CFMTrafo_x(LegacyField):
             attn_mask: (B, L) bool, False on padding.
             types:     (1, L), each position's type index.
             pdgids:    (B, L, 1), each token's species index.
-            t:         (B or 1, 1), the event's time.
-            d:         (B or 1, 1), the event's step size; read only with ``step_cond``.
+            t:         (B or 1, 1), the event's time; None only with ``time_cond: false`` (legacy).
+            d:         (B or 1, 1), the event's step size; None: 0. Read only with ``step_cond``.
             z:         (B, lat_dim), the event's latent; only with ``lat_dim``.
-            pack:      ``(at, R)``: the encoder runs on R packed rows (``_packed``); None: on the events' own rows.
+            pack:      ``(first_slot, R)``: the encoder runs on R packed rows (``_packed``); None: on the events' own.
 
         Returns:
             ``v`` (B, L, in_dim), zero on conditioning tokens; with ``lat_dim`` the pair ``(v, v_z)``, ``v_z``
             (B, lat_dim) the latent's velocity.
         """
-        if self._needs_legacy(t, d): return self._legacy_forward(x, mask, attn_mask, types, pdgids, t, d, z)  # legacy
+        if needs_legacy(self, t, d): return legacy_forward(self, x, mask, attn_mask, types, pdgids, t, d, z)   # legacy
         if pack is not None: return self._packed(x, mask, attn_mask, types, pdgids, t, d, *pack)
-        gen          = mask == 1
-        c_con, c_gen = self._time_conditions(t, d, len(x))     # emb(1, 0), emb(t, d)
-        c            = self._vocab(mask, types, pdgids)
-        emb          = torch.where(gen.unsqueeze(-1), c_gen, c_con)
-        h            = self._embed(x, c) + emb
-        if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen)
-        h, emb, gen, attn_mask = self._with_extra_tokens(h, emb, gen, attn_mask, c_con, c_gen, z, x)   # [z | g | c | x]
-        h            = self._encode(h, emb, gen, attn_mask, c_con, c_gen)
-        v            = self._project_out(self._token_states(h, x.shape[1]), mask == 1, c)
-        return (v, self.lat_out(h[:, 0])) if self.lat_dim else v
+        gen              = mask == 1
+        entry            = self._table_entry(mask, types, pdgids)
+        emb_con, emb_gen = self._time_conditions(t, d, len(x))                    # emb(1, 0), emb(t, d)
+        emb              = torch.where(gen.unsqueeze(-1), emb_gen, emb_con)
+
+        h = self._embed(x, entry) + emb
+        if self.energy is not None: h = h + self.energy(x, pdgids, gen)
+
+        seq = EncoderInput(h, emb, gen, attn_mask)                                # the options make it [h_z | h_g | h]
+        if self.cond_pool is not None:
+            seq = self._pool_scalars(seq, x, emb_con)
+        if self.geom is not None:
+            if self.geom.hide_scalars: seq = seq.hide(self.scalar_tokens)
+            seq = seq.prepend(self.geom(), emb_con, generated=False)
+        if self.lat_dim:
+            h_z = self.lat_in(z.to(h.dtype)).unsqueeze(1)
+            seq = seq.prepend(h_z, emb_gen, generated=True)
+
+        condition = seq.emb                                                       # per token,
+        if self._per_event_cond:                                                  # or in three rows per event:
+            condition = per_event_condition(seq.emb, emb_con, emb_gen, seq.gen)   # emb_con, emb_gen and gen
+        h = self.vf.attn_layers(self.vf.emb_dropout(seq.h), mask=seq.attended, condition=condition)
+
+        v = self._read_out(self._align_with_batch(h, x.shape[1]), gen, entry)
+        if self.lat_dim:
+            h_z = h[:, 0]   # the latent's token is the first
+            return v, self.lat_out(h_z)
+        return v
 
     def _packed(self, x: Tensor, mask: Tensor, attn_mask: Tensor, types: Tensor, pdgids: Tensor, t: Tensor,
-                d: Tensor | None, at: Tensor, R: int) -> Tensor:
-        """Predicts ``forward``'s velocity with the encoder on ``R`` rows of L slots, several events per row.
+                d: Tensor | None, first_slot: Tensor, R: int) -> Tensor:
+        """Predicts the velocity as ``forward`` does, with the encoder on ``R`` rows of L slots, several events per row.
 
-        ```
-        slots     event b's sequence tokens take the slots at[b], at[b] + 1, ... of the R L slots (``packing.Packer``);
-                  slot R L, past the rows, takes the padding tokens and every token of an event with at[b] = R L
-        embed     forward's, per slot: each token's inputs (x, mask / type / species index, event, energy z) are copied
-                  to its slot first, as R L is well below B L
-        encoder   attention only within an event; a slot's condition is its event's emb(t, d) on a generated token,
-                  emb(1, 0) on a conditioning one (``event_cond.slot_condition``)
-        read-out  forward's, per slot, copied back to (B, L, in_dim); 0 on the tokens outside the sequence
-        ```
-        Arguments as ``forward``'s; not with ``geom_encoder`` or ``lat_dim`` (``config._check_lego``; generation:
-        ``Solvers._solve_by_length``).
+        The tokens are copied to their slots first and embedded there, as R L is well below B L. Event b's tokens take
+        consecutive slots from ``first_slot[b]`` on (``packing.token_slots``); an event with ``first_slot[b] = R L`` has
+        no place, and its velocity is 0. Arguments as ``forward``'s; not with ``geom_encoder`` or ``lat_dim``
+        (``legofmt/config_checks.py``; generation: ``Solvers._packs_rows``).
+
+        Part of ``forward``, for ``pack``: short events need little padding this way.
         """
-        B, L = mask.shape
-        gen, end = mask == 1, R * L
-        seq, pooled = attn_mask, 0
-        if self.cond_pool is not None:   # the scalar tokens leave the sequence, the pooled token takes slot at[b]
-            col = torch.arange(L, device=x.device)
-            seq, pooled = attn_mask & ((col == 1) | (col >= self.n_prefix)), 1
-        slot = torch.where(seq & (at < end).unsqueeze(1), (at + pooled).unsqueeze(1) + seq.cumsum(1) - 1, end).flatten()
-        to_slots = lambda q: q.new_zeros(end + 1, q.shape[-1]).index_copy(0, slot, q.flatten(0, 1))   # (B, L, C)
-        ev   = torch.arange(1, B + 1, device=x.device).view(B, 1).expand(B, L)    # 0 marks an empty slot
-        ids  = torch.stack((self._vocab(mask, types, pdgids), ev, torch.where(gen, ev, 0)), dim=-1)
-        x_s, (c_s, ev_s, pick) = to_slots(x), to_slots(ids).unbind(-1)
+        B, L             = mask.shape
+        gen              = mask == 1
+        entry            = self._table_entry(mask, types, pdgids)
+        event            = torch.arange(1, B + 1, device=x.device).unsqueeze(1).expand(B, L)   # b, counted from 1
+        emb_con, emb_gen = self._time_conditions(t, d, B)
 
-        c_con, c_gen = self._time_conditions(t, d, B)
-        table = torch.cat((c_con[:1, 0], c_gen[:, 0]))          # entry 0: emb(1, 0); entry b: event b's emb(t, d)
-        emb   = table.index_select(0, pick)                     # pick: a generated token's event, else 0
-        h     = self._embed(x_s, c_s) + emb
-        if self.energy is not None: h = h + self._energy_embed(x, pdgids, gen, to_slots)
+        # where the tokens go
+        in_sequence = attn_mask
+        if self.cond_pool is not None:   # the scalars are one token there, their first
+            in_sequence = attn_mask.index_fill(1, self.scalar_tokens[1:], False)
+        slots     = token_slots(in_sequence, first_slot, R)
+        per_token = torch.stack((entry, event, gen.long()), dim=-1)
+        slot_entry, slot_event, slot_gen = slots.pack(per_token).unbind(-1)    # (R L + 1,) each: every slot, then the
+                                                                               # extra one; all 0 in an empty slot
+
+        # embedded there
+        emb_table = torch.cat((emb_con[:1, 0], emb_gen[:, 0]))     # row 0: emb(1, 0), row b: event b's emb(t, d)
+        pick      = slot_event * slot_gen                          # each slot's row: b on a generated token, else 0
+        emb       = emb_table.index_select(0, pick)
+        h         = self._embed(slots.pack(x), slot_entry) + emb
+        if self.energy is not None:
+            log_energies = self.energy.log_energies(x, pdgids, gen)
+            h = h + self.energy.embed(slots.pack(log_energies))
         if self.cond_pool is not None:
-            values = torch.cat((x[:, :1, 0], x[:, 2:self.n_prefix, 0]), dim=1)
-            h    = h.index_copy(0, at, self.cond_pool(values).to(h.dtype)[:, 0] + c_con[:, 0])
-            ev_s = ev_s.index_copy(0, at, torch.arange(1, B + 1, device=x.device))
-        rows  = lambda q: q[:end].unflatten(0, (R, L))
-        ev_r  = rows(ev_s)
-        block = (ev_r.unsqueeze(2) == ev_r.unsqueeze(1)) & (ev_r > 0).unsqueeze(1)    # (R, L, L): one event, real key
-        condition = slot_condition(table, pick[:end]) if self._per_event_cond else rows(emb)
-        h = self.vf.attn_layers(self.vf.emb_dropout(rows(h)), attn_mask=block.unsqueeze(1), condition=condition)
-        v = self._project_out(h, rows(pick > 0), rows(c_s))
-        return torch.cat((v.flatten(0, 1), v.new_zeros(1, v.shape[-1]))).index_select(0, slot).view(B, L, -1)
+            pooled = self._pooled_token(x, emb_con)[:, 0]
+            h = h.index_copy(0, first_slot, pooled)            # an event's first slot is its first scalar's
+
+        # the encoder, with attention only within an event
+        row_event  = slots.rows(slot_event)                                    # (R, L)
+        same_event = (row_event.unsqueeze(2) == row_event.unsqueeze(1)) & (row_event > 0).unsqueeze(1)     # (R, L, L)
+        condition  = slots.rows(emb)                                           # per slot,
+        if self._per_event_cond:                                               # or as the table and each slot's row
+            condition = slot_condition(emb_table, pick[:-1])                   # ([:-1]: without the extra slot)
+        h = self.vf.attn_layers(self.vf.emb_dropout(slots.rows(h)), attn_mask=same_event.unsqueeze(1),
+                                condition=condition)
+
+        v = self._read_out(h, slots.rows(slot_gen), slots.rows(slot_entry))
+        return slots.unpack(v)
+
+    # ---- the embeddings and the read-out -----------------------------------------------------------------------------
+
+    def _embed(self, x: Tensor, entry: Tensor) -> Tensor:
+        """Embeds the tokens ``x`` (..., in_dim): ``h_i = mean_k(W_k[c_ik] x_i + b_k[c_ik])``, (..., h_dim).
+
+        ``entry`` (...) is each token's entry in the table of ``_look_up`` (``_table_entry``).
+
+        Shared by ``forward``, ``_packed`` and ``legacy_forward``.
+        """
+        W  = self._look_up(entry, self.cond_w_mask[:, _IN], self.cond_w_types[:, _IN], self.cond_w_pdgids[:, _IN])
+        b  = self._look_up(entry, self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids)
+        Wx = (W * x.unsqueeze(-2)).sum(-1)
+        return (Wx + b) / 3
+
+    def _read_out(self, h: Tensor, gen: Tensor, entry: Tensor) -> Tensor:
+        """Reads the velocity out of ``h`` (..., h_dim): ``v_i = mean_k(V_k[c_ik] h_i + a_k[c_ik])``, (..., in_dim).
+
+        Zero outside ``gen`` (...), the generated tokens; ``entry`` as in ``_embed``.
+
+        Shared by ``forward``, ``_packed`` and ``legacy_forward``.
+        """
+        V  = self._look_up(entry, self.cond_w_mask[:, _OUT], self.cond_w_types[:, _OUT], self.cond_w_pdgids[:, _OUT])
+        a  = self._look_up(entry, self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids)
+        Vh = (V * h.unsqueeze(-1)).sum(-2)   # V is stored transposed
+        return gen.unsqueeze(-1) * ((Vh + a) / 3)
+
+    def _time_emb(self, t: Tensor, d: Tensor | None) -> Tensor:
+        """Computes ``emb(t, d) = sinusoid(t) + step_gain sin(d freqs_d)``: (..., h_dim) for ``t`` and ``d`` (...).
+
+        ``d`` None is 0. Without ``step_cond`` there is no ``d`` term.
+
+        Used for telling the network the time and step size, as the velocity depends on both
+        (e.g. ``_time_conditions``).
+        """
+        phase   = t.unsqueeze(-1) * self.freqs
+        use_sin = self.mask_freqs.bool()
+        emb     = torch.where(use_sin, torch.sin(phase), torch.cos(phase))
+        if self.step_cond and d is not None:
+            emb = emb + self.step_gain * torch.sin(d.unsqueeze(-1) * self.freqs_d)
+        return emb
+
+    # ---- the encoder's sequence --------------------------------------------------------------------------------------
 
     @property
     def seq_delta(self) -> int:
-        """The tokens an event has in the encoder's sequence minus its tokens in the batch: with ``cond_pool`` its
-        ``n_prefix - 1`` scalar tokens are one pooled token."""
-        return 2 - self.n_prefix if self.cond_pool is not None else 0
+        """The change in an event's number of tokens from the batch to the encoder's sequence; 0 without ``cond_pool``.
 
-    # ---- plumbing -----------------------------------------------------------------------------------------------
+        ``cond_pool`` makes the conditioning scalars' tokens one: -3 for density, Z, A and size. The latent and geometry
+        tokens in front do not count.
 
-    def _add_geometry_tokens(self, geom_encoder: dict | None, h_dim: int) -> None:
-        """Builds ``self.geom``, the encoder of the geometry tokens (``model_args.geom_encoder``); None without one.
-
-        With ``hide_scalars`` the geometry tokens stand in for the conditioning scalar tokens, which are masked out of
-        the attention: ``geom_scalar_tokens``, the prefix tokens except the E_dep token (token 1).
+        Used for packing as many events into one row as really fit (e.g. ``Solvers._groups``).
         """
-        self.geom = None
-        if geom_encoder is not None:
-            g = dict(geom_encoder)
-            n_prefix, self.geom_hide = g.pop("n_prefix"), g.pop("hide_scalars")
-            self.register_buffer("geom_scalar_tokens", torch.tensor([0, *range(2, n_prefix)]), persistent=False)
-            self.geom = GeomEncoder(g.pop("layers"), h_dim, **g)
+        return 1 - len(self.scalar_tokens) if self.cond_pool is not None else 0
 
-    def _patch_encoder(self, kwargs: dict, time_cond: bool) -> bool:
-        """Patches the encoder: fp32 attention where the options ``kwargs`` need it, and the norms' per-event condition.
+    def _pooled_token(self, x: Tensor, emb_con: Tensor) -> Tensor:
+        """Pools the conditioning scalars of an event (density, Z, A, size, ...) into one token: (B, 1, h_dim).
 
-        Returns:
-            Whether the norms read the per-event condition (``event_cond.py``); never without ``time_cond``.
+        A wrapper around ``CondPool``: picks the scalars, each channel 0 of its own token in ``x``, and adds the time
+        embedding ``emb_con``. Shared by ``_pool_scalars`` and ``_packed``.
         """
-        if needs_fp32_attention(kwargs):
-            fp32_attention(self.vf)
-        return time_cond and per_event_gammas(self.vf.attn_layers)
+        return self.cond_pool(x[:, self.scalar_tokens, 0]).to(emb_con.dtype) + emb_con
 
-    def _maps(self, c: Tensor, mask: Tensor, types: Tensor, pdgids: Tensor) -> Tensor:
-        """Returns each token's sum of its three entries in the tables ``mask``, ``types``, ``pdgids`` (K_k, ...).
+    def _pool_scalars(self, seq: EncoderInput, x: Tensor, emb_con: Tensor) -> EncoderInput:
+        """Replaces the sequence's conditioning scalar tokens by the pooled token, which takes token 0's place.
 
-        One lookup in the table of every combination. With a lookup per table the backward adds thousands of tokens'
-        gradients to the 2 rows of ``mask``, which serialises them on the GPU.
+        Part of ``forward``.
         """
-        table = (mask[:, None, None] + types[:, None] + pdgids).flatten(0, 2)
-        return F.embedding(c, table.flatten(1)).unflatten(-1, table.shape[1:])
+        h = torch.cat((self._pooled_token(x, emb_con), seq.h[:, 1:]), dim=1)
+        return seq._replace(h=h).without(EDEP_TOKEN + 1, self.n_prefix)
 
-    def _vocab(self, mask: Tensor, types: Tensor, pdgids: Tensor) -> Tensor:
-        """Returns each token's entry in the table of all (mask value, type, species) combinations (``_maps``).
+    def _align_with_batch(self, h: Tensor, L: int) -> Tensor:
+        """Lines the encoder's output up with the batch's ``L`` tokens again: (B, L, h_dim).
 
-        Args:
-            mask:   (B, L), 1 on generated tokens.
-            types:  (1, L), each position's type index.
-            pdgids: (B, L, 1), each token's species index (``LEGOLtng.species_idx``); 0: unknown or padding.
+        The tokens put in front (latent, geometry) are cut off. The scalar tokens that ``_pool_scalars`` took out get 0:
+        no velocity is read from a conditioning token.
 
-        Returns:
-            (B, L), int64.
-        """
-        return (mask.long() * self.ntypes + types.long()) * self.npdgids + pdgids.reshape(mask.shape).long()
-
-    def _time_conditions(self, t: Tensor, d: Tensor | None, B: int) -> tuple[Tensor, Tensor]:
-        """Returns ``(c_con, c_gen)``: ``emb(1, 0)`` for conditioning tokens, ``emb(t, d)`` for generated ones.
-
-        Each is (B, 1, h_dim).
-        """
-        c_con = self._time_emb(t.new_ones(1, 1), None if d is None else d.new_zeros(1, 1)).expand(B, 1, -1)
-        c_gen = self._time_emb(t, d).expand(B, 1, -1)
-        return c_con, c_gen
-
-    def _with_extra_tokens(self, h: Tensor, emb: Tensor, gen: Tensor, attn_mask: Tensor, c_con: Tensor,
-                           c_gen: Tensor, z: Tensor | None, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Prepends the field's optional tokens to the sequence: ``[z | g | c | x]``.
-
-        The pooled token ``c`` and the geometry tokens ``g`` are conditioning tokens, the latent token ``z`` is a
-        generated one. With ``cond_pool`` the conditioning scalar tokens leave the sequence; with ``geom_hide`` they
-        stay and are masked out of the attention.
-
-        ``(h, emb, gen, attn_mask)`` is the sequence of the event's L tokens: their embeddings and time embeddings
-        (B, L, h_dim), the generated tokens and the attention mask (B, L). ``c_con`` and ``c_gen`` (B, 1, h_dim) are
-        ``emb(1, 0)`` and ``emb(t, d)``, ``z`` is the event's latent (B, lat_dim) or None. ``x`` are the tokens
-        (B, L, in_dim): channel 0 of a conditioning scalar token holds the scalar's value. Returns the four of the
-        sequence with the optional tokens.
-        """
-        seq = (h, emb, gen, attn_mask)
-        if self.cond_pool is not None:   # one conditioning token from the scalars' values, x[:, scalar tokens, 0]
-            P, values = self.n_prefix, torch.cat((x[:, :1, 0], x[:, 2:self.n_prefix, 0]), dim=1)
-            seq = _prepend(self.cond_pool(values).to(h.dtype), c_con, False,
-                           *(torch.cat((s[:, 1:2], s[:, P:]), dim=1) for s in seq))
-        if self.geom is not None:   # K conditioning tokens
-            if self.geom_hide:
-                seq = (h, emb, gen, attn_mask.index_fill(1, self.geom_scalar_tokens, False))
-            seq = _prepend(self.geom().to(h.dtype).expand(len(h), -1, -1), c_con, False, *seq)
-        if self.lat_dim:            # one generated token
-            seq = _prepend(self.lat_in(z.to(h.dtype)).unsqueeze(1), c_gen, True, *seq)
-        return seq
-
-    def _token_states(self, h: Tensor, L: int) -> Tensor:
-        """Returns the encoder's states (B, L, h_dim) of the event's own ``L`` tokens, without the prepended ones.
-
-        With ``cond_pool`` the conditioning scalar tokens were not in the sequence: their states are zero. They are
-        conditioning tokens, so ``_project_out`` reads no velocity from them.
+        Part of ``forward``.
         """
         if self.cond_pool is None:
             return h[:, -L:]
-        P    = self.n_prefix
-        own  = h[:, P - 1 - L:]   # the E_dep token, the incoming token, the outgoing tokens
-        gone = h.new_zeros(len(h), P - 2, h.shape[-1])
-        return torch.cat((gone[:, :1], own[:, :1], gone, own[:, 1:]), dim=1)
+        n_own      = L + self.seq_delta
+        own        = h[:, -n_own:]   # [pooled, E_dep, incoming, outgoing ..]: the others stood after E_dep
+        up_to_edep = own[:, :EDEP_TOKEN + 1]
+        after_edep = own[:, EDEP_TOKEN + 1:]
+        taken_out  = own.new_zeros(len(own), L - n_own, own.shape[-1])
+        return torch.cat((up_to_edep, taken_out, after_edep), dim=1)
 
-    def _encode(self, h: Tensor, emb: Tensor, gen: Tensor, attn_mask: Tensor, c_con: Tensor, c_gen: Tensor) -> Tensor:
-        """Runs the encoder on ``h`` with the time condition ``emb``, in its per-event form where the norms read that.
+    # ---- plumbing ----------------------------------------------------------------------------------------------------
 
-        ``c_con``, ``c_gen`` and ``gen`` build the per-event form (``event_cond.per_event_condition``).
+    def _table_entry(self, mask: Tensor, types: Tensor, pdgids: Tensor) -> Tensor:
+        """Returns each token's entry in the table of all (mask value, type, species) combinations (``_look_up``).
+
+        (B, L) int64, from ``forward``'s arguments. The species index is 0 on a prefix token, on an unknown species and
+        on padding.
+
+        Shared by ``forward``, ``_packed`` and ``legacy_forward``.
         """
-        h         = self.vf.emb_dropout(h)
-        condition = per_event_condition(emb, c_con, c_gen, gen) if self._per_event_cond else emb
-        return self.vf.attn_layers(h, mask=attn_mask, condition=condition)
+        species = pdgids.reshape(mask.shape).long()
+        return (mask.long() * self.ntypes + types.long()) * self.npdgids + species
+
+    def _look_up(self, entry: Tensor, by_mask: Tensor, by_type: Tensor, by_species: Tensor) -> Tensor:
+        """Looks up each token's combination of mask value, type and species in the embedding table.
+
+        The table has a row for every combination, ``by_mask[c_i1] + by_type[c_i2] + by_species[c_i3]``, and ``entry``
+        is the number of the token's row. A row is a projection, ``W`` or ``V`` (h_dim, in_dim), or its bias, ``b`` or
+        ``a``.
+
+        One lookup in the table of all combinations, not one in each of the three: the backward would then add thousands
+        of tokens' gradients to the 2 rows of ``by_mask``, which serialises them on the GPU.
+
+        Shared by ``_embed`` and ``_read_out``.
+        """
+        by_mask = by_mask.unsqueeze(1).unsqueeze(1)                    # (masks, 1, 1, *row)
+        by_type = by_type.unsqueeze(1)                                 # (types, 1, *row)
+        table   = (by_mask + by_type + by_species).flatten(0, 2)       # (entries, *row), in _table_entry's order
+        return F.embedding(entry, table.flatten(1)).unflatten(-1, table.shape[1:])
+
+    def _time_conditions(self, t: Tensor, d: Tensor | None, B: int) -> tuple[Tensor, Tensor]:
+        """Returns ``emb(1, 0)``, the conditioning tokens' time embedding, and ``emb(t, d)``, the generated ones'.
+
+        Each is (B, 1, h_dim).
+
+        Shared by ``forward`` and ``_packed``.
+        """
+        t_data  = t.new_ones(1, 1)
+        emb_con = self._time_emb(t_data, None)
+        emb_gen = self._time_emb(t, d)
+        return emb_con.expand(B, 1, -1), emb_gen.expand(B, 1, -1)
 
 
-# ---- plumbing ------------------------------------------------------------------------------------------------------
+class EncoderInput(NamedTuple):
+    """The encoder's input, ``n`` tokens per event."""
+    h:        Tensor   # (B, n, h_dim), the embedded tokens
+    emb:      Tensor   # (B, n, h_dim), their time embeddings, which h includes: the condition of the encoder's norms
+    gen:      Tensor   # (B, n) bool, the generated tokens
+    attended: Tensor   # (B, n) bool, the tokens that are attended to
 
-def _prepend(tokens: Tensor, c: Tensor, generated: bool, h: Tensor, emb: Tensor, gen: Tensor, attn_mask: Tensor):
-    """Prepends ``tokens`` (B, n, h_dim) to the sequence ``(h, emb, gen, attn_mask)`` and returns the longer one.
+    def prepend(self, tokens: Tensor, emb: Tensor, generated: bool) -> EncoderInput:
+        """Puts ``tokens`` (B or 1, K, h_dim) in front of the sequence and adds their time embedding ``emb`` to them.
 
-    The time embedding ``c`` (B, 1, h_dim) is added to them. They are attended to, and are generated tokens if
-    ``generated``, conditioning tokens otherwise.
+        ``emb`` is (B, 1, h_dim); ``generated`` tells whether the flow generates these tokens.
+
+        Used for layered targets, which need extra tokens for the layers and their deposits (``CFMTrafo_x.forward``).
+        """
+        K   = tokens.shape[1]
+        emb = emb.expand(-1, K, -1)
+        return EncoderInput(h=torch.cat((tokens.to(self.h.dtype) + emb, self.h), dim=1),
+                            emb=torch.cat((emb, self.emb), dim=1),
+                            gen=F.pad(self.gen, (K, 0), value=generated),
+                            attended=F.pad(self.attended, (K, 0), value=True))
+
+    def without(self, start: int, end: int) -> EncoderInput:
+        """Takes the tokens ``start`` .. ``end - 1`` out.
+
+        Used for not spending time on tokens that the encoder can do without (``CFMTrafo_x._pool_scalars``).
+        """
+        return EncoderInput(*(torch.cat((s[:, :start], s[:, end:]), dim=1) for s in self))
+
+    def hide(self, tokens: Tensor) -> EncoderInput:
+        """Masks the tokens at the positions ``tokens`` out of the attention; they stay in the sequence.
+
+        Used for describing a layered target by its layers, not by one material (``CFMTrafo_x.forward``).
+        """
+        return self._replace(attended=self.attended.index_fill(1, tokens, False))
+
+
+def _in_out_projections(n: int, h_dim: int, in_dim: int, gain: float) -> tuple[nn.Parameter, ...]:
+    """Creates a projection into ``h_dim``, ``W x + b``, and one out of it, ``V h + a``, for each of ``n`` values.
+
+    Returns ``[W, V]`` (n, 2, h_dim, in_dim), ``b`` (n, h_dim) and ``a`` (n, in_dim). ``W`` and ``V`` have ``3 ** 0.5``
+    times Xavier's std, so that the mean of three projections has Xavier's; the biases start at zero.
+
+    Part of ``CFMTrafo_x.__init__``: one call each for the mask values, the types and the species.
     """
-    n = tokens.shape[1]
-    c = c.expand(-1, n, -1)
-    return (torch.cat((tokens + c, h), dim=1), torch.cat((c, emb), dim=1),
-            F.pad(gen, (n, 0), value=generated), F.pad(attn_mask, (n, 0), value=True))
+    xavier_std = (2.0 / (in_dim + h_dim)) ** 0.5
+    W_and_V    = torch.empty(n, 2, h_dim, in_dim).normal_(std=gain * 3 ** 0.5 * xavier_std)
+    return nn.Parameter(W_and_V), nn.Parameter(torch.zeros(n, h_dim)), nn.Parameter(torch.zeros(n, in_dim))

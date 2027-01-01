@@ -369,13 +369,6 @@ def _rename(conf: dict, names: dict[str, str]) -> None:
 
 # ---- temporary: old names that files still use until they change too -------------------------------------------------
 
-def legacy_param_rename(state_dict, prefix, *_) -> None:
-    """``rename_legacy_params``, but the two energy buffers keep their old names, as in the network until it changes."""
-    kept = {k: state_dict.pop(k) for k in (prefix + "energy_lrange", prefix + "energy_margin") if k in state_dict}
-    rename_legacy_params(state_dict, prefix)
-    state_dict.update(kept)
-
-
 def needs_fp32_attention(model_args: dict) -> bool:
     """Returns whether a model needs fp32 attention: ``attn_qk_norm`` with a scale above ``FP32_ATTN_QK_SCALE``."""
     return bool(model_args.get("attn_qk_norm")) and model_args.get("attn_qk_norm_scale", 10) > FP32_ATTN_QK_SCALE

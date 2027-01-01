@@ -27,7 +27,7 @@ class _Recorder(torch.nn.Module):
     """A stand-in for the field: it keeps the state it is called with and returns ``V_FIELD`` everywhere."""
     step_cond = False
 
-    def forward(self, x, mask, attn_mask, types, pdgids, t=None, d=None):
+    def forward(self, x, mask, attn_mask, types, pdgids, t=None, d=None, **_):
         self.seen = x.clone()
         return torch.full_like(x, V_FIELD)
 
@@ -139,7 +139,6 @@ def test_the_border_can_be_differentiated_through() -> None:
     ``-1 / (1 - t)`` in the energy, and no gradient is NaN."""
     ds, x = _state()
     on = _flow(True)
-    on.model.no_detach = True
     x.requires_grad_(True)
     v = on.model(x, torch.full((2, 1), 0.5), **_vf_kwargs(on, ds))
     (grad,) = torch.autograd.grad(_F(v).out_energy.sum(), x)
@@ -178,7 +177,7 @@ def test_a_solve_that_the_field_pushes_out_ends_on_the_border() -> None:
     ends = {}
     for border in (True, False):
         m = _flow(border)
-        m.model.vf.forward = lambda x, *a, t=None, d=None: torch.full_like(x, -1.3)
+        m.model.vf.forward = lambda x, *_, **__: torch.full_like(x, -1.3)
         ends[border] = _F(m.solve(ds, x_init=x0, method="euler", step_size=0.25)).out_energy
 
     assert _is(ends[False], [[-0.8, -0.8]] * 2)

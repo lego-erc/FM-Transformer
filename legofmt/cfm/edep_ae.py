@@ -9,33 +9,23 @@ decode    a_l, (log w, mu, log sig)_lm = dec([z z_sd + z_mu, log tot])    tot: t
           p(log E_l | E_l > 0)   = sum_m w_lm N(log E_l; mu_lm, sig_lm)
 ```
 
-The flow generates the K standardised latents as one extra token of the field (``model_args.lat_dim``).
-After the solve, ``sample`` samples every layer from its own zero-deposit probability and log-E Gaussian mixture,
-given the latents and the event's total, and rescales the layers to that total. A deterministic decoder cannot do
-this: what the latents leave out is per-layer sampling noise, uncorrelated across layers, and a decoder that
-reconstructs it puts the Si layers of stack59 at 0.8x their mean and 0.5x their spread, at every K. Each sampled
-deposit is clamped at the layer's largest deposit in the training data, because a single far-tail value would take
-most of the total in the rescaling. When every layer is sampled empty, the total goes to the layer least likely to
-be empty. All energies are in MeV.
+The flow generates the K standardised latents as one extra token of the network (``model_args.lat_dim``). After the
+solve, ``sample`` samples every layer from its own zero-deposit probability and log-E Gaussian mixture, given the
+latents and the event's total, and rescales the layers to that total. A decoder that returned one value per layer would
+give thin layers too small a mean and spread, whatever K: the latents leave out each layer's own noise, which is
+uncorrelated across layers. Each sampled deposit is clamped at the layer's largest deposit in the training data, because
+a single far-tail value would take most of the total in the rescaling. When every layer is sampled empty, the total goes
+to the layer least likely to be empty. All energies are in MeV.
 """
-
-from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from legofmt.base.base_dists import LOG_SQRT_2PI
 from legofmt.rng import AE_MIX, AE_NORM, AE_ZERO, categorical, normal_like, uniform_like
 
-LOG_OFFSET = 0.1               # [MeV], in the encoder's log(E + LOG_OFFSET): about a MIP's deposit in 0.3 mm Si
-_HALF_LOG_2PI = 0.9189385332046727
-
-
-def _mlp(n_in: int, n_out: int, hidden: int, depth: int) -> nn.Sequential:
-    """Builds an MLP from ``n_in`` to ``n_out``: ``depth`` hidden layers of width ``hidden``, each with a GELU."""
-    dims = [n_in] + [hidden] * depth
-    return nn.Sequential(*(m for a, b in zip(dims, dims[1:]) for m in (nn.Linear(a, b), nn.GELU())),
-                         nn.Linear(hidden, n_out))
+LOG_OFFSET = 0.1   # [MeV], in the encoder's log(E + LOG_OFFSET): about a MIP's deposit in 0.3 mm Si
 
 
 class EdepLayerAE(nn.Module):
@@ -56,18 +46,25 @@ class EdepLayerAE(nn.Module):
         self.register_buffer("log_e_max", torch.full((n_layers,), float("inf")))
 
     def encode(self, E: Tensor) -> Tensor:
-        """Encodes per-layer deposits (B, n_layers) [MeV] into standardised latents (B, K)."""
+        """Encodes per-layer deposits (B, n_layers) [MeV] into standardised latents (B, K).
+
+        Used for letting the flow generate the deposits of many layers as a few numbers
+        (e.g. ``TrainStep._latent_ends``).
+        """
         return (self.enc(torch.log(E + LOG_OFFSET)) - self.z_mu) / self.z_sd
 
-    def _head(self, z: Tensor, tot: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def _decode(self, z: Tensor, tot: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Decodes standardised latents (B, K) and totals (B, 1) [MeV] into each layer's ``(a, log w, mu, log sig)``.
 
         ``a`` is (B, n_layers), the zero-deposit logit. The mixture's parameters are (B, n_layers, n_mix): ``log w``
         normalised, ``log sig`` clamped to [-7, 3].
+
+        Shared by ``nll`` and ``sample``.
         """
         M = self.n_mix
         h = self.dec(torch.cat((z * self.z_sd + self.z_mu, torch.log(tot)), dim=-1))
-        a, log_w, mu, log_sig = h.unflatten(-1, (self.n_layers, 1 + 3 * M)).split((1, M, M, M), dim=-1)
+        per_layer = h.unflatten(-1, (self.n_layers, 1 + 3 * M))
+        a, log_w, mu, log_sig = per_layer.split((1, M, M, M), dim=-1)
         return a.squeeze(-1), torch.log_softmax(log_w, dim=-1), mu, log_sig.clamp(-7, 3)
 
     def nll(self, E: Tensor) -> Tensor:
@@ -80,23 +77,28 @@ class EdepLayerAE(nn.Module):
 
         ``- log E_l`` makes it the density of E, not of log E. Every event must have a deposit: the decoder takes the
         log of the event's total.
+
+        Used for training the autoencoder that generates the deposits per layer (``scripts/train_edep_ae.py``).
         """
-        a, log_w, mu, log_sig = self._head(self.encode(E), E.sum(-1, keepdim=True))
+        a, log_w, mu, log_sig = self._decode(self.encode(E), E.sum(-1, keepdim=True))
         log_e = torch.log(E.clamp(min=1e-12)).unsqueeze(-1)
-        log_n = -0.5 * ((log_e - mu) / torch.exp(log_sig)) ** 2 - log_sig - _HALF_LOG_2PI
-        log_p = torch.logsumexp(log_w + log_n, -1) - log_e[..., 0]          # density of E, not of log E
-        return -torch.where(E <= 0, F.logsigmoid(a), F.logsigmoid(-a) + log_p).mean()
+        log_n = -0.5 * ((log_e - mu) / torch.exp(log_sig)) ** 2 - log_sig - LOG_SQRT_2PI
+        log_p = torch.logsumexp(log_w + log_n, dim=-1) - log_e.squeeze(-1)
+        log_empty, log_filled = F.logsigmoid(a), F.logsigmoid(-a)
+        return -torch.where(E <= 0, log_empty, log_filled + log_p).mean()
 
     @torch.no_grad()
     def sample(self, z: Tensor, tot: Tensor, rng=None) -> Tensor:
         """Samples per-layer deposits that sum to each event's total.
 
         ```
-        k     ~ Categorical(w_l)                         a mixture component per layer l
-        log_e = mu_lk + sig_lk n,   n ~ N(0, 1)
+        m     ~ Categorical(w_l)                         a mixture component per layer l
+        log_e = mu_lm + sig_lm n,   n ~ N(0, 1)
         E_l   = 0 with probability sigmoid(a_l),   else exp(min(log_e, log_e_max_l))
         E     = E tot / sum_l E_l                        all zero: the total goes to the layer with the smallest a_l
         ```
+
+        Used for generating how the deposit is spread over the layers of a target (``Flow.sample_edep_layers``).
 
         Args:
             z:   (B, K), the standardised latents.
@@ -107,24 +109,26 @@ class EdepLayerAE(nn.Module):
             (B, n_layers), the deposits [MeV].
         """
         z, tot  = z.float(), tot.float().reshape(-1, 1)
-        a, log_w, mu, log_sig = self._head(z, tot.clamp(min=1e-6))
-        k, n, u = _layer_noise(a, log_w, rng)
-        log_e   = _pick(mu, k) + torch.exp(_pick(log_sig, k)) * n
-        E       = torch.where(u < torch.sigmoid(a), 0.0, torch.exp(torch.minimum(log_e, self.log_e_max)))
-        dead    = E.sum(-1, keepdim=True) == 0      # every layer empty: the total goes to the one least likely to be
-        E       = torch.where(dead, E.scatter(-1, a.argmin(-1, keepdim=True), 1.0), E)
+        a, log_w, mu, log_sig = self._decode(z, tot.clamp(min=1e-6))
+        m, n, u  = _layer_noise(a, log_w, rng)
+        log_e    = _pick(mu, m) + torch.exp(_pick(log_sig, m)) * n
+        is_empty = u < torch.sigmoid(a)
+        E        = torch.where(is_empty, 0.0, torch.exp(torch.minimum(log_e, self.log_e_max)))
+
+        all_zero   = E.sum(-1, keepdim=True) == 0
+        smallest_a = a.argmin(-1, keepdim=True)   # the layer least likely to be empty
+        E          = torch.where(all_zero, E.scatter(-1, smallest_a, 1.0), E)
         return torch.where(tot > 0, E * tot / E.sum(-1, keepdim=True), 0.0)
 
 
 def build_edep_ae(spec: dict) -> EdepLayerAE:
-    """Constructs the per-layer E_dep autoencoder from ``spec``, frozen.
+    """Constructs the per-layer E_dep autoencoder from ``spec``, frozen and in eval mode.
+
+    Used for flows that also generate the deposit in each layer of a target (``Flow.__init__``).
 
     Args:
         spec: ``{"config", "state_dict"}``, the output of ``scripts/train_edep_ae.py``, which a flow checkpoint
             keeps in ``model_conf.edep_ae``.
-
-    Returns:
-        The autoencoder, frozen and in eval mode.
     """
     ae = EdepLayerAE(**spec["config"])
     ae.load_state_dict(spec["state_dict"])
@@ -132,20 +136,37 @@ def build_edep_ae(spec: dict) -> EdepLayerAE:
     return ae.eval()
 
 
-# ---- plumbing ------------------------------------------------------------------------------------------------------
+# ---- plumbing --------------------------------------------------------------------------------------------------------
 
-def _pick(p: Tensor, k: Tensor) -> Tensor:
-    """Returns ``p`` (B, n_layers, n_mix) at each layer's mixture component ``k`` (B, n_layers, 1): (B, n_layers)."""
-    return p.gather(-1, k).squeeze(-1)
+def _mlp(n_in: int, n_out: int, hidden: int, depth: int) -> nn.Sequential:
+    """Builds an MLP from ``n_in`` to ``n_out``: ``depth`` hidden layers of width ``hidden``, each with a GELU.
+
+    Shared by the encoder and the decoder of ``EdepLayerAE``.
+    """
+    layers, width = [], n_in
+    for _ in range(depth):
+        layers += [nn.Linear(width, hidden), nn.GELU()]
+        width   = hidden
+    return nn.Sequential(*layers, nn.Linear(hidden, n_out))
+
+
+def _pick(p: Tensor, m: Tensor) -> Tensor:
+    """Returns ``p`` (B, n_layers, n_mix) at each layer's mixture component ``m`` (B, n_layers, 1): (B, n_layers).
+
+    Part of ``EdepLayerAE.sample``.
+    """
+    return p.gather(-1, m).squeeze(-1)
 
 
 def _layer_noise(a: Tensor, log_w: Tensor, rng) -> tuple[Tensor, Tensor, Tensor]:
     """Samples per layer a mixture component (B, n_layers, 1), a standard normal and a uniform (B, n_layers).
 
     torch's noise, or with ``rng`` keyed on the event and the layer.
+
+    Part of ``EdepLayerAE.sample``.
     """
     layer = torch.arange(a.shape[-1], device=a.device)
-    k = categorical(torch.softmax(log_w, dim=-1), rng, AE_MIX, layer).unsqueeze(-1)
+    m = categorical(torch.softmax(log_w, dim=-1), rng, AE_MIX, layer).unsqueeze(-1)
     n = normal_like(a, rng, AE_NORM, layer)
     u = uniform_like(a, rng, AE_ZERO, layer)
-    return k, n, u
+    return m, n, u

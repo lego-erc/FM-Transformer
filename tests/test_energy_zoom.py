@@ -65,8 +65,8 @@ def test_the_field_reads_the_unzoomed_energy(zoom_fn) -> None:
     ds, fwd = _batch()
     gen, pid = ds.m.full == 1, m.convert_pdgids(ds.f.pdgids)
     zoomed = m._zoom_energy(ds.f.full, ds.am.full, torch.ones_like(fwd))[..., :7]
-    ref = vf._energy_embed(ds.f.model_in, pid, gen & False)                          # no generated token: no unzoom
-    torch.testing.assert_close(vf._energy_embed(zoomed, pid, gen), ref, rtol=0, atol=1e-4)
+    ref = vf.energy(ds.f.model_in, pid, gen & False)                          # no generated token: no unzoom
+    torch.testing.assert_close(vf.energy(zoomed, pid, gen), ref, rtol=0, atol=1e-4)
 
 
 def test_zoom_fn_sets_the_energy_and_the_direction_zoom() -> None:

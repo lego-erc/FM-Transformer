@@ -634,7 +634,7 @@ def test_training_step_has_no_host_device_sync(frac: float, mode: str) -> None:
             super().__init__()
             self.lin = torch.nn.Linear(7, 7)
 
-        def forward(self, x, mask, attn_mask, types, pdgids, t=None, d=None, pack=None):
+        def forward(self, x, mask, attn_mask, types, pdgids, t=None, d=None, **_):
             return self.lin(x) * (t + d).unsqueeze(-1)
 
     dl = {"len_buckets": [4, 6], "len_mode": mode, "len_pack": 8, "len_max_tokens": 64}

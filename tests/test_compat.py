@@ -15,11 +15,10 @@ from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
 from legofmt.config import (
     build_manifold, resolve_legoltng_config, resolve_mult_config,
 )
-
 from test_helpers import _tiny_config
 
 
-# --- config keys -----------------------------------------------------------
+# ---- config keys -----------------------------------------------------------------------------------------------------
 
 def test_ntokens_is_renamed_to_max_seq_l() -> None:
     """Old checkpoints name ``max_seq_l`` ``ntokens``."""
@@ -44,7 +43,7 @@ def test_no_project_in_leaves_dim_in_out_unset() -> None:
     assert "dim_in_out" not in rc.model_args
 
 
-# --- manifold spec ---------------------------------------------------------
+# ---- manifold spec ---------------------------------------------------------------------------------------------------
 
 def test_string_manifold_spec_still_builds_and_warns() -> None:
     with pytest.warns(DeprecationWarning, match="String manifold specs"):
@@ -58,27 +57,29 @@ def test_string_manifold_spec_still_builds_and_warns() -> None:
     assert [type(m).__name__ for m in man.manifolds] == [type(m).__name__ for m in ref.manifolds]
 
 
-# --- CFMTrafo_x parameter names -------------------------------------------
+# ---- CFMTrafo_x parameter names --------------------------------------------------------------------------------------
 
 _RENAMES = {
     "l_mask_": "cond_w_mask", "b_mask_": "cond_bi_mask", "bo_mask_": "cond_bo_mask",
     "l_types_": "cond_w_types", "b_types_": "cond_bi_types", "bo_types_": "cond_bo_types",
     "l_pdgids_": "cond_w_pdgids", "b_pdgids_": "cond_bi_pdgids", "bo_pdgids_": "cond_bo_pdgids",
+    "energy_lrange": "energy.log_range", "energy_margin": "energy.margin",
 }
 
 
 def _trafo() -> CFMTrafo_x:
     return CFMTrafo_x(h_dim=16, nlayers=1, nhead=2, in_dim=7, max_seq_l=5,
-                      ntypes=4, nvtypes=2, npdgids=4, ff_mult=1)
+                      ntypes=4, nvtypes=2, npdgids=4, ff_mult=1, energy_feats={"n_freq": 4})
 
 
 def test_legacy_param_names_are_remapped_on_load() -> None:
     """Old checkpoints name the parameters ``l_mask_`` / ``b_mask_`` / ... instead of ``cond_w_mask`` / ..."""
     ref = _trafo()
+    ref.energy.log_range.fill_(3.0)
     sd = ref.state_dict()
     inv = {new: old for old, new in _RENAMES.items()}
     legacy = {inv.get(k, k): v for k, v in sd.items()}
-    assert any(k in _RENAMES for k in legacy), "fixture did not produce legacy keys"
+    assert _RENAMES.keys() <= legacy.keys(), "fixture did not produce the legacy keys"
 
     fresh = _trafo()
     with pytest.warns(DeprecationWarning, match="Remapping legacy CFMTrafo_x"):
@@ -94,7 +95,7 @@ def test_current_param_names_load_without_warning() -> None:
         fresh.load_state_dict(ref.state_dict())
 
 
-# --- multiplicity heads ----------------------------------------------------
+# ---- multiplicity heads ----------------------------------------------------------------------------------------------
 
 def _mult_ckpt(state_dict: dict) -> dict:
     return {

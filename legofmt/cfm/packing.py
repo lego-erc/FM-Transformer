@@ -21,6 +21,8 @@ A sequence token is a token the encoder runs on: with ``cond_pool`` the conditio
 fewer real tokens per second, rows of 128 on P3 35 % fewer.
 """
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 from torch import Tensor
@@ -112,3 +114,57 @@ class Packer:
         v = self.model(pad(x), pad(t), mask=pad(mask), attn_mask=pad(attn_mask), types=types, pdgids=pad(pdgids),
                        d=pad(d), pack=(self.at, self.R))
         return v[:b]
+
+
+class Slots(NamedTuple):
+    """Holds the slot of each of a batch's (B, L) tokens in ``R`` rows of ``L`` slots.
+
+    One extra slot past the rows, number R L, takes every token that is not in the encoder's sequence, such as the
+    padding. What ``pack`` puts there is never used.
+    """
+    slot: Tensor   # (B L,), each token's slot
+    R: int
+    L: int
+
+    def pack(self, tokens: Tensor) -> Tensor:
+        """Copies ``tokens`` (B, L, C) to their slots: (R L + 1, C), 0 in an empty slot.
+
+        Used for not spending time on padding inside the network (``CFMTrafo_x._packed``).
+        """
+        extra_slot = self.R * self.L
+        slots      = tokens.new_zeros(extra_slot + 1, tokens.shape[-1])
+        return slots.index_copy(0, self.slot, tokens.flatten(0, 1))
+
+    def rows(self, slots: Tensor) -> Tensor:
+        """Shapes the ``slots`` (R L + 1, ...) into rows, (R, L, ...), without the extra slot.
+
+        Used for running an ordinary transformer on several events per row (``CFMTrafo_x._packed``).
+        """
+        return slots[:-1].unflatten(0, (self.R, self.L))
+
+    def unpack(self, rows: Tensor) -> Tensor:
+        """Copies ``rows`` (R, L, C) back to the tokens: (B, L, C), 0 for a token outside the sequence.
+
+        Used for handing the loss and the solver each event on its own again (``CFMTrafo_x._packed``).
+        """
+        zeros = rows.new_zeros(1, rows.shape[-1])   # the extra slot, which the tokens outside the sequence read
+        slots = torch.cat((rows.flatten(0, 1), zeros))
+        return slots.index_select(0, self.slot).unflatten(0, (-1, self.L))
+
+
+def token_slots(in_sequence: Tensor, first_slot: Tensor, R: int) -> Slots:
+    """Returns the slot of each token of a batch: an event's tokens take consecutive slots from its first one on.
+
+    Used for letting several events share a row without mixing up their tokens (``CFMTrafo_x._packed``).
+
+    Args:
+        in_sequence: (B, L) bool, the tokens the encoder runs on; the others go to the extra slot (``Slots``).
+        first_slot:  (B,), each event's first slot; R L for an event without a place (``PackedRows``).
+        R:           the number of rows.
+    """
+    L          = in_sequence.shape[1]
+    extra_slot = R * L
+    has_place  = in_sequence & (first_slot < extra_slot).unsqueeze(1)
+    nth        = in_sequence.cumsum(1) - 1     # a token's number in its event's sequence
+    slot       = torch.where(has_place, first_slot.unsqueeze(1) + nth, extra_slot)
+    return Slots(slot.flatten(), R, L)

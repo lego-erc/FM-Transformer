@@ -16,10 +16,10 @@ import pytest
 import torch
 
 from legofmt.cfm.geom_encoder import GeomEncoder
-from legofmt.main.modules import LEGOLtng
 from legofmt.config import resolve_legoltng_config
-
-from test_helpers import GEOM, _fake_batch, _tiny_config, _vf_kwargs
+from legofmt.geometry.material import interaction_length_mm, radiation_length_mm
+from legofmt.main.modules import LEGOLtng, flow_checkpoint   # temporary: until main/checkpoint.py is there
+from test_helpers import GEOM, _fake_batch, _tiny_config, _vf_kwargs, _wake_time_gains
 
 W, SI = GEOM["layers"]
 
@@ -49,11 +49,10 @@ def _velocity(m: LEGOLtng, ds, t=0.3):
     return m.model(ds.f.model_in, torch.tensor(t), **_vf_kwargs(m, ds))
 
 
-def test_config_expands_the_repeated_period_and_records_the_prefix() -> None:
+def test_config_expands_the_repeated_period() -> None:
     rc = resolve_legoltng_config(_config())
     g = rc.model_args["geom_encoder"]
     assert torch.tensor(g["layers"]).shape == (6, 4) and "repeat" not in g
-    assert g["n_prefix"] == rc.n_prefix and g["hide_scalars"] is True
 
 
 def test_bad_layers_raise() -> None:
@@ -102,12 +101,13 @@ def test_tokens_change_the_field() -> None:
     assert not torch.allclose(v0, _velocity(m, ds))
 
 
-def test_packed_and_per_token_conditions_agree() -> None:
+def test_per_event_and_per_token_conditions_agree() -> None:
     """A per-event ``t`` takes the per-event ``(B, 3, D)`` adaptive-norm condition, whose selector of the generated
     tokens must skip the K geometry tokens. The velocity must equal that of the same ``t`` given per token
     (conditioning tokens at ``t = 1``), which takes the per-token (legacy) path."""
     m = _model()
     _wake(m)
+    _wake_time_gains(m.model.vf)
     ds = _fake_batch()
     vf, ex = m.model.vf, _vf_kwargs(m, ds)
     x = ds.f.model_in
@@ -127,12 +127,10 @@ def test_training_step_reaches_the_encoder() -> None:
     assert m.model.vf.geom.out.weight.grad.abs().sum() > 0
 
 
-def test_checkpoint_round_trips(tmp_path) -> None:
+def test_checkpoint_round_trips() -> None:
     m = _model()
     _wake(m)
-    path = tmp_path / "flow.pt"
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": m.rc.config}, path)
-    m2 = LEGOLtng(torch.load(path, weights_only=False))
+    m2 = LEGOLtng(flow_checkpoint(m.state_dict(), m.rc.config))
     m2.on_fit_start()
     m2.eval()
     ds = _fake_batch()
@@ -143,3 +141,10 @@ def test_without_the_encoder_nothing_changes() -> None:
     m = _model(geom=None)
     assert getattr(m.model.vf, "geom", None) is None
     assert not any("geom" in k for k in m.model.vf.state_dict())
+
+
+def test_the_material_lengths_are_the_particle_data_groups() -> None:
+    """X0 (Dahl's fit) and lambda_I of W and Si, against the PDG tables, [mm]."""
+    rho, Z, A = torch.tensor([19.3, 2.329]), torch.tensor([74.0, 14.0]), torch.tensor([183.84, 28.085])
+    torch.testing.assert_close(radiation_length_mm(rho, Z, A), torch.tensor([3.504, 93.70]), rtol=0.02, atol=0)
+    torch.testing.assert_close(interaction_length_mm(rho, A), torch.tensor([99.46, 465.2]), rtol=0.05, atol=0)

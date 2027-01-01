@@ -36,7 +36,3 @@ def interaction_length_mm(rho: Tensor, A: Tensor) -> Tensor:
     Used for telling the flow how likely nuclear interactions are in each layer of a target (``layer_features``).
     """
     return 35.0 * A ** (1.0 / 3.0) / rho * 10.0
-
-
-# temporary: cfm/geom_encoder.py still uses the old names
-x0_mm, lambda_mm = radiation_length_mm, interaction_length_mm

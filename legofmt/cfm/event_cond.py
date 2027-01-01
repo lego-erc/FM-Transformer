@@ -1,26 +1,24 @@
-"""The field's time condition, handed to the encoder's adaptive norms once per event instead of once per token.
+"""The network's time condition, handed to the encoder's adaptive norms once per event instead of once per token.
 
-Within an event the condition takes two values: ``c_gen`` on generated tokens, ``c_con`` on conditioning ones. The
-adaptive RMSNorm / layer scale of every block maps a token's condition to a gain (``to_gamma``). In the per-event
-form that map runs on the two values instead of on every token, and each token picks its gain:
+Within an event the condition takes two values: ``c_con`` on conditioning tokens, ``c_gen`` on generated ones. The
+adaptive RMSNorm / layer scale of every block projects a token's condition to a gain (``to_gamma``). Here the projection
+runs on the few different conditions alone, and each token picks its gain. This saves ~10 % of a training step and of a
+solve.
 
-```
-per-event (B, 3, D) = [c_con, c_gen, sel]     sel: (B, D), sel[i] = 1 where token i of the n <= D tokens is generated
-gamma_i             = to_gamma(c_gen) if sel[i] else to_gamma(c_con)
-```
-
-This saves ~10% of a training step and of a solve (plate-Si config, H100). ``per_event_gammas`` patches the norms of
-an x-transformers ``Encoder`` to read the per-event form; ``per_event_condition`` builds it.
-
-Packed rows (``packing.py``) hold several events per row, so a row has more than two conditions. Their slot form keeps
-the batch's conditions in a table, and each slot picks one entry:
+x-transformers hands its norms one tensor, ``condition``. So that tensor carries the few different conditions and, in
+further rows, which of them each token takes. It has two forms, which the norms of an ``Encoder``, patched by
+``patch_adaptive_norms``, tell by their shapes:
 
 ```
-slot (1, N + S, D)  = [table, pick]     table: (N, D), the batch's conditions; pick: each of the n slots' entry, as
-                                        floats on S = ceil(n / D) rows
-gamma_slot          = to_gamma(table)[pick[slot]]
+per-event form   (B, 3, D) = [c_con, c_gen, is_generated]
+    is_generated     (B, D), 1 at each generated token of the event's n <= D tokens
+    gain of token i  to_gamma(c_gen) if is_generated[i] else to_gamma(c_con)
+
+slot form        (1, N + S, D) = [table, pick]             for packed rows, with several events per row (``packing.py``)
+    table            (N, D), the batch's conditions
+    pick             each of the n slots' row of the table, as floats on S = ceil(n / D) rows
+    gain of slot i   to_gamma(table)[pick[i]]
 ```
-``slot_condition`` builds it; the patched norms tell it from the other forms by its single row (x has more rows).
 """
 
 from functools import partial
@@ -30,52 +28,18 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from x_transformers.x_transformers import AdaptiveLayerScale, AdaptiveRMSNorm
 
-
-def per_event_gammas(attn_layers: nn.Module) -> bool:
-    """Patches the adaptive norms / layer scales of ``attn_layers`` to take a per-event ``(B, 3, D)`` condition.
-
-    Any other condition goes through the module's own forward.
-
-    Returns:
-        Whether it patched. False, with nothing patched, when ``attn_layers`` has no such module, or when something
-        else would read the condition too (another ``Adaptive*`` module, an ``adaptive_mlp``).
-    """
-    mods = [m for m in attn_layers.modules() if isinstance(m, (AdaptiveRMSNorm, AdaptiveLayerScale))]
-    other = any(type(m).__name__.startswith("Adaptive") for m in attn_layers.modules() if m not in mods)
-    if not mods or other or type(getattr(attn_layers, "adaptive_mlp", nn.Identity())).__name__ != "Identity":
-        return False
-    for m in mods:
-        m.forward = partial(_per_event_forward, m, m.forward)
-    return True
+from legofmt.numerics import ceil_div
 
 
-def _per_event_forward(mod, orig, x, *, condition, **kwargs):
-    """Applies the norm / layer scale ``mod`` with a per-event condition: each token picks one of its event's two gains.
-    With the slot form on packed rows, each slot picks its entry of the table.
+# ---- the per-event form ----------------------------------------------------------------------------------------------
 
-    A condition that is not (B, 3, D), and any condition on a sequence of 3 tokens (a per-token condition has that
-    shape too), goes to ``orig``, the module's own forward.
-    """
-    if len(condition) == 1 < len(x):                     # the slot form
-        n = x.shape[0] * x.shape[1]
-        N = condition.shape[1] - -(-n // condition.shape[2])
-        idx = condition[0, N:].flatten()[:n].long()
-        g = mod.to_gamma(condition[0, :N])
-        pick = lambda g: g.index_select(0, idx).view(*x.shape[:2], -1)
-    elif condition.shape[1] != 3 or x.shape[1] == 3:
-        return orig(x, condition=condition, **kwargs)
-    else:
-        sel = condition[:, 2, :x.shape[1]].unsqueeze(-1) > 0.5
-        g = mod.to_gamma(condition[:, :2])
-        pick = lambda g: torch.where(sel, g[:, 1:2], g[:, :1])
-    if isinstance(mod, AdaptiveRMSNorm):  # as x-transformers' AdaptiveRMSNorm.forward
-        return F.normalize(x, dim=-1) * mod.scale * (pick(g) + 1.)
-    g, out = pick(torch.sigmoid(g)), mod.fn(x, **kwargs)  # as x-transformers' AdaptiveLayerScale.forward
-    return out * g if isinstance(out, Tensor) else (out[0] * g, *out[1:])
+_PER_EVENT_ROWS = 3   # c_con, c_gen, is_generated
 
 
 def per_event_condition(cond: Tensor, c_con: Tensor, c_gen: Tensor, gen: Tensor) -> Tensor:
-    """Builds the per-event condition of a sequence for the patched norms.
+    """Builds the condition per event instead of per token: ``[c_con, c_gen, is_generated]``, (B, 3, D).
+
+    Used for saving time in the encoder, as an event has only two conditions (``CFMTrafo_x.forward``).
 
     Args:
         cond:  (B, n, D), the condition per token: returned as it is when the per-event form cannot hold the sequence.
@@ -84,25 +48,113 @@ def per_event_condition(cond: Tensor, c_con: Tensor, c_gen: Tensor, gen: Tensor)
         gen:   (B, n) bool, the generated tokens.
 
     Returns:
-        ``(B, 3, D) = [c_con, c_gen, sel]``; ``cond`` when ``n > D`` (the selector does not fit a row) or ``n == 3``
-        (a sequence the norms could not tell from the per-event form).
+        (B, 3, D); ``cond`` when ``n > D`` (``is_generated`` does not fit a row) or ``n == 3`` (a condition per token
+        has the per-event form's shape there).
     """
-    n, D = gen.shape[1], c_gen.shape[-1]
-    if n == 3 or n > D:
+    n, D         = gen.shape[1], c_gen.shape[-1]
+    is_ambiguous = n == _PER_EVENT_ROWS
+    if is_ambiguous or n > D:
         return cond
-    sel = F.pad(gen.to(c_gen.dtype), (0, D - n))
-    return torch.cat((c_con, c_gen, sel.unsqueeze(1)), dim=1)
+    is_generated = F.pad(gen.to(c_gen.dtype), (0, D - n)).unsqueeze(1)
+    return torch.cat((c_con, c_gen, is_generated), dim=1)
 
+
+def _is_per_event_form(condition: Tensor, x: Tensor) -> bool:
+    """Returns whether ``condition`` is in the per-event form, not one condition per token of ``x`` (B, n, D).
+
+    Part of ``_patched_forward``.
+    """
+    return condition.shape[1] == _PER_EVENT_ROWS and x.shape[1] != _PER_EVENT_ROWS
+
+
+def _per_event_gain(to_gain, condition: Tensor, x: Tensor) -> Tensor:
+    """Returns the gain of each token of ``x`` (B, n, D) under the per-event form. Part of ``_patched_forward``."""
+    c_con_gen, is_generated = condition[:, :2], condition[:, 2, :x.shape[1]]
+    gain_con, gain_gen      = to_gain(c_con_gen).split(1, dim=1)
+    return torch.where(is_generated.unsqueeze(-1) > 0.5, gain_gen, gain_con)
+
+
+# ---- the slot form ---------------------------------------------------------------------------------------------------
 
 def slot_condition(table: Tensor, pick: Tensor) -> Tensor:
-    """Builds the slot form of the condition of packed rows (module docstring).
+    """Builds the condition of packed rows: the table of the batch's conditions, then each slot's row in it.
+
+    Used for saving time in the encoder also where events share a row (``CFMTrafo_x._packed``).
 
     Args:
         table: (N, D), the batch's conditions.
-        pick:  (n,) int, each slot's entry of ``table``; exact as floats while the table is fp32.
+        pick:  (n,) int, each slot's row of ``table``; exact as floats while the table is fp32.
 
     Returns:
-        (1, N + ceil(n / D), D).
+        (1, N + S, D), ``S = ceil(n / D)``.
     """
-    D = table.shape[-1]
-    return torch.cat((table, F.pad(pick.to(table.dtype), (0, -len(pick) % D)).view(-1, D))).unsqueeze(0)
+    D         = table.shape[-1]
+    to_fill   = -len(pick) % D   # up to a whole number of rows
+    pick_rows = F.pad(pick.to(table.dtype), (0, to_fill)).unflatten(0, (-1, D))
+    return torch.cat((table, pick_rows)).unsqueeze(0)
+
+
+def _is_slot_form(condition: Tensor, x: Tensor) -> bool:
+    """Returns whether ``condition`` is in the slot form: its batch size is 1, that of the packed rows ``x`` at least 2.
+
+    Part of ``_patched_forward``.
+    """
+    return len(condition) == 1 and len(x) > 1
+
+
+def _slot_gain(to_gain, condition: Tensor, x: Tensor) -> Tensor:
+    """Returns the gain of each slot of ``x`` (R, L, D) under the slot form. Part of ``_patched_forward``."""
+    n_slots = x.shape[0] * x.shape[1]
+    S       = ceil_div(n_slots, condition.shape[-1])
+    table   = condition[0, :-S]
+    pick    = condition[0, -S:].flatten()[:n_slots].long()
+    return to_gain(table).index_select(0, pick).unflatten(0, x.shape[:2])
+
+
+# ---- the patched norms -----------------------------------------------------------------------------------------------
+
+def patch_adaptive_norms(attn_layers: nn.Module) -> bool:
+    """Patches the adaptive norms / layer scales of ``attn_layers`` to take a condition in either form.
+
+    Any other condition goes through the module's own forward.
+
+    Used for saving about 10 % of the time of training and of generation (``CFMTrafo_x.__init__``).
+
+    Returns:
+        Whether it patched. False, with nothing patched, when ``attn_layers`` has no such module, or when something
+        else would read the condition too (another ``Adaptive*`` module, an ``adaptive_mlp``).
+    """
+    adaptive    = [m for m in attn_layers.modules() if type(m).__name__.startswith("Adaptive")]
+    known       = [m for m in adaptive if isinstance(m, (AdaptiveRMSNorm, AdaptiveLayerScale))]
+    mlp         = getattr(attn_layers, "adaptive_mlp", nn.Identity())   # an older x-transformers has none
+    has_unknown = len(known) < len(adaptive)
+    has_mlp     = type(mlp).__name__ != "Identity"                      # its own Identity, or torch's
+    if not known or has_unknown or has_mlp:
+        return False
+    for m in known:
+        m.forward = partial(_patched_forward, m, m.forward)
+    return True
+
+
+def _patched_forward(mod, orig, x, *, condition, **kwargs):
+    """Applies the norm / layer scale ``mod`` to ``x`` with a condition in either form.
+
+    It is the forward that ``patch_adaptive_norms`` gives ``mod``. Any other condition goes to ``orig``, the module's
+    own.
+    """
+    if _is_slot_form(condition, x):
+        gain_of = _slot_gain
+    elif _is_per_event_form(condition, x):
+        gain_of = _per_event_gain
+    else:
+        return orig(x, condition=condition, **kwargs)
+
+    if isinstance(mod, AdaptiveRMSNorm):   # as x-transformers' AdaptiveRMSNorm.forward
+        gain = gain_of(mod.to_gamma, condition, x)
+        return F.normalize(x, dim=-1) * mod.scale * (gain + 1.0)
+    gain = gain_of(lambda c: torch.sigmoid(mod.to_gamma(c)), condition, x)   # as its AdaptiveLayerScale.forward
+    out  = mod.fn(x, **kwargs)
+    if isinstance(out, Tensor):
+        return out * gain
+    first, *rest = out
+    return (first * gain, *rest)

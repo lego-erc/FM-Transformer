@@ -360,3 +360,10 @@ def write_two_dirs(tmp_path: Path, cond=PACKED_COND, layers=True) -> tuple[Path,
         if d != pad:
             torch.save(packed.to_dict(), d / "data_packed.pt")
     return dirs
+
+
+def _wake_time_gains(vf) -> None:
+    """Gives the adaptive norms' zero-initialised ``to_gamma`` weights random values: at init no time changes them."""
+    for name, p in vf.named_parameters():
+        if "to_gamma.weight" in name:
+            torch.nn.init.normal_(p, std=0.1, generator=torch.Generator().manual_seed(2))

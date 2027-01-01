@@ -7,12 +7,15 @@ match the einsum reference to float32 rounding (outputs and parameter gradients)
 import torch
 
 from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
+from legofmt.main.modules import LEGOLtng as Flow   # temporary: until cfm/flow.py is there
+from test_helpers import _tiny_config
 
 
 def _reference(vf, x, mask, types, pdgids, h):
     n = x.shape[1]
     mi, ti, pi = mask.view(-1), types.view(-1)[:n], pdgids.view(-1)
-    s3, so, s4 = (-1, n, vf.h_dim), (-1, n, vf.in_dim), (-1, n, vf.h_dim, vf.in_dim)
+    in_dim     = vf.cond_bo_mask.shape[-1]
+    s3, so, s4 = (-1, n, vf.h_dim), (-1, n, in_dim), (-1, n, vf.h_dim, in_dim)
     embd = (
         torch.einsum("ijl,ijkl->ijk", x,
                      vf.cond_w_mask[mi, 0].view(s4) + vf.cond_w_types[ti, 0] + vf.cond_w_pdgids[pi, 0].view(s4))
@@ -28,8 +31,8 @@ def _reference(vf, x, mask, types, pdgids, h):
 
 def _module(vf, x, mask, types, pdgids, h):
     """Returns (embedding, output projection) as the module computes them."""
-    c = vf._vocab(mask, types, pdgids)
-    return vf._embed(x, c), vf._project_out(h, mask == 1, c)
+    entry = vf._table_entry(mask, types, pdgids)
+    return vf._embed(x, entry), vf._read_out(h, mask == 1, entry)
 
 
 def _setup(B=5, L=9, npdgids=6):
@@ -111,3 +114,20 @@ def test_state_dict_keys_are_unchanged():
         "cond_w_types", "cond_bi_types", "cond_bo_types",
         "cond_w_pdgids", "cond_bi_pdgids", "cond_bo_pdgids",
     }
+
+
+def test_cond_init_scale_and_zero_biases() -> None:
+    """The embedding is the mean of three maps, indexed by the token's mask, type and pdgid, so each weight needs std
+    sqrt(3) x Xavier for the mean to be a Xavier map from ``in_dim`` to ``h_dim`` (``xavier_normal_`` on the 4-D
+    tensors takes its fan from dims 0 and 1 and comes out 17x too low). The biases start at zero: Xavier-sized random
+    biases are ~4x the signal from ``x``."""
+    vf = Flow(_tiny_config()).model.vf
+    h, ind = vf.h_dim, vf.cond_bo_mask.shape[-1]
+    target = (2.0 / (ind + h)) ** 0.5
+    for name in ("cond_w_mask", "cond_w_types", "cond_w_pdgids"):
+        eff = getattr(vf, name).detach().std().item() * 3 ** 0.5 / 3
+        assert abs(eff - target) / target < 0.25, f"{name}: effective std {eff:.4f} vs {target:.4f}"
+    for name in ("cond_bi_mask", "cond_bi_types", "cond_bi_pdgids",
+                 "cond_bo_mask", "cond_bo_types", "cond_bo_pdgids"):
+        p = getattr(vf, name).detach()
+        assert float(p.abs().sum()) == 0.0, f"{name} is not zero-init"

@@ -366,32 +366,6 @@ DataPrep.ppa   = property(lambda self: self.cube_trace)
 DataPrep.sized = DataPrep.fit_size_to_layout
 
 
-class LnOutEnergy(NamedTuple):
-    """The outgoing energy channel ``e`` against ``ln(E / cutoff)``, in the field's own tensors.
-
-    ```
-    fwd   e              = 1 - ln(E / cutoff) / ln(cap / cutoff)
-    inv   ln(E / cutoff) = (1 - e) ln(cap / cutoff)
-          cap / cutoff   = exp(e_in log_range) + margin            e_in: the incoming scalar; margin in cutoffs
-    ```
-
-    ``MarginLog`` turned round (``e = 1 - u``) and in log form: ``inv`` is
-    ``ln(DataPrep.denorm_out_energy(e) / cutoff)``. It is not held to [0, 1] and keeps the dtype of ``e``, because the
-    field reads flow states between base and data, which leave [0, 1].
-    """
-    e_in:      Tensor
-    log_range: Tensor
-    margin:    Tensor
-
-    def fwd(self, ln_e):
-        e_in, log_range, margin = self
-        return 1 - ln_e / torch.log(torch.exp(e_in * log_range) + margin)
-
-    def inv(self, e):
-        e_in, log_range, margin = self
-        return (1 - e) * torch.log(torch.exp(e_in * log_range) + margin)
-
-
 class EnergyZoom(NamedTuple):
     """The zoom of the outgoing energy ``u`` at its E_in end, ``u = 0`` (``model_conf.energy_zoom``).
 

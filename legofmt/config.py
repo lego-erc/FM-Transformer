@@ -350,11 +350,7 @@ def _build_flow(config: dict, state_dict: dict | None) -> ResolvedLEGOConfig:
     model_args = model_conf["model_args"]
     set_layout(*layout_of(model_conf))
 
-    # temporary: cfm/cfm_trafo_x.py still reads these from its arguments, and loads with strict=False
-    for option, more in (("geom_encoder", {"hide_scalars": True}), ("energy_feats", {})):
-        if model_args.get(option) is not None:
-            model_args[option] = {**more, **model_args[option], "n_prefix": n_prefix()}
-    if model_args.get("cond_pool"): model_args["cond_pool"] = n_prefix()
+    # temporary: main/modules.py still loads the weights with strict=False
     if model_conf.get("edep_ae") and state_dict and "lat_in.weight" not in state_dict:
         raise ValueError("model_conf.edep_ae checkpoint without the latent token (lat_in)")
 

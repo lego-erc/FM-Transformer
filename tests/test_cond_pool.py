@@ -2,8 +2,7 @@
 
 The token is a set encoder over (which scalar, standardised value) pairs: ``rho(sum_k phi([z_k, onehot_k]))``. The
 scalars' own tokens leave the sequence the encoder runs, which makes it 3 tokens shorter (an Ar cube event has 18
-real tokens on average). In an A/B this form matched one token per scalar in loss and in interpolation between
-trained densities; Fourier features of the value did not.
+real tokens on average).
 """
 
 from __future__ import annotations
@@ -11,9 +10,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from test_helpers import _head_batch, _head_config
+from legofmt.cfm.packing import Packer   # temporary: until PackedRows is there
 from legofmt.config import resolve_legoltng_config
 from legofmt.main.modules import LEGOLtng
+from test_helpers import _head_batch, _head_config
 
 N_PREFIX = 5        # Density, E_dep, Z, A, Size
 
@@ -37,10 +37,11 @@ def _batch():
     return _head_batch(torch.tensor([0.5, 0.2, 0.4, 0.1]), torch.tensor([1, 2, 2, 1]))
 
 
-def test_config_hands_the_field_the_prefix_length() -> None:
-    rc = resolve_legoltng_config(_head_config(True, {"cond_pool": True}))
-    assert rc.model_args["cond_pool"] == N_PREFIX
-    assert "cond_pool" not in resolve_legoltng_config(_head_config(True)).model_args
+def test_a_checkpoint_that_stores_the_prefix_length_still_loads() -> None:
+    """Older ones hold the number of prefix tokens in the place of ``true``."""
+    now, before = _model(), _model(cond_pool=N_PREFIX)
+    ds = _batch()
+    assert torch.equal(_velocity(before, ds), _velocity(now, ds))
 
 
 def test_the_encoder_runs_one_token_for_the_scalars() -> None:
@@ -74,17 +75,16 @@ def test_velocity_is_unchanged_by_trimming_the_padding() -> None:
 def test_packed_velocity_matches_the_padded_one() -> None:
     """In packed rows (``len_mode: pack``) the pooled token takes its event's first slot: each event holds
     ``seq_delta`` = 2 - N_PREFIX fewer slots than tokens, and every real token's velocity is the one of its own row."""
-    from legofmt.cfm.packing import Packer
     model = _model()
     ds = _head_batch(torch.tensor([0.5, 0.2, 0.4, 0.1, 0.3]), torch.tensor([1, 2, 2, 1, 1]))
     L, t = ds.f.full.shape[1], torch.rand(len(ds), 1)
     kw = dict(mask=ds.m.full, attn_mask=ds.am.full, types=model.types_embd[:, :L],
               pdgids=model.convert_pdgids(ds.f.pdgids))
     assert model.model.vf.seq_delta == 2 - N_PREFIX
-    packer = Packer(model.model, ds.am.full.sum(1).numpy() + model.model.vf.seq_delta, L, torch.device("cpu"))
+    packed = Packer(model.model, (ds.lengths + model.model.vf.seq_delta).numpy(), L, torch.device("cpu"))(
+        ds.f.model_in, t, **kw)
     real = ds.am.full.unsqueeze(-1)
-    torch.testing.assert_close(packer(ds.f.model_in, t, **kw) * real, model.model(ds.f.model_in, t, **kw) * real,
-                               rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(packed * real, model.model(ds.f.model_in, t, **kw) * real, rtol=1e-5, atol=1e-6)
 
 
 def test_a_step_trains_the_pool_and_generation_runs() -> None:

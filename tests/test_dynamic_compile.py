@@ -11,6 +11,8 @@ grid compiled 28 graphs in ~5 min for the 59x W/Si slab chain.
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 import torch
 import x_transformers.x_transformers as xt
@@ -40,6 +42,7 @@ def test_forward_compiles_static_or_dynamic(monkeypatch, dynamic: bool, buckets,
     dynamic graph only with ``compile_buckets``. Without them every new row count would record and keep another
     CUDA graph."""
     seen = {}
+    monkeypatch.setattr(xt, "einx", importlib.import_module("einx"))   # unpatched, whatever ran before
     monkeypatch.setattr(torch, "compile", lambda m, **k: seen.update(k) or m)
     model = _model(_config(odeint={"method": "euler", "step_size": 0.25, "fwd_compile": True,
                                    "compile_dynamic": dynamic, "compile_buckets": buckets}))
