@@ -1,13 +1,15 @@
 """Generation paths that are not the recipe's, kept so that older studies still run unchanged:
 
-    energy_balance     ``odeint_conf.energy_balance``: each event's kinetic balance closed after the flow
-    exit_consistency   ``odeint_conf.exit_consistency``: an outgoing momentum that points into its exit face mirrored
-    GenerateIn         the reverse direction: the incoming particle generated from the outgoing set (needs a
-                       ``train_inverse`` multiplicity checkpoint)
+```
+energy_balance     ``odeint_conf.energy_balance``: each event's kinetic balance closed after the flow
+exit_consistency   ``odeint_conf.exit_consistency``: an outgoing momentum that points into its exit face mirrored
+GenerateIn         the reverse direction: the incoming particle generated from the outgoing set (needs a
+                   ``train_inverse`` multiplicity checkpoint)
+```
 
-``GenerateOut.__call__`` reaches the first two through ``balance_passthrough`` and ``close_balance``, one line each;
-``GenerateIn`` is a two-line class in ``main/generate.py`` around ``generate_in``. Every function here takes the
-generator as an argument, so this module does not import ``main/generate.py``.
+``GenerateOut.__call__`` reaches the first two through ``add_absorbed`` and ``apply_corrections``, one line each;
+``GenerateIn`` is a two-line class in ``main/generate.py`` around ``generate_in``. These functions take the generator
+as an argument, so this module does not import ``main/generate.py``.
 """
 
 import torch
@@ -17,20 +19,23 @@ from legofmt.data.struct import _F, DataStruct
 from legofmt.legacy.mult_model import inverse_pid, inverse_tensors
 
 
-def balance_passthrough(gen, pt_mask: torch.Tensor, attn_mask: torch.Tensor, e_in: torch.Tensor,
-                        pid_in: torch.Tensor) -> torch.Tensor:
-    """Returns ``pt_mask`` with the e+- / gamma events without an outgoing particle added (``energy_balance``).
+def add_absorbed(gen, pt_mask: torch.Tensor, attn_mask: torch.Tensor, e_in: torch.Tensor,
+                 pid_in: torch.Tensor) -> torch.Tensor:
+    """Returns ``pt_mask`` plus the absorbed e+- / gamma events: without an outgoing particle (``energy_balance``).
 
-    Such an event skips the flow like a pass-through event: ``close_balance`` sets its deposit to the balance
-    budget, whatever the flow generates. With an ``edep_ae`` nothing is added (the latents need the flow).
+    Such an event skips the flow like a pass-through event, and is returned as one: ``apply_corrections`` sets its
+    deposit to the balance budget, whatever the flow generates. With an ``edep_ae`` nothing is added (the latents need
+    the flow).
 
     ``pt_mask`` (B,) marks the events that skip the flow, ``attn_mask`` (B, L) the valid tokens; ``e_in`` [MeV] and
     ``pid_in`` are (B,), the incoming energy and pdgid.
 
+    Used for generating events faster if the energy balance alone gives their deposit (``GenerateOut.__call__``).
+
     Raises:
         ValueError: ``energy_balance`` with ``model_conf.out_margin``: the balance reads the legacy log scale.
     """
-    balance = gen.model.rc.odeint_conf.get("energy_balance", False)
+    balance = gen.model.rc.solve_options.energy_balance
     if balance and gen.dp.out_margin:
         raise ValueError("odeint_conf.energy_balance decodes the outgoing energy on the legacy log scale: it does not "
                          "go with model_conf.out_margin")
@@ -41,19 +46,21 @@ def balance_passthrough(gen, pt_mask: torch.Tensor, attn_mask: torch.Tensor, e_i
     return pt_mask | (em & leaves_nothing & (gen.pen.to_scalar_e(e_in.double()) > 1e-6))
 
 
-def close_balance(gen, sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor) -> None:
+def apply_corrections(gen, sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor) -> None:
     """Applies ``odeint_conf.energy_balance``, then ``odeint_conf.exit_consistency``, to the samples ``sols`` in place.
 
-    ``sols`` is (B, L, 8) with species indices; ``e_in`` and ``pid_in`` as in ``balance_passthrough``.
+    ``sols`` is (B, L, 8) with species indices; ``e_in`` and ``pid_in`` as in ``add_absorbed``.
+
+    Used for keeping generated events physically possible in older studies (``GenerateOut.__call__``).
     """
-    if gen.model.rc.odeint_conf.get("energy_balance", False):
+    if gen.model.rc.solve_options.energy_balance:
         _balance_energy(sols, e_in, pid_in, gen.pen, gen.dp, gen.pdgids_of(_F(sols).out_p[..., -1]))
-    if gen.model.rc.odeint_conf.get("exit_consistency", False):
+    if gen.model.rc.solve_options.exit_consistency:
         _exit_outward(sols)
 
 
 def _balance_energy(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, pen, dp, pid: torch.Tensor) -> None:
-    """Closes each event's kinetic balance in place: the outgoing energies change, the generated E_dep stays.
+    """Closes the kinetic balance in place: the outgoing energies change, in an absorbed e+- / gamma event the E_dep.
 
     ```
     balance   E_in = E_dep + sum E_out + 2 m_e (n_e+ out - n_e+ in)
@@ -66,12 +73,13 @@ def _balance_energy(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor
     more than 90% of E_in, or has nothing but gammas / e+- beside it. Any other hadron event is a nuclear
     interaction, whose Geant4 balance is open (fragments, binding), and stays as generated.
 
-    The second survivor rule is what a thick block needs: a 1 GeV p / pi+ crossing the 108.8 mm W/Si stack keeps
-    72-81%, and Geant4 closes those events exactly (residual 0.00 MeV to q90). The balance is only valid where the
-    data's own balance closes (the 0.1 MeV-cutoff plates, not a 10 MeV cutoff), hence opt-in.
+    The second survivor rule is what a thick block needs, where a crossing proton or pion keeps less than 90%. The
+    balance is only valid where the data's own balance closes (a 0.1 MeV cutoff, not 10 MeV), hence opt-in.
 
     ``sols`` is (B, L, 8), the samples; ``e_in`` [MeV] and ``pid_in`` are (B,), the incoming energy and pdgid; ``pid``
     (B, K) the outgoing slots' pdgids.
+
+    Part of ``apply_corrections``, for the option ``odeint_conf.energy_balance``.
     """
     s = _F(sols)
     e = s.out_p[..., 0]                                               # (B, K): per outgoing slot
@@ -101,6 +109,8 @@ def _exit_outward(sols: torch.Tensor) -> None:
     dominant axis names it. Position and momentum are separate channels, so the flow can emit a particle that leaves
     through +z while moving in -z; Geant4 never does, and a chain hands such a particle to the next slab moving away
     from it.
+
+    Part of ``apply_corrections``, for the option ``odeint_conf.exit_consistency``.
     """
     out = _F(sols).out_p
     u, m = out[..., 4:7], out[..., 1:4]
@@ -112,7 +122,9 @@ def _exit_outward(sols: torch.Tensor) -> None:
 
 @torch.no_grad()
 def generate_in(gen, batch):
-    """Generates the incoming particle of each event from its outgoing set (``GenerateIn.__call__``).
+    """Generates the incoming particle of each event from its outgoing set.
+
+    Used for finding out which incoming particle may have caused an event (``GenerateIn``).
 
     Args:
         gen:   the ``GenerateIn``.
@@ -121,16 +133,16 @@ def generate_in(gen, batch):
     Returns:
         The generated incoming tokens (B, 1, 8), pdgid last.
     """
-    ds = batch if isinstance(batch, DataStruct) else DataStruct(*batch)
+    ds = DataStruct.of(batch)
     f = ds.f.full.clone()
     m = torch.zeros_like(ds.m.full)
     m[:, gen.n_prefix] = 1  # only the incoming token is generated
     ds = DataStruct(f, m, ds.am.full)
     conds = torch.column_stack([ds.f.cond(n) for n in gen.cond_names])
     pid_in_idx = inverse_pid(gen.gen_mult, *inverse_tensors(ds, conds, gen.ptypes))
-    # The flow reads species indices (pdgid_is_idx): replace the raw pdgids, which the multiplicity model read above.
+    # The flow reads species indices (pdgid_is_idx): replace the PDG ids, which the multiplicity model read above.
     f[..., -1] = gen.model.convert_pdgids(f[..., -1]).to(f.dtype)
     f[:, gen.n_prefix, -1] = gen.model.convert_pdgids(gen.pdgid_in[pid_in_idx].to(f.dtype))
     sols, _, _ = gen.model(ds)
-    sols[..., -1] = F.pad(gen.pdgids.to(sols.dtype), (1, 0))[sols[..., -1].long()]
+    sols[..., -1] = gen.model.pdgids_of(sols[..., -1]).to(sols.dtype)
     return _F(sols).in_p

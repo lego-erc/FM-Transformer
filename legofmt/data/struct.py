@@ -424,11 +424,3 @@ def species_values(table: dict, pid: Tensor, like: Tensor) -> tuple[Tensor, Tens
     species, values = zip(*sorted(table.items()))
     index, known    = vocab_index(pid.new_tensor(species), pid)
     return torch.where(known, like.new_tensor(values)[index], 0.0), known
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-def cond_positions() -> tuple[list[int], list[int]]:
-    """Returns the token and the channel of every conditioning value, in the order of ``cond_scalars``."""
-    at = [(s, c + k) for s, c, w in _COND_AT.values() for k in range(w)]
-    return [s for s, _ in at], [c for _, c in at]

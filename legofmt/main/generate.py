@@ -1,98 +1,62 @@
 """``GenerateOut``: a multiplicity checkpoint and a flow checkpoint put together into a generator.
 
-One call, in the order it runs:
+``GenerateOut.__call__`` is the list of these steps, and its methods follow in their order:
 
 ```
-cond      [*cond_scalars, mom * E_MeV (3), pos (3), pdgid] per incoming particle, as given, a name with several
-          values (a cuboid's Size: its 3 edges) in as many columns;
-          [*cond_scalars, e, dir (3), pos (3), pdgid] on the model's scales: the position ray-traced onto the cube,
-          the energy split off the momentum (_model_cond); after the scalars it is the incoming token. A cuboid's
-          axes are relabelled first, its edges longest first, as DataPrep stores it; the output is relabelled back
-counts    the multiplicity model samples the pass-through flag and the counts per species (sample_counts); a
-          given gt_mult takes the counts' place, and then no event is a pass-through (gen_batch)
-slots     n_s = c_s, scaled by max_particles / C and rounded at random when C = sum_s c_s > max_particles (fit_counts);
-          the slots fill species by species (slot_species)
-tokens    [prefix, incoming, slot_1 .. slot_max_particles], the prefix being the conditioning scalar tokens and the
-          E_dep token (struct.py): each slot a copy of the incoming token with its species index, 0 when empty
-          (build_batch)
-flow      Flow.forward flows the base to the outgoing particles and E_dep; pass-through events skip it, and with
-          model_conf.exclude_absorbed so do absorbed events (no outgoing particle)
-output    the species stay vocabulary indices (pdgids_of: the PDG ids); the E_dep token capped at
-          norm_edep_layer(E_in + excess(species)) (DataPrep.clamp_edep);
-          an absorbed event's E_dep = E_in, + 2 m_e for an e+ (absorbed_deposit); an exit point just
-          across an edge from the face its momentum leaves through mirrored onto that face (moved_to_exit_face);
-          with model_conf.edep_ae the E_dep layers [MeV], left in self.edep_layers
+_to_flow_scales       the incoming particles on the flow's scales: the energy split off the momentum, the position
+                      moved on to where the straight line leaves the cuboid; a cuboid's axes relabelled, its longest
+                      edge first
+gen_batch
+  sample_counts       the multiplicity model samples whether the particle passes through, and the counts per species
+  build_batch         the flow's tokens [prefix, incoming, slot_1 .. slot_n]: a slot per particle, species by species
+_run_flow             the flow generates the outgoing particles and E_dep; a pass-through event, and with
+                      ``exclude_absorbed`` an absorbed one, keeps its tokens
+finish_flow           E_dep held at its cap, an absorbed event's deposit, exit points on the face they leave through
+_sample_edep_layers   with ``model_conf.edep_ae``: the deposit per layer [MeV], left in ``edep_layers``
+_restore_axes         a cuboid back on the caller's axes
+_to_physical          with ``physical=True``: the events as named quantities in MeV and mm (``DataPrep.decode``)
 ```
 
-The momentum in ``cond`` must be energy-scaled, not unit-norm, or the event is conditioned on a ~1 MeV particle. The
-output stays on the model's scales; ``physical=True`` returns it instead as a dict of named quantities in MeV and mm
-(``DataPrep.decode``), which needs no knowledge of the scales or of the token layout.
-``gen_model_w_g4_args`` takes Geant4-shaped arguments instead. The energy balance and exit consistency
-(``odeint_conf``) and ``GenerateIn``, the reverse direction, are :mod:`legofmt.legacy.generate`.
+Without ``physical`` the output stays on the flow's scales, its species as indices (``pdgids_of``: the PDG ids).
+``gen_model_w_g4_args`` takes Geant4-shaped arguments.
+
+Legacy (``legacy/generate.py``): the energy balance and the exit consistency of ``odeint_conf``, and
+``GenerateIn``, the reverse direction.
 """
 
-import warnings
 from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
+from torch import Tensor
 
 from legofmt.cfm.flow import Flow
-from legofmt.cfm.project_model import is_compiled
-from legofmt.compat import dynamic_shape_attention
+from legofmt.cfm.project_model import compiled, is_compiled
+from legofmt.config_checks import check_mult_fits_flow
+from legofmt.data.scales import EnergyScales
+from legofmt.data.struct import (_F, _M, cond_columns, cond_dim, loss_mask, n_cond, prefix_tokens, size_is_cuboid,
+                                 species_values, vocab_index)
 from legofmt.data.write.norm import DataPrep
-from legofmt.data.struct import (_F, _M, cond_dim, cond_positions, loss_mask, set_layout, species_values,
-                                 vocab_index)
-from legofmt.geometry.geom_trafos import permute_axes
+from legofmt.geometry.geom_trafos import longest_first, permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace, moved_to_exit_face
-from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
+from legofmt.legacy.generate import add_absorbed, apply_corrections, generate_in
 from legofmt.multiplicity.count_flow import build_mult_model
 from legofmt.rng import REFILL, rng_on, rng_sub, uniform_like
 
-# an absorbed e+ annihilates at rest, and its two photons' 2 m_e [MeV] are deposited too
-_REST_DEPOSIT_MEV = {-11: 1.022}
 
-
-def absorbed_deposit(e_in: torch.Tensor, pid_in: torch.Tensor) -> torch.Tensor:
-    """Returns the E_dep [MeV] of absorbed events (no outgoing particle): ``E_in``, plus 2 m_e for an e+.
-
-    ``e_in`` [MeV] and ``pid_in`` (raw pdgids) are (B,).
-    """
-    rest, _ = species_values(_REST_DEPOSIT_MEV, pid_in, e_in)
-    return e_in + rest
-
-
-def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, absorbed: torch.Tensor,
-                dp: DataPrep) -> None:
-    """Applies the output steps (module docstring) to the flow's tokens ``sols``, in place, but the E_dep layers.
-
-    The E_dep token is capped (``DataPrep.clamp_edep``), an absorbed event deposits ``absorbed_deposit``, and an exit
-    point just across an edge is mirrored onto the face its momentum leaves through. The validation metrics run it too
-    (``val_metrics``, ``val_data``), so that they score the events ``GenerateOut`` makes.
-
-    Args:
-        sols:     (B, L, 8), the generated tokens on the model's scales.
-        e_in:     (B,), the incoming energy [MeV].
-        pid_in:   (B,), the incoming raw pdgid.
-        absorbed: (B,), the absorbed events (no outgoing particle) the flow skipped.
-        dp:       the flow's ``DataPrep``.
-    """
-    out = _F(sols)
-    out.edep.copy_(dp.clamp_edep(out.edep, e_in, pid_in))
-    e_absorbed = dp.norm_edep_margin(absorbed_deposit(e_in, pid_in), e_in, pid_in).to(out.edep)
-    out.edep.copy_(torch.where(absorbed, e_absorbed, out.edep))   # an absorbed event deposits everything
-    out.out_pos.copy_(moved_to_exit_face(out.out_mom, out.out_pos))   # no exit point across an edge
-
-
-def fit_counts(counts: torch.Tensor, max_particles: int, rng=None) -> torch.Tensor:
+def fit_counts(counts: Tensor, max_particles: int, rng=None) -> Tensor:
     """Fits each event's per-species counts into ``max_particles`` slots, every species in proportion.
 
     ```
-    n_s = floor(r F_s + u) - floor(r F_{s-1} + u),   F_s = c_1 + ... + c_s,   r = M / C,   u ~ U(0, 1)
+    running_s = count_1 + ... + count_s                  up to the last species: the event's total
+    edge_s    = floor(shrink running_s + u)              shrink = max_particles / total,   u ~ U(0, 1)
+    fitted_s  = edge_s - edge_{s-1}
     ```
 
-    for the events with ``C = F_S > M = max_particles``; the others keep their counts. ``n_s`` is ``r c_s`` rounded up
-    or down, on average ``r c_s`` exactly, and the ``n_s`` sum to M (systematic sampling).
+    for the events with a total above ``max_particles``; the others keep their counts. ``fitted_s`` is ``shrink
+    count_s`` rounded up or down, exact on average, and the species sum to ``max_particles`` (systematic sampling).
+
+    Used for generating an event even when it has more particles than the flow can take (``GenerateOut.build_batch``).
 
     Args:
         counts:        (B, S), the sampled counts.
@@ -105,71 +69,115 @@ def fit_counts(counts: torch.Tensor, max_particles: int, rng=None) -> torch.Tens
     over = counts.sum(-1) > max_particles
     if not over.any():
         return counts
-    filled = counts[over].cumsum(-1).double()                                   # F
-    ratio  = max_particles / filled[:, -1]                                      # r
-    u      = uniform_like(ratio, rng_sub(rng, over), REFILL)
-    edges  = torch.floor(filled * ratio.unsqueeze(-1) + u.unsqueeze(-1)).long()
-    fitted = counts.clone()
+    running = counts[over].cumsum(-1).double()
+    shrink  = max_particles / running[:, -1]
+    u       = uniform_like(shrink, rng_sub(rng, over), REFILL)
+    edges   = torch.floor(shrink.unsqueeze(-1) * running + u.unsqueeze(-1)).long()
+
+    fitted       = counts.clone()
     fitted[over] = edges.diff(dim=-1, prepend=torch.zeros_like(edges[:, :1]))
     return fitted
 
 
-def slot_species(counts: torch.Tensor, max_particles: int) -> tuple[torch.Tensor, torch.Tensor]:
+def slot_species(counts: Tensor, max_particles: int) -> tuple[Tensor, Tensor]:
     """Returns which slots hold a particle and each slot's species: the slots fill species by species.
+
+    Used for turning the sampled counts into particles for the flow to generate (``GenerateOut.build_batch``).
 
     Args:
         counts:        (B, S), the fitted counts.
         max_particles: the slots per event.
 
     Returns:
-        ``(occupied, species)``, both (B, max_particles). Slot j's species, an index into the S species, is the
-        number of cumulative counts ``<= j``; on an empty slot it means nothing.
+        ``(occupied, species)``, both (B, max_particles): whether a slot holds a particle, and the index of its species.
+        Counts (2, 0, 1) in 4 slots: occupied T T T F, species 0 0 2 and, on the empty slot, an index without meaning.
     """
     slots    = torch.arange(max_particles, device=counts.device)
     occupied = slots < counts.sum(-1, keepdim=True)
-    bounds   = counts.cumsum(-1)[..., :-1].contiguous()
-    return occupied, torch.searchsorted(bounds, slots.expand(len(counts), -1).contiguous(), right=True)
+    starts   = counts.cumsum(-1)[..., :-1].contiguous()   # the first slot of every species after the first
+    species  = torch.searchsorted(starts, slots.expand(len(counts), -1).contiguous(), right=True)   # the starts <= slot
+    return occupied, species
 
 
-def mult_energy_scale(mult_conf: dict, rc) -> float:
-    """Checks a multiplicity config against the flow's, and returns the factor between their energy scalars.
+# an absorbed e+ annihilates at rest, and its two photons' 2 m_e [MeV] are deposited too
+_REST_DEPOSIT_MEV = {-11: 1.022}
+
+
+def absorbed_deposit(e_in: Tensor, pid_in: Tensor) -> Tensor:
+    """Returns the E_dep [MeV] of absorbed events (no outgoing particle): ``E_in``, plus 2 m_e for an e+.
+
+    ``e_in`` [MeV] and ``pid_in`` (PDG ids) are (B,).
+
+    Used for generating absorbed events without the flow, as their deposit is known (``finish_flow``).
+    """
+    rest, _ = species_values(_REST_DEPOSIT_MEV, pid_in, e_in)
+    return e_in + rest
+
+
+def finish_flow(sols: Tensor, e_in: Tensor, pid_in: Tensor, absorbed: Tensor, scales: EnergyScales) -> None:
+    """Corrects the generated tokens in place: E_dep above its cap, absorbed events, exit points on the wrong face.
+
+    The E_dep token is held at its cap (``EnergyScales.clamp_edep``), an absorbed event deposits all of its incoming
+    energy (``absorbed_deposit``), and an exit point just across an edge moves onto the face its momentum leaves
+    through (``moved_to_exit_face``).
+
+    Used for keeping generated events physically possible (``GenerateOut.__call__``, ``TestSetMetrics.score``).
+
+    Args:
+        sols:     (B, L, 8), the generated tokens on the flow's scales.
+        e_in:     (B,), the incoming energy [MeV].
+        pid_in:   (B,), the incoming PDG id.
+        absorbed: (B,), the absorbed events (no outgoing particle); none without ``exclude_absorbed``.
+        scales:   the flow's.
+    """
+    tokens        = _F(sols)
+    edep          = scales.clamp_edep(tokens.edep, e_in, pid_in)
+    absorbed_edep = scales.norm_edep_margin(absorbed_deposit(e_in, pid_in), e_in, pid_in).to(edep)
+    tokens.edep.copy_(torch.where(absorbed, absorbed_edep, edep))
+    tokens.out_pos.copy_(moved_to_exit_face(tokens.out_mom, tokens.out_pos))
+
+
+def mult_energy_scale(mult, flow) -> float:
+    """Returns the factor from the flow's energy scalar to the multiplicity model's.
 
     ```
     scale = log(max_energy / cutoff) / log(mm_max_energy / cutoff)       1 when the two max_energy agree
     ```
 
-    The flow's energy scalar times ``scale`` is the same energy on the multiplicity model's scale. Warns when the two
-    ``cutoff_mev`` differ: the factor assumes one cutoff.
+    ``mult`` and ``flow`` are the two resolved configs. The flow's cutoff stands for both: ``check_mult_fits_flow``
+    warns if they differ.
 
-    Args:
-        mult_conf: the multiplicity checkpoint, ``{"config": ..., "state_dict": ...}``.
-        rc:        the flow's resolved config.
+    Used for combining two models that were trained on different energy scales (``GenerateOut``).
+    """
+    mult_max = mult.mm_conf.get("max_energy")
+    if not mult_max or mult_max == flow.max_energy:
+        return 1.0
+    flow_range = torch.log(torch.tensor(flow.max_energy / flow.cutoff_mev))
+    mult_range = torch.log(torch.tensor(mult_max / flow.cutoff_mev))
+    return (flow_range / mult_range).item()
+
+
+def broadcast_rows(given: dict[str, Tensor], like: Tensor) -> dict[str, Tensor]:
+    """Repeats the tensors of ``given`` that have a single row, so that all have B.
+
+    In the dtype of ``like`` and on its device.
+
+    Used for letting a caller give one value for all incoming particles, e.g. the density (``GenerateOut._g4_cond``).
 
     Raises:
-        ValueError: the multiplicity model's ``cond_scalars`` are not the first of the flow's, in order, or differ in
-            their ``cond_dims``.
+        ValueError: a tensor has neither 1 nor B rows.
     """
-    mm = mult_conf["config"]["mm_conf"]
-    mm_cond = [n for e in mm.get("cond_scalars") or () for n in ([e] if isinstance(e, str) else e)]   # the names
-    if mm_cond and tuple(mm_cond) != tuple(rc.cond_scalars)[:len(mm_cond)]:
-        raise ValueError(f"mult cond_scalars {tuple(mm_cond)} is not a prefix of the flow's "
-                         f"{tuple(rc.cond_scalars)}; cond carries only the flow's scalars.")
-    mm_dims, dims = mm.get("cond_dims") or {}, rc.config["model_conf"].get("cond_dims") or {}
-    if any(mm_dims.get(n, 1) != dims.get(n, 1) for n in mm_cond):
-        raise ValueError(f"mult cond_dims {mm_dims} != flow {dims}: a cube's count model cannot read a cuboid's Size")
-    mm_cut = mult_conf["config"]["dl_conf"]["lds_args"].get("cutoff_mev")
-    if mm_cut is not None and mm_cut != rc.cutoff_mev:
-        warnings.warn(f"mult cutoff_mev {mm_cut} != flow {rc.cutoff_mev}: "
-                      "the two energy scales disagree and mult_e_scale assumes they do not", stacklevel=3)
-    mm_max = mm.get("max_energy")
-    if not mm_max or mm_max == rc.max_energy:
-        return 1.0
-    cut = rc.cutoff_mev
-    return (torch.log(torch.tensor(rc.max_energy / cut)) / torch.log(torch.tensor(mm_max / cut))).item()
+    B     = max(map(len, given.values()))
+    wrong = {k: len(x) for k, x in given.items() if len(x) not in (1, B)}
+    if wrong:
+        raise ValueError(f"Each argument must have either size 1 or batch size {B}; got {wrong}")
+    return {k: x.to(like).expand(B, -1) for k, x in given.items()}
 
 
 class GenerateOut(torch.nn.Module):
     """The generator: incoming particles in, outgoing particles and E_dep out.
+
+    A wrapper around the two models: the multiplicity model samples which particles leave, the flow everything else.
 
     Args:
         flow_conf_path:       the path of the flow checkpoint.
@@ -179,71 +187,82 @@ class GenerateOut(torch.nn.Module):
             incoming species ``ptypes_in``; the others come back NaN with pdgid 0 (``odeint_conf.filter_pdgid``).
     """
 
-    flow_cls = Flow
-    cond_pid_is_idx = False   # True: ``cond``'s pdgid column holds vocabulary indices (float32 merges d and t)
+    flow_cls        = Flow    # what the flow checkpoint is loaded into; a subclass may name another
+    # True: ``cond``'s pdgid column holds species indices, as float32 rounds the PDG ids of nuclei: the deuteron's and
+    # the triton's become the same number
+    cond_pid_is_idx = False
 
     def __init__(self, flow_conf_path: str, mult_conf_path: str, device="cpu", couple_in_out_pdgids=False):
         super().__init__()
-        # the flow; it reads species as vocabulary indices from here on
-        flow_conf  = torch.load(flow_conf_path, map_location=device, weights_only=False)
-        self.model = self.flow_cls(flow_conf).to(device)
-        self.model.rc = rc = replace(self.model.rc, pdgid_is_idx=True)
-        mc = flow_conf["config"]["model_conf"]
-        self.cond_names = tuple(rc.cond_scalars)   # the names of the conditioning values, token by token
-        cols            = [n for n in self.cond_names for _ in range(cond_dim(n))]   # each column's name in cond
-        self.n_cond     = len(cols)                 # a cuboid's Size has 3
-        # a cuboid's Size: the columns of its 3 edges; None for a cube
-        self.size_cols  = [i for i, n in enumerate(cols) if n == "Size"] if cond_dim("Size") == 3 else None
-        self.n_prefix   = rc.n_prefix
-        self.max_seq_l  = mc["model_args"]["max_seq_l"]
-        self.pdgids     = mc["pdgids"].to(device)
+        flow_conf = torch.load(flow_conf_path, map_location=device, weights_only=False)
+        mult_conf = torch.load(mult_conf_path, map_location=device, weights_only=False)
 
-        # the multiplicity model; its conditioning scalars are the first of the flow's, its energy scalar is rescaled
-        mult_conf     = torch.load(mult_conf_path, map_location=device, weights_only=False)
+        # the two models; the flow's tokens hold species indices from here on
+        self.model    = self.flow_cls(flow_conf).to(device)
+        self.model.rc = rc = replace(self.model.rc, pdgid_is_idx=True)
         self.gen_mult = build_mult_model(mult_conf).to(device).eval()
-        mm = mult_conf["config"]["mm_conf"]
-        self._compile_mult(mm)
-        self.pdgid_in     = mm["ptypes_in"].to(device)
-        self.ptypes       = mm["ptypes"].to(device)
+        self._compile_mult()
+        check_mult_fits_flow(self.gen_mult.rc, rc)
+
+        # the species: the flow's vocabulary; the outgoing and the incoming ones of the multiplicity model
+        self.pdgids   = self.model.pdgids_template
+        self.ptypes   = self.gen_mult.ptypes
+        self.pdgid_in = self.gen_mult.ptypes_in   # lego_eval reads them under this name
         # per species of the flow: its column in the sampled counts, and whether the multiplicity model counts it
         self.ptype_idx, self.ptype_in_mask = vocab_index(self.ptypes, self.pdgids)
-        self.n_mult_cond  = self.gen_mult.proj_in_.in_features - 7   # its conditioning values, the flow's first
-        self.mult_e_scale = mult_energy_scale(mult_conf, rc)
-
-        set_layout(mc.get("cond_scalars", ("Density",)), mc.get("cond_dims"))   # the flow's again: the mult set its own
         if couple_in_out_pdgids:
             rc.odeint_conf["filter_pdgid"] = self.pdgid_in
 
-        # the flow's DataPrep: the E_dep scales (dp), the energy scalars (pen), the incoming position's ray trace
-        # (proj_ray)
+        # the flow's tokens. Their layout is global (struct.set_layout): the multiplicity model set its own, and
+        # DataPrep sets the flow's again
         self.dp         = DataPrep(flow_conf)
-        self.pen        = self.dp.pen
-        self.proj_ray   = self.dp.ppa
-        # cuboid_dim is kept apart from proj_ray: for a model trained without the ray trace, callers stub proj_ray
-        self.cuboid_dim = self.proj_ray.cuboid_dim
+        self.pen        = self.dp.pen                # the scale of the incoming energy
+        self.proj_ray   = self.dp.cube_trace
+        self.cuboid_dim = self.proj_ray.cuboid_dim   # kept here too: callers put a stub without it in proj_ray's place
+        self.max_seq_l  = rc.max_seq_l
+        self.n_prefix   = rc.n_prefix
 
-    def __call__(self, cond: torch.Tensor, prepped: bool = False, passthrough: bool = True, rng=None,
-                 gt_mult: torch.Tensor | None = None, physical: bool = False):
+        # the conditioning values; the multiplicity model reads the first n_mult_cond, and the energy on its own scale
+        self.cond_names   = rc.cond_scalars            # their names, token by token
+        self.n_cond       = n_cond()
+        self.size_cols    = cond_columns("Size") if size_is_cuboid() else None   # a cuboid's edges; None: a cube
+        self.n_mult_cond  = self.gen_mult.rc.n_cond
+        self.mult_e_scale = mult_energy_scale(self.gen_mult.rc, rc)
+
+    def __call__(self, cond: Tensor, prepped: bool = False, passthrough: bool = True, rng=None,
+                 gt_mult: Tensor | None = None, physical: bool = False):
         """Generates the outgoing particles and E_dep of a batch of incoming particles.
 
+        Used for simulating a particle in a cuboid of material without Geant4 (``gen_model_w_g4_args``, ``lego-macro``).
+
         Args:
-            cond:        (B, n_cond + 7), ``[*cond_scalars, mom * E_MeV (3), pos (3), pdgid]``; the momentum must be
-                energy-scaled. With ``cond_pid_is_idx`` the pdgid column holds the species' vocabulary index.
-            prepped:     ``cond`` is on the model's scales already, (B, n_cond + 8) (``_model_cond``): no ray trace
-                and no energy split.
+            cond:        (B, n_cond + 7), ``[*cond_scalars, mom * E_MeV (3), pos (3), pdgid]`` per incoming particle, a
+                name with several values (a cuboid's Size: its 3 edges) in as many columns. The momentum's length is
+                the energy, clamped to ``cutoff_mev`` .. ``max_energy``. ``pos`` is the point of entry [mm], the cuboid
+                centred at 0; only its direction is read. With ``cond_pid_is_idx`` the pdgid column holds the species
+                index.
+            prepped:     ``cond`` is on the flow's scales already, (B, n_cond + 8): ``[*cond_scalars, e, dir (3),
+                pos (3), pdgid]``, after the scalars the incoming token (``_to_flow_scales``).
             passthrough: False: no event is sampled as a pass-through. For a caller that sampled the pass-through
                 flag itself (``passthrough_prob``) and generates the interacting events.
             rng:         makes every random draw a function of the event's key: independent of the batch, and shared by
                 two models run on the same keys (``legofmt.rng.EventRNG``, one unique key per event).
             gt_mult:     (B, S), each event's counts per species of the multiplicity model's ``ptypes``, e.g. the
-                data's: the flow generates them, and the multiplicity model is not sampled (``gen_batch``). None: the
-                sampled counts.
+                data's. They replace the sampled ones: the flow is evaluated without the multiplicity model, and no
+                event is a pass-through, whatever ``passthrough`` says.
             physical:    return the events as named quantities in MeV and mm instead of the tokens.
 
         Returns:
-            ``(sols, mask, attn_mask)``: the tokens (B, L, 8) on the model's scales, the species index in the last
-            channel (``pdgids_of``: its PDG id);
-            the loss mask (B, L), 1 on the generated tokens; the attention mask (B, L), True on the real tokens.
+            ``(sols, mask, attn_mask)``:
+
+            ```
+            sols           (B, L, 8)     the tokens on the flow's scales, the species index in the last channel
+                                         (pdgids_of: its PDG id). An empty slot has the index 0; its other values mean
+                                         nothing: NaN, or numbers in an event that skipped the flow (_run_flow)
+            mask           (B, L)        the loss mask, 1 on the generated tokens
+            attn_mask      (B, L)        the attention mask, True on the real tokens
+            ```
+
             With ``model_conf.edep_ae`` the E_dep layers [MeV] are left in ``self.edep_layers`` (None without).
 
             With ``physical``, a dict (``DataPrep.decode``), N the outgoing slots:
@@ -252,7 +271,9 @@ class GenerateOut(torch.nn.Module):
             E_dep          (B,)          MeV, deposited in the volume
             E_dep_layers   (B, n_layers) MeV, only with model_conf.edep_ae
             passthrough    (B,)          the incoming particle crossed without interacting
-            E_in           (B,)          MeV;  pdgid_in (B,): its PDG id;  each conditioning value by name, as given
+            E_in           (B,)          MeV, the incoming energy
+            pdgid_in       (B,)          the incoming PDG id
+            <name>         (B,)          each conditioning value under its name, as given; a cuboid's Size: (B, 3)
             mask           (B, N)        True on a real outgoing particle
             pdgid          (B, N)        int64 PDG id, 0 on the other slots
             E_kin          (B, N)        MeV, kinetic; NaN on the other slots, like the two below
@@ -261,176 +282,224 @@ class GenerateOut(torch.nn.Module):
             ```
 
         Raises:
-            ValueError: ``rng`` does not hold one key per event, ``gt_mult`` is not (B, S), or ``physical`` without
-                ``Size`` among the conditioning values.
+            ValueError: ``rng`` does not hold one key per event, ``gt_mult`` is not (B, S), one of the two models does
+                not know an incoming species, or ``physical`` without ``Size`` among the conditioning values.
         """
-        rng       = rng_on(rng, cond)
-        raw, cond = cond, self._model_cond(cond, prepped)
-        cond_fm, mask, attn_mask = self.gen_batch(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult)
-        e_in, pid_in = self._incoming_energy_pid(cond)
+        rng = rng_on(rng, cond)
+        flow_cond = self._to_flow_scales(cond, prepped)
+        tokens, mask, attn_mask = self.gen_batch(flow_cond, passthrough, rng, gt_mult)
+        e_in   = self.dp.in_energy_mev(_F(tokens))
+        pid_in = self.pdgids_of(_F(tokens).in_pid)
 
-        pt_mask  = mask.sum(-1) == 0                                             # nothing to generate
-        pt_mask  = balance_passthrough(self, pt_mask, attn_mask, e_in, pid_in)   # legacy: energy_balance
-        absorbed = self.model.rc.exclude_absorbed & ~_M(attn_mask).out_p.any(-1) & ~pt_mask   # no outgoing particle
-        sols, mask, attn_mask = self._flow(cond_fm, mask, attn_mask, pt_mask | absorbed, rng)
+        pt_mask     = mask.sum(-1) == 0   # build_batch leaves a pass-through event nothing to generate
+        pt_mask     = add_absorbed(self, pt_mask, attn_mask, e_in, pid_in)   # legacy: energy_balance
+        no_outgoing = ~_M(attn_mask).out_p.any(-1)
+        absorbed    = self.model.rc.exclude_absorbed & no_outgoing & ~pt_mask
+        sols        = self._run_flow(tokens, mask, attn_mask, skip=pt_mask | absorbed, rng=rng)
 
         finish_flow(sols, e_in, pid_in, absorbed, self.dp)
-        close_balance(self, sols, e_in, pid_in)   # legacy: energy_balance, exit_consistency
-        self.edep_layers = self._edep_layers(sols, pt_mask, e_in, pid_in, rng)
-        if self.size_cols is not None and not prepped:   # a cuboid: back on the caller's axes (_model_cond's order)
-            back = raw[:, self.size_cols].argsort(dim=-1, descending=True, stable=True).argsort(dim=-1)
-            size, dirs = _F(sols).cond("Size"), sols[:, self.n_prefix:, 1:7]   # its edges, its particles' directions
-            size.copy_(permute_axes(size, back))
-            dirs.copy_(permute_axes(dirs, back))
-        if physical:
-            out = self.dp.decode(sols, attn_mask, pid_in, self.pdgids_of(_F(sols).out_pid))
-            layers = {} if self.edep_layers is None else {"E_dep_layers": self.edep_layers}
-            return {**out, **layers, "passthrough": pt_mask}
-        return sols, mask, attn_mask
+        apply_corrections(self, sols, e_in, pid_in)   # legacy: energy_balance, exit_consistency
+        self.edep_layers = self._sample_edep_layers(sols, pt_mask, e_in, pid_in, rng)
+        if not prepped:
+            self._restore_axes(sols, cond)
+        return self._to_physical(sols, attn_mask, pid_in, pt_mask) if physical else (sols, mask, attn_mask)
 
-    def _model_cond(self, cond: torch.Tensor, prepped: bool) -> torch.Tensor:
-        """Returns ``cond`` on the model's scales (module docstring); a ``prepped`` one is only copied.
+    # ---- the steps ---------------------------------------------------------------------------------------------------
 
-        A cuboid's axes are relabelled first, so that its edges run longest first: the frame ``DataPrep`` stores
-        every cuboid in, and a ``prepped`` cond is in already. ``__call__`` relabels the output back.
+    def _to_flow_scales(self, cond: Tensor, prepped: bool) -> Tensor:
+        """Converts ``cond`` to the flow's scales: (B, n_cond + 8), ``[*cond_scalars, e, dir (3), pos (3), pdgid]``.
+
+        The momentum [MeV] becomes the energy scalar and a direction, the position [mm] the direction of the point where
+        the particle's straight line leaves the cuboid (``_line_exit``). Before that a cuboid's axes are relabelled, its
+        longest edge first (``_longest_edge_first``). A ``prepped`` cond is on these scales already and returned as is.
+
+        Shared by ``__call__`` and ``passthrough_prob``.
         """
         if prepped:
-            return cond.clone()
+            return cond
         if self.size_cols is not None:
-            order = cond[:, self.size_cols].argsort(dim=-1, descending=True, stable=True)
-            cond  = cond.clone()
-            cond[:, self.size_cols] = permute_axes(cond[:, self.size_cols], order)
-            cond[:, self.n_cond:-1] = permute_axes(cond[:, self.n_cond:-1], order)   # the momentum and the position
+            cond = self._longest_edge_first(cond)
         scalars, mom, pos, pid = cond.split((self.n_cond, 3, 3, 1), dim=-1)
-        pos     = self._on_cube(mom, pos, scalars)
-        dir_, e = self.pen.to_scalar(mom)
-        return torch.cat((scalars, e, dir_, pos, pid), dim=-1)
+        mom_dir, energy = self.pen.to_scalar(mom)   # |mom| is the energy [MeV]
+        pos_dir         = self._line_exit(mom, pos, scalars)
+        return torch.cat((scalars, energy, mom_dir, pos_dir, pid), dim=-1)
 
-    def _edep_layers(self, sols, pt_mask, e_in, pid_in, rng):
-        """Returns the E_dep layers [MeV], (B, n_layers); None without an edep_ae.
+    def gen_batch(self, flow_cond: Tensor, passthrough: bool = True, rng=None,
+                  gt_mult: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
+        """Samples the counts (or takes ``gt_mult``) and builds the flow's padded ``(tokens, mask, attn_mask)``.
 
-        The edep_ae samples them from the latents the flow generated (``model._edep_latents``) and the event's total
-        E_dep. A pass-through event deposits nothing.
-        """
-        ae = self.model.edep_ae
-        if ae is None:
-            return None
-        layers, run = sols.new_zeros(sols.shape[0], ae.n_layers), ~pt_mask
-        if run.any():
-            edep_mev    = self.dp.denorm_edep_margin(_F(sols).edep[run].float(), e_in[run].float(), pid_in[run])
-            layers[run] = ae.sample(self.model._edep_latents, edep_mev, rng=rng_sub(rng, run))
-        return layers
+        ``flow_cond`` is ``cond`` on the flow's scales (``_to_flow_scales``); the other arguments are ``__call__``'s.
 
-    # ---- the multiplicity model -------------------------------------------------------------------------------------
-
-    def gen_batch(self, cond: torch.Tensor, passthrough: bool = True, rng=None, gt_mult: torch.Tensor | None = None):
-        """Builds the flow's padded ``(cond_fm, mask, attn_mask)`` from the sampled counts, or from a given ``gt_mult``.
-
-        ``gt_mult`` is (B, S), each event's counts per species of the multiplicity model's ``ptypes``. It takes the
-        place of the sample, so that the flow is evaluated without the multiplicity model: no event is a
-        pass-through then, whatever ``passthrough`` says.
+        Used for deciding which particles leave the cuboid, as the flow cannot do that itself (``__call__``).
 
         Raises:
             ValueError: ``gt_mult`` is not (B, S).
         """
+        want = (len(flow_cond), len(self.ptypes))
+        if gt_mult is not None and gt_mult.shape != want:
+            raise ValueError(f"gt_mult needs a row per event and a column per species of ptypes="
+                             f"{self.ptypes.tolist()}: {want}, got {tuple(gt_mult.shape)}")
         if gt_mult is None:
-            pt_mask, counts = self.sample_counts(cond, passthrough, rng=rng)
+            pt_mask, counts = self.sample_counts(flow_cond, passthrough, rng=rng)
         else:
-            pt_mask, counts = self._given_counts(cond, gt_mult)
-        return self.build_batch(cond, pt_mask, counts, rng=rng)
+            pt_mask = flow_cond.new_zeros(len(flow_cond), dtype=torch.bool)
+            counts  = gt_mult.to(flow_cond.device).long()
+        return self.build_batch(flow_cond, pt_mask, counts, rng=rng)
 
-    def sample_counts(self, cond: torch.Tensor, passthrough: bool = True,
-                      rng=None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Samples the multiplicity model for ``cond``, (B, n_cond + 8), on the model's scales.
+    def sample_counts(self, flow_cond: Tensor, passthrough: bool = True, rng=None) -> tuple[Tensor, Tensor]:
+        """Samples the pass-through flags and the counts per species for ``flow_cond`` (B, n_cond + 8).
+
+        A wrapper around the multiplicity model (``gen_mult``), which has an input and an energy scale of its own:
+        converts ``flow_cond`` to them (``_to_mult_input``).
+
+        Used for letting the multiplicity model choose the particles that the flow then generates (``gen_batch``).
 
         Returns:
             ``(pt_mask, counts)``: (B,), the pass-through flags (all False with ``passthrough=False``); (B, S), the
-            counts per species of the multiplicity model's ``ptypes``, as ``MultModel.forward`` returns and
-            ``MultModel.log_prob`` scores them.
+            counts per species of the multiplicity model's ``ptypes``, as ``MultModelBase.forward`` returns and
+            ``MultModelBase.log_prob`` scores them.
         """
-        mult_in, pdgid_in_idx = self._mult_in(cond)
+        mult_in, pdgid_in_idx = self._to_mult_input(flow_cond)
         if passthrough:
             pt_mask = self.gen_mult.sample_passthrough(mult_in, pdgid_in_idx, rng=rng)
-        else:   # the interacting branch: nothing passes through
-            pt_mask = torch.zeros(len(cond), dtype=torch.bool, device=cond.device)
+        else:
+            pt_mask = flow_cond.new_zeros(len(flow_cond), dtype=torch.bool)
         counts = self.gen_mult(mult_in, pdgid_in_idx, pt_mask=pt_mask, rng=rng)
         return pt_mask, counts
 
-    def passthrough_prob(self, cond: torch.Tensor, prepped: bool = False) -> torch.Tensor:
-        """Returns each event's probability, (B,), that the incoming particle passes through unchanged.
+    def build_batch(self, flow_cond: Tensor, pt_mask: Tensor, counts: Tensor,
+                    rng=None) -> tuple[Tensor, Tensor, Tensor]:
+        """Builds the flow's padded tokens ``[prefix, incoming, slot_1 .. slot_n]`` for the counts per species.
 
-        The pass-through flag is sampled with this probability; it is 0 for a species the pass-through head does not
-        cover. ``cond`` and ``prepped`` as for ``__call__``.
-        """
-        return self.gen_mult.passthrough_prob(*self._mult_in(self._model_cond(cond, prepped)))
+        Each slot starts as a copy of the incoming token with its own species, 0 when it is empty; counts that do not
+        fit the slots are scaled down (``fit_counts``). ``mask`` is 1 on the generated tokens (E_dep and the occupied
+        slots); ``attn_mask`` is True on the prefix, the incoming token and the occupied slots. A pass-through event
+        generates nothing and deposits nothing, and its slots hold the outgoing energy 0, which stands for the full
+        incoming energy.
 
-    def _mult_in(self, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns the multiplicity model's input for ``cond`` and the incoming species' index into ``ptypes_in``.
-
-        The input, (B, n_mult_cond + 7), is the multiplicity model's conditioning scalars and the incoming token without
-        its pdgid; the energy scalar is rescaled to the multiplicity model's ``max_energy`` (``mult_e_scale``).
-
-        Raises:
-            ValueError: an incoming species the multiplicity model was not trained on.
-        """
-        scalars, e, dirs, pid = cond.split((self.n_cond, 1, 6, 1), dim=-1)
-        pid = pid[:, 0].long()
-        pdgid_in_idx = self._mult_species(self.pdgids_of(pid) if self.cond_pid_is_idx else pid)
-        if self.mult_e_scale != 1.0:
-            e = (e * self.mult_e_scale).clamp(0.0, 1.0)
-        return torch.cat((scalars[:, :self.n_mult_cond], e, dirs), dim=-1), pdgid_in_idx
-
-    # ---- the flow's tokens ------------------------------------------------------------------------------------------
-
-    def build_batch(self, cond: torch.Tensor, pt_mask: torch.Tensor, counts: torch.Tensor, rng=None):
-        """Builds the flow's padded tokens for the sampled counts (module docstring: slots, tokens).
-
-        ``mask`` is 1 on the generated tokens (E_dep and the occupied slots); ``attn_mask`` is True on the prefix, the
-        incoming token and the occupied slots. A pass-through event generates nothing and deposits nothing, and its
-        slots hold the outgoing energy 0, which stands for the full incoming energy.
+        Used for telling the flow which particles to generate, and under which conditions (``gen_batch``).
 
         Args:
-            cond:    (B, n_cond + 8), ``cond`` on the model's scales.
-            pt_mask: (B,), the pass-through events.
-            counts:  (B, S), the counts per species of the multiplicity model's ``ptypes`` (``sample_counts``).
-            rng:     keys ``fit_counts``' refill on the event (``legofmt.rng.EventRNG``), or None.
+            flow_cond: (B, n_cond + 8), ``cond`` on the flow's scales.
+            pt_mask:   (B,), the pass-through events.
+            counts:    (B, S), the counts per species of the multiplicity model's ``ptypes`` (``sample_counts``).
+            rng:       keys the random number of ``fit_counts`` on the event (``legofmt.rng.EventRNG``), or None.
 
         Returns:
-            ``(cond_fm, mask, attn_mask)``: the tokens (B, max_seq_l, 8) and the two masks (B, max_seq_l).
+            ``(tokens, mask, attn_mask)``: (B, max_seq_l, 8), and the two masks (B, max_seq_l).
         """
-        n_slots = self.max_seq_l - (self.n_prefix + 1)
-        counts  = fit_counts(counts[:, self.ptype_idx] * self.ptype_in_mask, n_slots, rng)   # per species of the flow
-        occupied, species = slot_species(counts, n_slots)
+        n_given     = self.n_prefix + 1                                # the prefix and the incoming token
+        n_slots     = self.max_seq_l - n_given
+        flow_counts = counts[:, self.ptype_idx] * self.ptype_in_mask   # per species of the flow; 0 if not in ptypes
+        occupied, species = slot_species(fit_counts(flow_counts, n_slots, rng), n_slots)
 
-        tok = _F(self._tokens(cond, n_slots))   # [prefix, incoming, a copy of the incoming token per slot]
-        tok.out_pid.copy_(occupied * (species + 1))                        # 0: an empty slot
-        attn_mask = F.pad(occupied, (self.n_prefix + 1, 0), value=True)   # the prefix, the incoming, occupied slots
-        mask      = loss_mask(attn_mask, self.n_prefix)                    # E_dep and the occupied slots
+        tokens    = self._initial_tokens(flow_cond, n_slots)
+        attn_mask = F.pad(occupied, (n_given, 0), value=True)
+        mask      = loss_mask(attn_mask, self.n_prefix)
+        _F(tokens).out_pid.copy_(torch.where(occupied, species + 1, 0))
 
-        tok.edep.masked_fill_(pt_mask, 0.0)                      # a pass-through event deposits nothing,
-        tok.out_energy.masked_fill_(pt_mask.unsqueeze(1), 0.0)   # its slots hold the full incoming energy (0),
-        mask.masked_fill_(pt_mask.unsqueeze(1), 0)               # and nothing is generated
-        return tok.full, mask, attn_mask
+        passed = pt_mask.unsqueeze(1)
+        _F(tokens).out_energy.masked_fill_(passed, 0.0)                # 0 on its scale: all of the incoming energy
+        mask.masked_fill_(passed, 0)                                   # nothing to generate
+        return tokens, mask, attn_mask
 
-    # ---- Geant4-shaped arguments ------------------------------------------------------------------------------------
+    def _run_flow(self, tokens: Tensor, mask: Tensor, attn_mask: Tensor, skip: Tensor, rng) -> Tensor:
+        """Runs the flow on the events that have something to generate: a wrapper around ``self.model``.
+
+        An event in ``skip`` (B,) keeps its tokens as built: a pass-through event, and with
+        ``model_conf.exclude_absorbed`` an absorbed one.
+
+        Part of ``__call__``.
+        """
+        run = ~skip
+        if not run.any():   # or no event at all
+            return tokens.clone()
+        if run.all():
+            sols, _, _ = self.model((tokens, mask, attn_mask), rng=rng)
+            return sols
+        generated, _, _ = self.model((tokens[run], mask[run], attn_mask[run]), rng=rng_sub(rng, run))
+        sols            = tokens.clone()
+        sols[run]       = generated.to(sols.dtype)
+        return sols
+
+    def _sample_edep_layers(self, sols: Tensor, pt_mask: Tensor, e_in: Tensor, pid_in: Tensor, rng) -> Tensor | None:
+        """Samples every event's E_dep layers [MeV], (B, n_layers), 0 for a pass-through; None without an edep_ae.
+
+        A wrapper around ``Flow.sample_edep_layers``, which has latents only for the events that the flow has generated:
+        all but the pass-through ones (``exclude_absorbed`` does not go with an edep_ae).
+
+        Part of ``__call__``.
+        """
+        if self.model.edep_ae is None:
+            return None
+        layers = sols.new_zeros(len(sols), self.model.edep_ae.n_layers)
+        run    = ~pt_mask
+        if run.any():
+            edep        = _F(sols).edep
+            layers[run] = self.model.sample_edep_layers(edep[run], e_in[run], pid_in[run], rng_sub(rng, run))
+        return layers
+
+    def _longest_edge_first(self, cond: Tensor) -> Tensor:
+        """Returns ``cond`` with each cuboid's axes relabelled so that its edges run longest first.
+
+        ``DataPrep`` stores every cuboid like this, and a ``prepped`` cond has it already. ``_restore_axes`` relabels
+        the output back.
+
+        Part of ``_to_flow_scales``.
+        """
+        order = longest_first(cond[:, self.size_cols])
+        dirs  = slice(self.n_cond, -1)   # the momentum and the position
+        cond  = cond.clone()
+        cond[:, self.size_cols] = permute_axes(cond[:, self.size_cols], order)
+        cond[:, dirs]           = permute_axes(cond[:, dirs], order)
+        return cond
+
+    def _restore_axes(self, sols: Tensor, cond: Tensor) -> None:
+        """Relabels a cuboid's axes back to the caller's (``cond``), in place: undoes ``_longest_edge_first``.
+
+        Part of ``__call__``.
+        """
+        if self.size_cols is None:
+            return
+        back = longest_first(cond[:, self.size_cols]).argsort(dim=-1)
+        size = _F(sols).cond("Size")
+        dirs = sols[:, self.n_prefix:, 1:7]   # every particle's momentum and position
+        size.copy_(permute_axes(size, back))
+        dirs.copy_(permute_axes(dirs, back))
+
+    def _to_physical(self, sols: Tensor, attn_mask: Tensor, pid_in: Tensor, pt_mask: Tensor) -> dict:
+        """Decodes the generated events to a dict of named quantities in MeV and mm.
+
+        A wrapper around ``DataPrep.decode`` that adds the E_dep layers and the pass-through flags.
+
+        Part of ``__call__``, for ``physical``.
+        """
+        named = self.dp.decode(sols, attn_mask, pid_in, self.pdgids_of(_F(sols).out_pid))
+        if self.edep_layers is not None:
+            named["E_dep_layers"] = self.edep_layers
+        return {**named, "passthrough": pt_mask}
+
+    # ---- other entry points ------------------------------------------------------------------------------------------
 
     def gen_model_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, passthrough=True,
-                            rng=None, gt_mult=None, physical=False, **scalars):
-        """Generates events from Geant4-shaped arguments.
+                            rng=None, gt_mult=None, physical=False, **scalars) -> dict:
+        """Generates events from Geant4-shaped arguments: a wrapper around ``__call__``.
 
         Each argument has 1 or B rows. Row b is generated ``n`` times: ``B * n`` events, ordered by row
         (``repeat_interleave``).
 
+        Used for generating events without knowing the layout of the model's input (``lego_eval``, outside the package).
+
         Args:
             n:           the events per row.
-            pos:         (1 or B, 3), the incoming position.
+            pos:         (1 or B, 3), the point of entry [mm], the cuboid centred at 0; only its direction is read.
             mom:         (1 or B, 3), the incoming direction; its length is ignored.
-            energy:      (1 or B,), the incoming energy [MeV].
+            energy:      (1 or B,), the incoming energy [MeV], clamped to ``cutoff_mev`` .. ``max_energy``.
             density:     (1 or B,), the conditioning scalar ``Density``.
             size:        (1 or B,), the conditioning scalar ``Size``, a cube's edge; (1 or B, 3) a cuboid's edges.
                 A cuboid model takes a cube's edge as three equal ones; a cube model takes three edges only when
                 they are equal.
-            pdgids:      (1 or B,), the incoming species; vocabulary indices with ``cond_pid_is_idx``.
+            pdgids:      (1 or B,), the incoming PDG ids; species indices with ``cond_pid_is_idx``.
             Z, A:        (1 or B,), the conditioning scalars ``Z`` and ``A``; None unless the checkpoint's
                 ``cond_scalars`` name them.
             passthrough: as in ``__call__``.
@@ -441,177 +510,182 @@ class GenerateOut(torch.nn.Module):
                 ``ZoverA``, ``X0``, ``LambdaI``, ``wH`` of pyg4lego's NIST materials.
 
         Returns:
-            ``{per_event, per_particle, per_voxel}`` on the model's scales:
+            ``{per_event, per_particle, per_voxel}`` on the flow's scales:
 
             ```
-            per_event      E_dep, and each conditioning scalar by its name, (B * n,) each
+            per_event      E_dep, and each conditioning scalar by its name, (B * n,) each; a cuboid's Size (B * n, 3)
             per_particle   Incoming (B * n, 1, 8) and Outgoing (B * n, n_slots, 8), the tokens
             per_voxel      E_dep, empty: (B * n, 0, 4)
             per_slab       E_dep (B * n, n_layers), the E_dep layers (only with model_conf.edep_ae)
             ```
 
-            ``per_event["E_dep"]`` is the normalised token, not MeV, and always on the ``norm_edep_layer`` scale,
-            which callers decode with ``edep_log_min`` (a ``model_conf.edep_margin`` token is re-encoded on it here);
-            the E_dep layers are on the same scale. The outgoing energy decodes to MeV with ``dp.denorm_out_energy``
-            and the event's incoming energy and pdgid.
+            Nothing here is in MeV. E_dep and the E_dep layers are on the layer scale, whatever scale the model's own
+            E_dep token has: ``dp.denorm_edep_layer`` gives MeV. For the outgoing energies ``dp.denorm_out_energy``
+            does, from the event's incoming energy and the two pdgids.
         """
         cond = self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, scalars)
+        out  = self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult, physical=physical)
         if physical:
-            return self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult, physical=True)
-        sols, _, _ = self(cond, passthrough=passthrough, rng=rng, gt_mult=gt_mult)
-        s = _F(sols)
-        e_in = self.dp.pen.from_scalar(s.in_mom, s.in_energy).norm(dim=-1)
-        out = {
-            "per_event": {"E_dep": self.dp.edep_margin_to_layer(s.edep, e_in, self.pdgids_of(s.in_pid)),
-                          **{k: s.cond(k) for k in self.cond_names}},
-            "per_particle": {"Incoming": s.in_p, "Outgoing": s.out_p},
-            "per_voxel": {"E_dep": sols.new_empty(sols.shape[0], 0, 4)},
-        }
-        if self.edep_layers is not None:  # the slab geometry's own group, on the layer scale like E_dep
-            out["per_slab"] = {"E_dep": self.dp.norm_edep_layer(self.edep_layers)}
-        return out
+            return out
+        sols, _, _ = out
+        return self._g4_groups(sols)
 
-    def passthrough_prob_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, **scalars):
-        """Returns ``passthrough_prob`` for the arguments of ``gen_model_w_g4_args``."""
+    def passthrough_prob_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None,
+                                   **scalars) -> Tensor:
+        """Wraps ``passthrough_prob`` for the arguments of ``gen_model_w_g4_args``.
+
+        Used for simulating stacked cuboids fast, skipping those a particle passes (``lego_eval``, outside the package).
+        """
         return self.passthrough_prob(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, scalars))
 
-    # ---- plumbing ---------------------------------------------------------------------------------------------------
+    def passthrough_prob(self, cond: Tensor, prepped: bool = False) -> Tensor:
+        """Returns each event's probability, (B,), that its incoming particle passes through unchanged.
 
-    def _compile_mult(self, mm: dict) -> None:
-        """Compiles the multiplicity model's trunk when ``mm_conf.fwd_compile`` asks for it.
+        A wrapper around ``MultModelBase.passthrough_prob``, which takes the multiplicity model's input: converts
+        ``cond`` to it. The pass-through flag is sampled with this probability; it is 0 for a species that the
+        pass-through head does not cover. ``cond`` and ``prepped`` as for ``__call__``.
 
-        With ``dynamic=True``: the autoregressive decode grows its KV cache at every slot, so a static graph recompiles
-        per slot until the recompile limit sends it to eager (115 ms per 8192 events, against 68 ms for the dynamic
-        graph); the count flow's batches change their size.
+        Used for simulating a stack of cuboids fast, skipping those a particle passes (``passthrough_prob_w_g4_args``).
         """
-        if mm.get("fwd_compile", False) and not is_compiled(self.gen_mult.model):
-            dynamic_shape_attention()
-            self.gen_mult.model = torch.compile(self.gen_mult.model, dynamic=True)
+        return self.gen_mult.passthrough_prob(*self._to_mult_input(self._to_flow_scales(cond, prepped)))
 
-    def _incoming_energy_pid(self, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns the incoming particle's energy [MeV] and pdgid, (B,) each, from ``cond`` on the model's scales."""
-        _, e, dir_, _, pid = cond.split((self.n_cond, 1, 3, 3, 1), dim=-1)
-        pid = pid[:, 0].long()
-        return self.pen.from_scalar(dir_, e).norm(dim=-1), (self.pdgids_of(pid) if self.cond_pid_is_idx else pid)
+    def pdgids_of(self, idx: Tensor) -> Tensor:
+        """Wraps ``Flow.pdgids_of``: the PDG ids (int64, exact: nuclei too) of the species indices ``idx``, 0 for none.
 
-    def _on_cube(self, mom: torch.Tensor, pos: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
-        """Returns the incoming position ray-traced onto the cuboid along ``mom``, as the direction of x / d.
-
-        ``d``: ``cuboid_dim``'s edge ratios, or those of each event's own cuboid, its Size among the ``scalars``
-        (B, n_cond).
+        Used for reading the species in ``sols``, which holds indices (e.g. ``_to_physical``, ``lego_eval``).
         """
-        cc = torch.cat((mom, pos), dim=-1)
+        return self.model.pdgids_of(idx)
+
+    # ---- plumbing ----------------------------------------------------------------------------------------------------
+
+    def _compile_mult(self) -> None:
+        """Compiles the multiplicity model's network when ``mm_conf.fwd_compile`` asks for it.
+
+        As one dynamic graph, since the shapes change from call to call: ``MultModel`` samples species by species with a
+        KV cache that grows each time, ``CountFlow`` gets batches of any size.
+
+        Part of ``__init__``.
+        """
+        if self.gen_mult.rc.mm_conf.get("fwd_compile", False) and not is_compiled(self.gen_mult.model):
+            self.gen_mult.model = compiled(self.gen_mult.model, dynamic=True)
+
+    def _line_exit(self, mom: Tensor, pos: Tensor, scalars: Tensor) -> Tensor:
+        """Returns where the incoming particle's straight line leaves the cuboid, as the direction of x / edges.
+
+        A wrapper around ``CubeTrace``; an incoming token holds this position. The edges are ``cuboid_dim``'s, or those
+        of each event's own cuboid: its Size among the ``scalars`` (B, n_cond).
+
+        Part of ``_to_flow_scales``.
+        """
         if self.size_cols is None:
-            return F.normalize(self.proj_ray(cc)[..., 3:] / self.cuboid_dim.to(pos), dim=-1)
-        cuboid = CubeTrace(scalars[:, self.size_cols])
-        return F.normalize(cuboid(cc)[..., 3:] / cuboid.cuboid_dim, dim=-1)
+            trace, edges = self.proj_ray, self.cuboid_dim
+        else:
+            trace = CubeTrace(scalars[:, self.size_cols])
+            edges = trace.cuboid_dim
+        _, line_exit = trace(torch.cat((mom, pos), dim=-1)).split(3, dim=-1)
+        return F.normalize(line_exit / edges.to(pos), dim=-1)
 
-    def _mult_species(self, pdgid_in: torch.Tensor) -> torch.Tensor:
-        """Returns the incoming species' index into the multiplicity model's ``ptypes_in``.
+    def _to_mult_input(self, flow_cond: Tensor) -> tuple[Tensor, Tensor]:
+        """Converts ``flow_cond`` to the multiplicity model's input; returns it and the incoming species' index.
+
+        The input, (B, n_mult_cond + 7), is the multiplicity model's conditioning scalars and the incoming token without
+        its pdgid; the energy scalar is rescaled to the multiplicity model's ``max_energy`` (``mult_e_scale``). The
+        index, (B,), is into ``ptypes_in``.
+
+        Shared by ``sample_counts`` and ``passthrough_prob``.
 
         Raises:
-            ValueError: a species that is not in ``ptypes_in``.
+            ValueError: an incoming species the multiplicity model was not trained on.
         """
-        pdgid_in_idx, known = vocab_index(self.pdgid_in, pdgid_in)
+        scalars, energy, dirs, _ = flow_cond.split((self.n_cond, 1, 6, 1), dim=-1)
+        pdgid_in_idx, known = vocab_index(self.pdgid_in, self._incoming_pdgid(flow_cond))
         if not known.all():
-            raise ValueError(f"incoming pdgid(s) not in the mult model's ptypes_in={self.pdgid_in.tolist()}")
-        return pdgid_in_idx
+            raise ValueError(f"incoming pdgid(s) not in the multiplicity model's ptypes_in={self.pdgid_in.tolist()}; "
+                             "a nucleus needs cond_pid_is_idx (float32 rounds its PDG id)")
+        if self.mult_e_scale != 1.0:
+            energy = (energy * self.mult_e_scale).clamp(0.0, 1.0)
+        return torch.cat((scalars[:, :self.n_mult_cond], energy, dirs), dim=-1), pdgid_in_idx
 
-    def _given_counts(self, cond: torch.Tensor, gt_mult: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns ``(pt_mask, counts)`` as ``sample_counts`` does, for the given counts: no pass-through event.
+    def _initial_tokens(self, flow_cond: Tensor, n_slots: int) -> Tensor:
+        """Builds a batch's tokens before its slots get their species, (B, n_prefix + 1 + n_slots, 8).
+
+        The prefix, with E_dep still 0; the incoming token, its pdgid a species index; and a copy of it in every slot,
+        which gets its own species later.
+
+        Part of ``build_batch``.
 
         Raises:
-            ValueError: ``gt_mult`` is not (B, S), a row per event and a column per species of ``ptypes``.
+            ValueError: an incoming species outside the flow's vocabulary, which holds the outgoing ones too.
         """
-        if gt_mult.shape != (len(cond), len(self.ptypes)):
-            raise ValueError(f"gt_mult needs a row per event and a column per species of ptypes="
-                             f"{self.ptypes.tolist()}: {(len(cond), len(self.ptypes))}, got {tuple(gt_mult.shape)}")
-        return torch.zeros(len(cond), dtype=torch.bool, device=cond.device), gt_mult.to(cond.device).long()
+        species = self.model.convert_pdgids(self._incoming_pdgid(flow_cond))
+        if (species == 0).any():   # also a nucleus rounded to float32
+            raise ValueError(f"incoming pdgid(s) not in the flow's pdgids={self.pdgids.tolist()}; a nucleus "
+                             "needs cond_pid_is_idx (float32 rounds its PDG id)")
+        scalars  = flow_cond[:, :self.n_cond]
+        incoming = flow_cond[:, self.n_cond:].clone()
+        incoming[:, -1] = species
+        incoming_and_slots = incoming.unsqueeze(1).expand(-1, 1 + n_slots, -1)
+        return torch.cat((prefix_tokens(scalars), incoming_and_slots), dim=1)
 
-    def _flow(self, cond_fm, mask, attn_mask, skip, rng):
-        """Runs the flow on the events that need it; an event in ``skip`` (B,) keeps its tokens as built.
+    def _incoming_pdgid(self, flow_cond: Tensor) -> Tensor:
+        """Returns the incoming PDG ids, (B,) int64, also if ``flow_cond`` holds species indices (``cond_pid_is_idx``).
 
-        The events skipped are the pass-through events, and with ``model_conf.exclude_absorbed`` the absorbed ones.
-
-        Returns:
-            ``(sols, mask, attn_mask)``, as ``Flow.forward`` returns them.
+        Shared by ``_to_mult_input`` and ``_initial_tokens``.
         """
-        if skip.all():
-            return cond_fm.clone(), mask, attn_mask
-        if not skip.any():
-            return self.model((cond_fm, mask, attn_mask), rng=rng)
-        keep = ~skip
-        sub, _, _ = self.model((cond_fm[keep], mask[keep], attn_mask[keep]), rng=rng_sub(rng, keep))
-        sols = cond_fm.clone()
-        sols[keep] = sub.to(sols.dtype)
-        return sols, mask, attn_mask
+        pid = flow_cond[:, -1].long()
+        return self.pdgids_of(pid) if self.cond_pid_is_idx else pid
 
-    def pdgids_of(self, idx: torch.Tensor) -> torch.Tensor:
-        """Returns the PDG ids (int64, exact: nuclei too) of the species indices ``idx``, 0 for none."""
-        return F.pad(self.pdgids, (1, 0))[idx.long()]
-
-    def _tokens(self, cond: torch.Tensor, n_slots: int) -> torch.Tensor:
-        """Returns the tokens before the slots get their species, (B, n_prefix + 1 + n_slots, 8).
-
-        The prefix: the (1, 1, 1) filler in the directions of every prefix token, then each conditioning value in its
-        token's channel (``struct.cond_positions``: channel 0, a token that holds several from there on), the E_dep
-        token's channel 0 still 0. Then the incoming token, its pdgid a vocabulary index, and a copy of it in every
-        slot.
-        """
-        scalars, incoming = cond[:, :self.n_cond], cond[:, self.n_cond:].clone()
-        if not self.cond_pid_is_idx:
-            idx, known = vocab_index(self.pdgids, incoming[:, -1].long())   # a nucleus rounded to float32 is unknown
-            if not known.all():
-                raise ValueError(f"incoming pdgid(s) not in the flow's pdgids={self.pdgids.tolist()}; a nucleus "
-                                 "needs cond_pid_is_idx (float32 merges d and t)")
-            incoming[:, -1] = idx + 1
-        tok = F.pad(incoming.unsqueeze(1).expand(-1, 1 + n_slots, -1), (0, 0, self.n_prefix, 0))
-        _F(tok).non_p[..., 1:-1] = 1
-        slots, chans = cond_positions()
-        tok[:, slots, chans] = scalars
-        return tok
-
-    def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A, extra):
+    def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A, extra) -> Tensor:
         """Builds ``cond``, (B * n, n_cond + 7), from Geant4-shaped arguments of 1 or B rows, each row ``n`` times.
 
         ``extra``: any other conditioning scalars, by name (``gen_model_w_g4_args``' ``scalars``).
-        """
-        device = next(self.model.parameters()).device
-        pos, mom, energy, density, size, pdgids, Z, A = (
-            None if t is None else t.to(device) for t in (pos, mom, energy, density, size, pdgids, Z, A))
-        scalars = {"Density": density, "Z": Z, "A": A, "Size": size, **{k: v.to(device) for k, v in extra.items()}}
-        scalars = self.dp.sized(scalars)   # Size as the model holds it: a cube's edge or a cuboid's three
-        B = self._g4_batch_size(pos, mom, energy, pdgids, size, scalars)
 
-        col = lambda x, w=1: x.reshape(-1, w).expand(B, w).repeat_interleave(n, dim=0)
-        mom = F.normalize(mom, dim=-1).reshape(-1, 3).expand(B, 3) * energy.reshape(-1, 1).expand(B, 1)
-        cc  = torch.cat((mom, pos.reshape(-1, 3).expand(B, 3)), dim=-1).repeat_interleave(n, dim=0)
-        return torch.cat((torch.cat([col(scalars[k], cond_dim(k)) for k in self.cond_names], dim=-1), cc,
-                          col(pdgids).to(cc.dtype)),
-                         dim=-1)
-
-    def _g4_batch_size(self, pos, mom, energy, pdgids, size, scalars) -> int:
-        """Returns the batch size B the Geant4-shaped arguments broadcast to.
+        Shared by ``gen_model_w_g4_args`` and ``passthrough_prob_w_g4_args``.
 
         Raises:
             ValueError: a conditioning scalar is missing, an argument has neither 1 nor B rows, or ``size`` has several
                 rows while ``Size`` is not a conditioning scalar.
         """
+        scalars = {"Density": density, "Z": Z, "A": A, "Size": size, **extra}
         missing = [k for k in self.cond_names if scalars.get(k) is None]
         if missing:
             raise ValueError(f"gen_model_w_g4_args missing conditioning arrays for {missing}")
         if "Size" not in self.cond_names and size.shape[0] != 1:
             raise ValueError("Multiple sizes not yet supported (size is not a conditioning variable).")
-        shapes = {"pos": pos.reshape(-1, 3).shape[0], "mom": mom.reshape(-1, 3).shape[0], "energy": energy.shape[0],
-                  "pdgids": pdgids.shape[0],
-                  **{k: scalars[k].reshape(-1, cond_dim(k)).shape[0] for k in self.cond_names}}
-        B = max(shapes.values())
-        wrong = {k: v for k, v in shapes.items() if v not in (1, B)}
-        if wrong:
-            raise ValueError(f"Each argument must have either size 1 or batch size {B}; got {wrong}")
-        return B
+        scalars = self.dp.fit_size_to_layout(scalars)   # Size as the model holds it: a cube's edge or a cuboid's three
+
+        given = {
+            **{k: scalars[k].reshape(-1, cond_dim(k)) for k in self.cond_names},
+            "energy": energy.reshape(-1, 1),
+            "mom":    mom.reshape(-1, 3),
+            "pos":    pos.reshape(-1, 3),
+            "pdgids": pdgids.reshape(-1, 1),
+        }
+        rows = broadcast_rows(given, like=next(self.model.parameters()))
+
+        values  = [rows[k] for k in self.cond_names]
+        mom_mev = F.normalize(rows["mom"], dim=-1) * rows["energy"]
+        cond    = torch.cat((*values, mom_mev, rows["pos"], rows["pdgids"]), dim=-1)
+        return cond.repeat_interleave(n, dim=0)
+
+    def _g4_groups(self, sols: Tensor) -> dict:
+        """Returns the generated tokens in the groups that ``gen_model_w_g4_args`` describes.
+
+        Part of ``gen_model_w_g4_args``, without ``physical``.
+        """
+        s      = _F(sols)
+        e_in   = self.dp.in_energy_mev(s)
+        groups = {
+            "per_event": {"E_dep": self.dp.edep_margin_to_layer(s.edep, e_in, self.pdgids_of(s.in_pid)),
+                          **{k: s.cond(k) for k in self.cond_names}},
+            "per_particle": {"Incoming": s.in_p, "Outgoing": s.out_p},
+            "per_voxel": {"E_dep": s.full.new_empty(len(s.full), 0, 4)},
+        }
+        if self.edep_layers is not None:  # the slab geometry's own group, on the layer scale like E_dep
+            groups["per_slab"] = {"E_dep": self.dp.norm_edep_layer(self.edep_layers)}
+        return groups
 
 
 class GenerateIn(GenerateOut):
     """The reverse direction: the incoming particle from the outgoing set (legacy, needs ``train_inverse``)."""
-    __call__ = generate_in
+    __call__ = generate_in   # legacy

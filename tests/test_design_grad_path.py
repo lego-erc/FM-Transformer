@@ -13,15 +13,14 @@ from legofmt.geometry.geom_trafos import GeomTrafos
 from legofmt.legacy.gen_base import sample_dirs
 from legofmt.main.modules import LEGOLtng
 from legofmt.rng import Noise
-
 from test_helpers import _fake_batch, _head_batch, _head_config, _tiny_config
 
 
 def _wake(m: LEGOLtng) -> LEGOLtng:
     """Perturbs every trainable weight, so that the field mixes tokens.
 
-    At init the zero-initialised adaptive layer scale makes every block an identity: no token sees another, and a
-    conditioning cell cannot reach a generated one.
+    At init the adaptive layer scale lets little of each block through (sigmoid(-2) = 0.12): the tokens barely mix, and
+    a gradient from a conditioning cell to a generated one would be small whether or not the path is right.
     """
     g = torch.Generator().manual_seed(2)
     with torch.no_grad():
@@ -163,3 +162,29 @@ def test_to_sph_and_rotate_values_are_the_plain_formulas() -> None:
     plain = torch.cat((torch.acos((st * sp * alpha.sin() + ct * alpha.cos()).clamp(-1 + 1e-8, 1 - 1e-8)),
                        torch.atan2(st * sp * alpha.cos() - ct * alpha.sin(), st * cp) + beta), -1)
     assert torch.equal(GeomTrafos().rotate(sph, alpha, beta), plain)
+
+
+def test_gradient_in_the_incoming_direction_is_finite_with_a_zoom_and_padding() -> None:
+    """The zoom is about the incoming direction: a NaN put on the padding before it is undone reaches that direction's
+    gradient."""
+    cfg = _tiny_config({"step_cond": True}, dir_zoom=0.05)
+    cfg["config"]["odeint_conf"] = {"method": "euler", "step_size": 0.5}
+    torch.manual_seed(0)
+    m, ds = _wake(LEGOLtng(cfg).eval()), _fake_batch(B=4, edep_generated=True)
+    ds.m.full[0, 4], ds.am.full[0, 4] = 0, False
+    f    = ds.f.full.clone().requires_grad_()
+    sols = m._forward(DataStruct(f, ds.m.full, ds.am.full))[0]
+    (g,) = torch.autograd.grad(sols[ds.am.full].sum(), f)
+    assert torch.isfinite(g).all() and g[:, 2, 1:4].abs().sum() > 0
+
+
+def test_gradient_reaches_the_condition_through_an_unwhitened_deposit() -> None:
+    """Without ``edep_whiten`` the base's E_dep sample becomes a deposit with the head's mu and sig before the solve."""
+    cfg = _head_config(True, {"ntypes": 7})
+    cfg["config"]["odeint_conf"] = {"method": "euler", "step_size": 0.5}
+    torch.manual_seed(0)
+    m    = _wake(LEGOLtng(cfg).eval())
+    ds   = _head_batch(torch.full((4,), 0.5), torch.tensor([1, 2, 1, 2]))
+    dens = ds.f.full[:, 0, 0].clone().requires_grad_()
+    (g,) = torch.autograd.grad(m._forward(_with_density(ds, dens))[0][:, 1, 0].sum(), dens)
+    assert torch.isfinite(g).all() and g.abs().sum() > 0

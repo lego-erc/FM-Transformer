@@ -17,8 +17,7 @@ import torch.nn.functional as F
 from legofmt.data.struct import _F
 from legofmt.data.write.norm import DataPrep
 from legofmt.main.generate import GenerateOut
-from legofmt.main.modules import LEGOLtng
-from test_helpers import MANIFOLD, _flow_config, _gun_cond, _save_mult_ckpt
+from test_helpers import _flow_config, _gun_cond, _prep_config, _save_flow_ckpt, _save_mult_ckpt
 
 PID_IN = torch.tensor([-211, 11])
 PID    = torch.tensor([[22, 2112, 0], [11, 22, 22]])   # 0: event 0's third slot is padding
@@ -27,11 +26,11 @@ SIZE   = torch.tensor([[100.0, 100.0, 100.0], [100.0, 100.0, 10.0]])   # a cube;
 
 def _dp(**kw) -> DataPrep:
     """The current recipe's scales: the outgoing energy and the E_dep token on margin scales, the cap odds 1000."""
-    return DataPrep({"cutoff_mev": 0.1, "manifold": MANIFOLD, "proj_ray": True, "energy_kin": True,
-                     "max_energy": 2000.0, "cond_scalars": ["Density", "Z", "A", "Size"],
-                     "out_margin": True, "out_excess_mev": {-211: {22: 120.0, 2112: 60.0}, 11: {22: 0.0}},
-                     "edep_margin": True, "edep_excess_mev": {-211: 140.0, 11: 1.0}, "edep_log_min": 1e-6,
-                     "edep_cap_odds": 1000.0, **kw})
+    return DataPrep(_prep_config(**{
+        "cutoff_mev": 0.1, "proj_ray": True, "max_energy": 2000.0, "cond_scalars": ["Density", "Z", "A", "Size"],
+        "out_margin": True, "out_excess_mev": {-211: {22: 120.0, 2112: 60.0}, 11: {22: 0.0}},
+        "edep_margin": True, "edep_excess_mev": {-211: 140.0, 11: 1.0}, "edep_log_min": 1e-6,
+        "edep_cap_odds": 1000.0, **kw}))
 
 
 def _raw() -> tuple:
@@ -113,15 +112,13 @@ def test_decode_is_differentiable() -> None:
 
 def test_decode_refuses_a_legacy_cuboid_dim() -> None:
     """A legacy cuboid (model_conf.cuboid_dim) with one Size value: the edge Size stands for is not fixed."""
-    dp = DataPrep({"cutoff_mev": 0.1, "manifold": MANIFOLD, "proj_ray": True, "energy_kin": True,
-                   "max_energy": 2000.0, "cond_scalars": ["Density", "Size"], "cuboid_dim": [100.0, 100.0, 108.8]})
+    dp = DataPrep(_prep_config(max_energy=2000.0, cond_scalars=["Density", "Size"], cuboid_dim=[100.0, 100.0, 108.8]))
     with pytest.raises(ValueError, match="cuboid_dim"):
         dp.decode(torch.zeros(1, 6, 8), torch.ones(1, 6, dtype=torch.bool), PID_IN[:1], PID[:1, :3])
 
 
 def test_decode_needs_size() -> None:
-    dp = DataPrep({"cutoff_mev": 0.1, "manifold": MANIFOLD, "proj_ray": True, "energy_kin": True,
-                   "max_energy": 2000.0, "cond_scalars": ["Density"]})
+    dp = DataPrep(_prep_config(max_energy=2000.0))
     with pytest.raises(ValueError, match="Size"):
         dp.decode(torch.zeros(1, 5, 8), torch.ones(1, 5, dtype=torch.bool), PID_IN[:1], PID[:1, :3])
 
@@ -141,9 +138,7 @@ def _gen(tmp_path, cuboid: bool | None = True) -> GenerateOut:
     if cuboid is not None:
         cfg["model_conf"].update(cond_scalars=["Density", ["Z", "A"], "Size"], cond_dims={"Size": 3} if cuboid else {})
         cfg["model_conf"]["model_args"].update(max_seq_l=9, ntypes=6)
-    m = LEGOLtng({"state_dict": {}, "config": cfg})
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, tmp_path / "flow.pt")
-    return GenerateOut(str(tmp_path / "flow.pt"), str(_save_mult_ckpt(tmp_path)), device="cpu")
+    return GenerateOut(str(_save_flow_ckpt(tmp_path, cfg)), str(_save_mult_ckpt(tmp_path)), device="cpu")
 
 
 def _gun(xy=(0, 1, 2)) -> dict:
@@ -192,7 +187,7 @@ def test_physical_decodes_the_tuple(tmp_path) -> None:
         torch.manual_seed(0)
         out = gen(cond, physical=True)
     s = _F(sols)
-    e_in, pid_in = gen._incoming_energy_pid(gen._model_cond(cond, False))
+    e_in, pid_in = gen.pen.in_energy_mev(s.in_mom, s.in_energy), gen.pdgids_of(s.in_pid)
     torch.testing.assert_close(out["E_dep"], gen.dp.denorm_edep_margin(s.edep, e_in, pid_in))
     assert torch.equal(out["mask"], am[:, gen.n_prefix + 1:] & (s.out_pid != 0))
     assert torch.equal(out["pdgid"], torch.where(out["mask"], gen.pdgids_of(s.out_pid), 0))
@@ -206,6 +201,18 @@ def test_physical_g4_args_is_the_physical_call(tmp_path) -> None:
     got = _g4(gen)
     for k in KEYS:
         torch.testing.assert_close(got[k], want[k], rtol=0, atol=0, equal_nan=True)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("cuboid", [True, False])
+def test_no_gun_gives_no_event(tmp_path, cuboid) -> None:
+    """An empty batch comes back empty: the last particle of a chain of cuboids may have been absorbed."""
+    guns = {**_gun(), "size": torch.tensor([SLAB if cuboid else [100.0] * 3])}
+    none = {name: v[:0] for name, v in guns.items()}
+    gen  = _gen(tmp_path, cuboid)
+    out  = gen.gen_model_w_g4_args(1, **none, physical=True)
+    assert {name: len(v) for name, v in out.items()} == dict.fromkeys(KEYS, 0)
+    assert len(gen.gen_model_w_g4_args(1, **none)["per_particle"]["Outgoing"]) == 0
 
 
 def test_physical_cuboid_on_the_callers_axes(tmp_path) -> None:
@@ -234,3 +241,13 @@ def test_physical_needs_size(tmp_path) -> None:
     gen = _gen(tmp_path, cuboid=None)
     with torch.no_grad(), pytest.raises(ValueError, match="Size"):
         gen(_gun_cond(22, batch=2), physical=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_g4_args_take_pdgids_of_any_dtype(tmp_path, dtype) -> None:
+    gen = _gen(tmp_path)
+    gun = {**_gun(), "pdgids": torch.tensor([22], dtype=dtype)}
+    torch.manual_seed(0)
+    got, want = gen.gen_model_w_g4_args(8, **gun, physical=True), _g4(gen, n=8)
+    for k in KEYS:
+        torch.testing.assert_close(got[k], want[k], rtol=0, atol=0, equal_nan=True)

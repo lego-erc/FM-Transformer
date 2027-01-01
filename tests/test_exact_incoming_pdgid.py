@@ -87,7 +87,7 @@ def test_generate_reads_cond_pid_as_index(tmp_path) -> None:
     """A prepped ``cond`` whose pdgid column holds the species index generates what the same ``cond`` with the
     pdgid does."""
     gen = _gen(tmp_path)
-    cond = gen._model_cond(_cond(gen, 8), False)
+    cond = gen._to_flow_scales(_cond(gen, 8), False)
     idx = cond.clone()
     idx[:, -1] = gen.model.convert_pdgids(cond[:, -1])
     outs = []

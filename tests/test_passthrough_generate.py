@@ -80,6 +80,9 @@ def test_passthrough_prob_is_the_head_probability(generator: GenerateOut) -> Non
     torch.manual_seed(7)
     _, mask, _ = generator(_gun_cond(22, batch=4000))
     assert abs((mask.sum(-1) == 0).float().mean().item() - p.mean().item()) < 0.03
+    gun = dict(pos=torch.tensor([[0.0, 0.0, -50.0]]), mom=torch.tensor([[0.0, 0.0, 1.0]]), energy=torch.tensor([150.0]),
+               density=torch.tensor([1.0]), size=torch.tensor([100.0]), pdgids=torch.tensor([22]))   # _gun_cond's
+    torch.testing.assert_close(generator.passthrough_prob_w_g4_args(4000, **gun), p)
 
 
 def test_passthrough_off_samples_the_interacting_branch(generator: GenerateOut) -> None:
@@ -122,3 +125,9 @@ def test_without_energy_balance_every_interacting_event_is_flowed(generator: Gen
     monkeypatch.setitem(generator.model.rc.odeint_conf, "energy_balance", False)
     generator(_gun_cond(22, batch=4), passthrough=False)
     assert rows == [4]
+
+
+def test_a_batch_without_events_gives_empty_tensors(generator: GenerateOut) -> None:
+    sols, mask, attn = generator(_gun_cond(22, batch=0))
+    L = generator.max_seq_l
+    assert sols.shape == (0, L, 8) and mask.shape == attn.shape == (0, L)

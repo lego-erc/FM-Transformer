@@ -355,9 +355,3 @@ def _largest_of_each(excess: Tensor, group: Tensor, n: int) -> list[float]:
     Shared by ``DataPrep.out_excess_max`` and ``DataPrep.edep_excess_max``.
     """
     return excess.new_zeros(n).scatter_reduce(0, group, excess, "amax").tolist()
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-DataPrep.ppa   = property(lambda self: self.cube_trace)
-DataPrep.sized = DataPrep.fit_size_to_layout

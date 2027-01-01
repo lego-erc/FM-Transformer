@@ -15,11 +15,10 @@ from legofmt.base.gen_base import GenerateBase
 from legofmt.cfm.edep_ae import EdepLayerAE
 from legofmt.data.struct import DataStruct, set_layout
 from legofmt.main.generate import GenerateOut, fit_counts
-from legofmt.main.modules import LEGOLtng
 from legofmt.multiplicity import model_base
 from legofmt.rng import EventRNG, categorical, species_rank_ids
 from test_edep_latents import _batch as _latent_batch, _model as _latent_model, _wake
-from test_helpers import _flow_config, _gun_cond, _pt_mult_config, _save_mult_ckpt
+from test_helpers import _gun_cond, _pt_mult_config, _save_flow_ckpt, _save_mult_ckpt
 
 
 @pytest.fixture(scope="module")
@@ -28,13 +27,10 @@ def generator(tmp_path_factory: pytest.TempPathFactory) -> GenerateOut:
     + ``sym_aug``)."""
     tmp = tmp_path_factory.mktemp("rng_ckpts")
     torch.manual_seed(0)
-    cfg = _flow_config()
-    cfg["model_conf"].update(canon_sym=True, sym_aug=True)
-    m = LEGOLtng({"state_dict": {}, "config": cfg})
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, tmp / "flow.pt")
+    flow = _save_flow_ckpt(tmp, canon_sym=True, sym_aug=True)
     torch.manual_seed(0)
     mult = _save_mult_ckpt(tmp, _pt_mult_config(passthrough_head=True, canon_sym=True, sym_aug=True))
-    return GenerateOut(str(tmp / "flow.pt"), str(mult), device="cpu")
+    return GenerateOut(str(flow), str(mult), device="cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -160,7 +156,7 @@ def test_keyed_generation_does_not_depend_on_batch_layout(generator: GenerateOut
 @torch.no_grad()
 def test_keyed_base_pairs_slots_by_species_and_rank(generator: GenerateOut) -> None:
     """An extra particle of one species leaves the x_0 of every other particle as it was, whichever slot it is in."""
-    cm = generator._model_cond(_gun_cond(2212, batch=1), False)
+    cm = generator._to_flow_scales(_gun_cond(2212, batch=1), False)
     pt = torch.zeros(1, dtype=torch.bool)
     draws = {}
     for name, counts in (("base", torch.tensor([[1, 2]])), ("extra", torch.tensor([[2, 2]]))):
@@ -178,7 +174,7 @@ def test_keyed_base_pairs_slots_by_species_and_rank(generator: GenerateOut) -> N
 def test_keyed_counts_couple_two_count_models(generator: GenerateOut) -> None:
     """With shared keys a slightly different multiplicity model samples mostly the same counts (Gumbel-max on shared
     draws)."""
-    mult_in, pidx = generator._mult_in(generator._model_cond(_mixed_cond(200), False))
+    mult_in, pidx = generator._to_mult_input(generator._to_flow_scales(_mixed_cond(200), False))
     other = copy.deepcopy(generator.gen_mult)
     other.proj_out_b.data += 0.2 * torch.randn(other.proj_out_b.shape, generator=torch.Generator().manual_seed(0))
     keys = torch.arange(len(pidx))
@@ -192,7 +188,7 @@ def test_keyed_counts_couple_two_count_models(generator: GenerateOut) -> None:
 def test_keyed_counts_do_not_depend_on_the_decode_chunks(generator: GenerateOut, monkeypatch) -> None:
     """The multiplicity model decodes at most ``COUNTS_PER_CHUNK`` events x slots at once: keyed, every event keeps its
     counts."""
-    mult_in, pidx = generator._mult_in(generator._model_cond(_mixed_cond(50), False))
+    mult_in, pidx = generator._to_mult_input(generator._to_flow_scales(_mixed_cond(50), False))
     keys = torch.arange(len(pidx))
     whole = generator.gen_mult(mult_in, pidx, rng=EventRNG(keys))
     monkeypatch.setattr(model_base, "COUNTS_PER_CHUNK", 7 * generator.gen_mult.rc.n_ptypes)   # 7 events at once
