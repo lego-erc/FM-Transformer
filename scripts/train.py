@@ -10,8 +10,11 @@ learned loss weights. With ``run.ema_decay`` that is the trained weights, and ``
 
 import argparse
 import os
+import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parent))   # for _config: python adds a script's folder itself, runpy does not
@@ -21,6 +24,30 @@ parser = argparse.ArgumentParser(description="Train from a YAML config (see conf
 parser.add_argument("config", type=Path, help="config name (configs/<name>.yaml) or path to a YAML file")
 CONFIG = parser.parse_args().config
 cfg = read_config(CONFIG)
+
+# Several GPUs on one machine without SLURM: one process per GPU, each seeing only its own as cuda:0. The compile cache
+# is kept per GPU index: with Lightning's launch every further GPU compiles all batch shapes again and the others wait.
+run, env = cfg["run"], os.environ
+gpus = run["devices"]
+one_gpu_each = isinstance(gpus, list) and len(gpus) > 1 and run["nodes"] == 1 and "SLURM_JOB_ID" not in env
+if one_gpu_each and "LOCAL_RANK" not in env:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))   # through the finally below
+    with socket.socket() as sock:   # a free port
+        sock.bind(("127.0.0.1", 0))
+        ddp = {"LOCAL_RANK": "0", "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(sock.getsockname()[1])}
+    visible = env["CUDA_VISIBLE_DEVICES"].split(",") if env.get("CUDA_VISIBLE_DEVICES") else range(max(gpus) + 1)
+    procs = []
+    try:
+        for rank, gpu in enumerate(gpus):
+            own = {"RANK": str(rank), "NODE_RANK": str(rank), "CUDA_VISIBLE_DEVICES": str(visible[gpu])}
+            procs.append(subprocess.Popen([sys.executable, *sys.argv], env={**env, **ddp, **own}))
+        while None in (codes := [p.poll() for p in procs]) and not any(codes):
+            time.sleep(1)
+    finally:   # after a crash or a stop the others would wait for ever
+        for p in procs:
+            p.terminate()
+    sys.exit(any([p.wait() for p in procs]))
+
 if cfg["logging"]["comet"]:
     import comet_ml  # noqa: F401  must precede torch/lightning for auto-logging
 
@@ -30,6 +57,7 @@ from lightning.pytorch.callbacks import LambdaCallback, ModelCheckpoint
 from torch.optim.swa_utils import get_ema_multi_avg_fn
 
 from legofmt.cfm.project_model import compiled, uncompiled
+from legofmt.config import scale_batch
 from legofmt.main.checkpoint import continue_from, flow_checkpoint, uncompiled_state
 from legofmt.main.modules import LEGOLtng
 from legofmt.multiplicity.training import build_mult_ltng
@@ -50,6 +78,8 @@ def main(run: dict, log_conf: dict, config: dict) -> None:
     trainer = make_trainer(run, logger, make_callbacks(run, trained), shards)
     if run.get("data_seed") is not None:
         torch.manual_seed(int(run["data_seed"]))
+    if run.get("resume_ckpt"):
+        check_split(run["resume_ckpt"], config["additional"])
     trainer.fit(model=model, ckpt_path=run.get("resume_ckpt"))
     if trainer.is_global_zero:   # one writer: concurrent torch.save to one path can corrupt it
         save(model, run, trained)
@@ -72,6 +102,18 @@ def make_model(run: dict, config: dict):
     if run.get("resume_ckpt") and hasattr(model, "base_head"):
         model.base_head.requires_grad_(False)
     return model
+
+
+def check_split(resume_ckpt: str, additional: dict) -> None:
+    """Checks that the run splits its batches as the run of ``resume_ckpt`` did.
+
+    Used for continuing a stopped run at the right place in its epoch (``main``).
+    """
+    old = torch.load(resume_ckpt, map_location="cpu", weights_only=False, mmap=True)
+    old = old.get("legofmt_config", {}).get("additional", {})
+    for k in ("batch_scale", "batch_split"):
+        if old.get(k) != additional.get(k):
+            raise ValueError(f"resume_ckpt was trained with {k} {old.get(k)}, this run has {additional.get(k)}")
 
 
 def compile_model(model, run: dict) -> None:
@@ -106,8 +148,8 @@ def make_trainer(run: dict, logger, callbacks: list, shards: int | None) -> ltng
         max_steps=run.get("max_steps") or -1,
         reload_dataloaders_every_n_epochs=1 if shards else 0,
         accelerator="gpu",
-        devices=run["devices"],
-        num_nodes=run["nodes"],
+        devices=[0] if one_gpu_each else run["devices"],
+        num_nodes=len(gpus) if one_gpu_each else run["nodes"],   # to Lightning, each process is a node with one GPU
         precision=run["precision"],
         strategy=run["strategy"],
         logger=logger,
@@ -191,7 +233,8 @@ def set_up_torch(run: dict) -> None:
     torch.set_float32_matmul_precision(run["matmul_precision"])
     if run["compile"]:
         from torch import _dynamo
-        _dynamo.config.recompile_limit = 128   # a graph per (length bucket, plain or flow-map step); beyond it: eager
+        _dynamo.config.optimize_ddp    = False   # else DDP cuts the compiled model into pieces, each compiled anew
+        _dynamo.config.recompile_limit = 128     # a graph per (length bucket, plain or flow-map step); beyond it: eager
 
 
 def complete(config: dict, run: dict) -> None:
@@ -241,4 +284,8 @@ def record(config: dict, run: dict, logger, comet: bool) -> None:
         logger.experiment.log_asset(str(config_path(CONFIG)), file_name=config_path(CONFIG).name)
 
 
+scale_batch(cfg)   # the one-GPU batch size, learning rates and steps -> those on all GPUs
+if "batch_scale" in cfg["config"]["additional"]:
+    print(f"batch_scale {cfg['config']['additional']['batch_scale']}: bs {cfg['config']['dl_conf']['bs']}, "
+          f"lr {cfg['config']['opt_conf']['lr']:.2e}, max_steps {run.get('max_steps')}, epochs {run['epochs']}")
 main(cfg["run"], cfg["logging"], cfg["config"])

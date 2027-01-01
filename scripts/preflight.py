@@ -37,6 +37,11 @@ def main(name: Path, build: bool) -> None:
     cfg = read(name)
     run, config = cfg["run"], cfg["config"]
     is_flow = run["train_model"] == "fm"
+    from legofmt.config import scale_batch
+    try:
+        scale_batch(cfg)   # as scripts/train.py
+    except ValueError as e:
+        bad(str(e))
     meta    = check_data(run, config, is_flow)
     if meta and is_flow:
         check_energies(config.get("model_conf", {}), meta)

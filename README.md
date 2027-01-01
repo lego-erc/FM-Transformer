@@ -179,6 +179,12 @@ The weight average has no bias correction: after `n` steps it still holds a shar
 it from about `4.6 / (1 - decay)` steps on, where that share is 1 %. `ckpt_to_pt.py --ema` takes the average from a
 Lightning checkpoint.
 
+A flow config is written for one GPU: with N `run.devices` the total batch is N times larger, and
+`legofmt.config.scale_batch` sets the learning rates and steps for it. `run.batch_scale: k` sets another total batch (8
+GPUs with k = 4), `false` keeps the config's values as they are, `bs` then per GPU. k = 4 with a cooldown over half the
+run kept W, and test MSE within 0.3 %, in 3.2 times fewer steps (128x6 and 280x10); other k are not thoroughly tested.
+Outside SLURM `scripts/train.py` starts one process per GPU itself.
+
 ---
 
 ## The data

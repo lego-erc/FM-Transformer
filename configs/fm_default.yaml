@@ -6,6 +6,9 @@ run:
   name: rp_fm_v3_ddtv_220726
   devices: [1, 2, 4, 6, 7]
   nodes: 1                   # number of nodes (SLURM --nodes / Trainer num_nodes); devices are per node
+  batch_scale: false         # false: the values below are used as they are, bs per GPU. Without this key they are for
+                             # one GPU, and the number of devices sets batch, lr and steps (config.scale_batch); a
+                             # number k: k times the one-GPU batch in total. k other than 4 is not thoroughly tested
   precision: bf16-mixed      # or 32; a model with a large attn_qk_norm_scale (a checkpoint from x-transformers
                              # < 2.25.5: 1000) runs its attention in fp32 all the same
   matmul_precision: medium

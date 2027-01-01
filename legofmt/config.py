@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -534,6 +535,49 @@ def resolve_len_buckets(spec, max_seq_l: int) -> tuple[int, ...] | None:
         spec      = [length * 2 ** octave for octave in range(n_octaves) for length in (8, 10, 12, 14)]
     shorter = {int(length) for length in spec if int(length) < max_seq_l}
     return (*sorted(shorter), max_seq_l)
+
+
+def scale_batch(cfg: dict) -> None:
+    """Turns a flow config written for one GPU into the run on all of ``run.devices``, in place.
+
+    ``run.batch_scale`` is the total batch in one-GPU batches: k, by default the number of GPUs; false changes nothing.
+        bs, len_max_tokens                       * k / GPUs
+        lr, adamw_lr                             * sqrt(k)
+        max_steps, ckpt_every_n_steps, schedule  / f,   f = 12 k / (k + 11)
+        ema_decay                                ** f
+        epochs                                   * k / f, rounded up
+    Every step key is in one-GPU steps, but a checkpoint's name has the real step: a cooldown branch from ``step=b``
+    sets ``cooldown_start: b * f``.
+    Tested at k = 4 (f = 3.2) with a cooldown over half the run; other k are not thoroughly tested, and 8 lost quality.
+    """
+    run, config = cfg["run"], cfg["config"]
+    additional  = config.setdefault("additional", {})
+    gpus = (len(run["devices"]) if isinstance(run["devices"], list) else run["devices"]) * run.get("nodes", 1)
+    k    = run.get("batch_scale")
+    k    = gpus if k is None else k
+    if run["train_model"] != "fm" or k is False or k == gpus == 1:
+        return
+    dl, opt = config["dl_conf"], config["opt_conf"]
+    sched   = opt.get("scheduler") or {}
+    if sched.get("cooldown_start") and not run.get("max_steps"):
+        raise ValueError("a schedule with cooldown_start on several GPUs needs run.max_steps")   # epochs are rounded
+    f = 12 * k / (k + 11)
+    additional.update(batch_scale=k, batch_split=[gpus, run.get("accumulate_grad_batches", 1)])
+    dl["bs"] = max(1, int(dl["bs"] * k / gpus))
+    if dl.get("len_max_tokens"):
+        dl["len_max_tokens"] = int(dl["len_max_tokens"] * k / gpus)
+    for key in ("lr", "adamw_lr"):
+        opt[key] *= k ** 0.5
+    if sched.get("cls") in ("warmup_constant", "warmup_linear"):
+        sched.setdefault("warmup_steps", 2000)   # their default, scaled with the rest
+    for d, keys in ((run, ("max_steps", "ckpt_every_n_steps")),
+                    (sched, ("warmup_steps", "cooldown_start", "cooldown_steps"))):
+        for key in keys:
+            if d.get(key):
+                d[key] = max(1, round(d[key] / f))
+    if run.get("ema_decay"):
+        run["ema_decay"] **= f
+    run["epochs"] = math.ceil(run["epochs"] * (k + 11) / 12)
 
 
 def amp_dtype(precision) -> torch.dtype | None:

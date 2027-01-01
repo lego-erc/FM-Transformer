@@ -24,7 +24,9 @@ from legofmt.cfm.flow import Flow
 from legofmt.cfm.loss import cell_names
 from legofmt.cfm.path_sampler import ProductPathSampler
 from legofmt.compat import split_no_decay_group
-from legofmt.data.load.loader import AUTO_MIN_BATCHES, LengthBucketBatchSampler, ShuffledBatchSampler, split_val
+from legofmt.data.load.loader import (
+    AUTO_MIN_BATCHES, LengthBucketBatchSampler, ShuffledBatchSampler, epoch_seed, split_val,
+)
 from legofmt.data.load.packed import PackedData, load_dataset, without
 from legofmt.data.write.norm import DataPrep
 from legofmt.legacy.train_step import init_reflow, refresh_teacher
@@ -127,6 +129,8 @@ class LEGOLtng(TrainStep, Trainable, Flow, ltng.LightningModule):
         Used for training the flow as configured, even if it has generated events before (Lightning).
         """
         if self.rc.ot_coupling: require_lap()
+        if self.global_rank:   # DDP seeds every rank alike: without this all GPUs sample the same t and base noise
+            torch.manual_seed(epoch_seed(torch.initial_seed(), self.global_rank))
         if self.reflow_teacher is not None: self.reflow_teacher.to(self.device)   # legacy: reflow
         self.model.train()
         super().on_fit_start()
