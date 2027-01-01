@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from legofmt.data.struct import _F, DataStruct
+from legofmt.legacy.mult_model import inverse_pid, inverse_tensors
 
 
 def balance_passthrough(gen, pt_mask: torch.Tensor, attn_mask: torch.Tensor, e_in: torch.Tensor,
@@ -125,10 +126,8 @@ def generate_in(gen, batch):
     m = torch.zeros_like(ds.m.full)
     m[:, gen.n_prefix] = 1  # only the incoming token is generated
     ds = DataStruct(f, m, ds.am.full)
-    conds = torch.column_stack([ds.f.cond(n) for n in gen.cond_names]).unsqueeze(1)
-    out_tok = torch.cat((conds.expand(-1, ds.f.out_cc.shape[1], -1), ds.f.out_cc), dim=-1)
-    out_pid = torch.searchsorted(gen.ptypes, ds.f.out_p[..., -1].long()).clamp(max=len(gen.ptypes) - 1)
-    pid_in_idx = gen.gen_mult((out_tok, out_pid, ds.am.out_p.bool(), ds.f.edep))
+    conds = torch.column_stack([ds.f.cond(n) for n in gen.cond_names])
+    pid_in_idx = inverse_pid(gen.gen_mult, *inverse_tensors(ds, conds, gen.ptypes))
     # The flow reads species indices (pdgid_is_idx): replace the raw pdgids, which the multiplicity model read above.
     f[..., -1] = gen.model.convert_pdgids(f[..., -1]).to(f.dtype)
     f[:, gen.n_prefix, -1] = gen.model.convert_pdgids(gen.pdgid_in[pid_in_idx].to(f.dtype))

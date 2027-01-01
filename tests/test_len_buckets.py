@@ -18,7 +18,7 @@ from legofmt.data.load.loader import LengthBucketBatchSampler, merge_sparse
 from legofmt.data.struct import DataStruct
 from legofmt.main.modules import LEGOLtng
 from legofmt.config import resolve_legoltng_config, resolve_len_buckets
-from legofmt.multiplicity.model import MultModel
+from legofmt.multiplicity.training import MultModelLtng
 
 from test_geom_encoder import _model as _geom_model
 from test_helpers import _fake_batch, _mult_config, _tiny_config
@@ -605,7 +605,7 @@ def test_schedule_spans_the_real_step_count_in_every_mode(dl) -> None:
 def test_mult_schedule_spans_the_real_step_count() -> None:
     cfg = _mult_config()
     cfg["opt_conf"] = _muon_cosine()
-    model = MultModel({"state_dict": {}, "config": cfg})
+    model = MultModelLtng({"state_dict": {}, "config": cfg})
     model._trainer = SimpleNamespace(estimated_stepping_batches=37)
     assert model.configure_optimizers()["lr_scheduler"]["scheduler"]._schedulers[1].T_max == 34
 

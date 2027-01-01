@@ -46,7 +46,7 @@ from legofmt.geometry.geom_trafos import permute_axes
 from legofmt.geometry.raytracing_proj import CubeTrace
 from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
 from legofmt.main.modules import LEGOLtng
-from legofmt.multiplicity.count_flow import mult_model
+from legofmt.multiplicity.count_flow import build_mult_model
 from legofmt.rng import REFILL, rng_on, rng_sub, uniform_like
 
 # an absorbed e+ annihilates at rest, and its two photons' 2 m_e [MeV] are deposited too
@@ -200,7 +200,7 @@ class GenerateOut(torch.nn.Module):
 
         # the multiplicity model; its conditioning scalars are the first of the flow's, its energy scalar is rescaled
         mult_conf     = torch.load(mult_conf_path, map_location=device, weights_only=False)
-        self.gen_mult = mult_model(mult_conf).to(device).eval()   # in training mode its dropout enters the samples
+        self.gen_mult = build_mult_model(mult_conf).to(device).eval()
         mm = mult_conf["config"]["mm_conf"]
         self._compile_mult(mm)
         self.pdgid_in     = mm["ptypes_in"].to(device)
@@ -353,7 +353,7 @@ class GenerateOut(torch.nn.Module):
             pt_mask = self.gen_mult.sample_passthrough(mult_in, pdgid_in_idx, rng=rng)
         else:   # the interacting branch: nothing passes through
             pt_mask = torch.zeros(len(cond), dtype=torch.bool, device=cond.device)
-        counts = self.gen_mult((mult_in, None, pdgid_in_idx), pt_mask=pt_mask, rng=rng)
+        counts = self.gen_mult(mult_in, pdgid_in_idx, pt_mask=pt_mask, rng=rng)
         return pt_mask, counts
 
     def passthrough_prob(self, cond: torch.Tensor, prepped: bool = False) -> torch.Tensor:

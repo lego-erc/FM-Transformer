@@ -24,7 +24,6 @@ import json
 from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Any
-from typing import Any as MultDataset   # temporary: until data/load/counts.py is there
 
 import torch
 
@@ -33,6 +32,7 @@ from legofmt.compat import (
     migrate_legacy_mult_heads, migrate_loss_weight_keys, migrate_psd_keys, qk_norm_scale_compat, rename_ntokens,
 )
 from legofmt.config_checks import check_fits_dataset, check_flow, check_mult, require
+from legofmt.data.load.counts import MultDataset
 from legofmt.data.struct import cond_scalars, layout_of, n_cond, n_prefix, set_layout
 from legofmt.geometry.product_manifold import ProductManifold, build_manifold
 from legofmt.legacy.dataset import edep_excess_from_data
@@ -253,7 +253,7 @@ class ResolvedMultConfig:
     inv_n_layers: int
     inv_n_heads: int
 
-    # temporary: multiplicity/ and scripts/preflight.py still use the old names
+    # temporary: scripts/preflight.py still uses the old names
     max_seq_len   = property(lambda self: self.n_ptypes)
     max_particles = property(lambda self: self.n_counts)
 
@@ -455,9 +455,8 @@ def _fill_count_limits(config: dict) -> MultDataset | None:
     mm_conf = config["mm_conf"]
     if "max_count" in mm_conf and "count_max" in mm_conf:
         return None
-    from legofmt.multiplicity.model import MultLoader   # temporary: until MultDataset is there
-    data   = MultLoader(config)   # it reads the tokens by the layout set above
-    counts = data.counts          # (N, n_ptypes)
+    data   = MultDataset(config)   # it reads the tokens by the layout set above
+    counts = data.events.counts    # (N, n_ptypes)
     _fill(mm_conf, {
         "max_count": int(counts.max()) + 1,
         "count_max": counts.amax(0).tolist(),

@@ -9,8 +9,11 @@ from __future__ import annotations
 import pytest
 import torch
 
-from test_helpers import _pt_mult_model as _model
+from legofmt.data.load.counts import MultBatch
+from legofmt.legacy.mult_model import ResidualHead
 from legofmt.multiplicity.model import MultModel
+from legofmt.rng import EventRNG
+from test_helpers import _pt_mult_model as _model
 
 
 def _inputs(model: MultModel, pdgid_in_idx: int, n: int = 64):
@@ -26,12 +29,12 @@ def test_head_is_absent_by_default() -> None:
 def test_default_allowed_species_are_the_neutrals() -> None:
     m = _model(passthrough_head=True)
     # ptypes_in = [22, 211, 2112, 2212]; only the photon and the neutron
-    assert m._pt_pdgid_allowed.tolist() == [True, False, True, False]
+    assert m._pt_covered.tolist() == [True, False, True, False]
 
 
 def test_allowed_species_can_be_overridden() -> None:
     m = _model(passthrough_head=True, passthrough_pdgids=[2112])
-    assert m._pt_pdgid_allowed.tolist() == [False, False, True, False]
+    assert m._pt_covered.tolist() == [False, False, True, False]
 
 
 def test_a_covered_species_must_be_an_outgoing_one() -> None:
@@ -61,7 +64,7 @@ def test_a_fired_event_emits_exactly_the_incoming_particle() -> None:
         m.pt_head[-1].bias.fill_(50.0)
     in_tok, idx = _inputs(m, 2)  # neutron in, ptypes index 2
     pt_mask = m.sample_passthrough(in_tok, idx)
-    counts = m((in_tok, None, idx), pt_mask=pt_mask)
+    counts = m(in_tok, idx, pt_mask=pt_mask)
     assert counts[:, 2].eq(1).all()
     assert counts[:, [0, 1]].eq(0).all()
 
@@ -71,9 +74,9 @@ def test_skipping_nothing_reproduces_the_plain_decode() -> None:
     m = _model(passthrough_head=True)
     in_tok, idx = _inputs(m, 2)
     torch.manual_seed(5)
-    a = m((in_tok, None, idx))
+    a = m(in_tok, idx)
     torch.manual_seed(5)
-    b = m((in_tok, None, idx), pt_mask=torch.zeros(len(in_tok), dtype=torch.bool))
+    b = m(in_tok, idx, pt_mask=torch.zeros(len(in_tok), dtype=torch.bool))
     assert torch.equal(a, b)
 
 
@@ -81,10 +84,10 @@ def test_partial_skip_leaves_the_decoded_rows_untouched() -> None:
     m = _model(passthrough_head=True)
     in_tok, idx = _inputs(m, 2, n=8)
     pt_mask = torch.tensor([True, False] * 4)
-    counts = m((in_tok, None, idx), pt_mask=pt_mask)
+    counts = m(in_tok, idx, pt_mask=pt_mask, rng=EventRNG(torch.arange(8)))
     assert counts[pt_mask][:, 2].eq(1).all()
     assert counts[pt_mask][:, [0, 1]].eq(0).all()
-    assert counts[~pt_mask].shape == (4, 3)
+    assert torch.equal(counts[~pt_mask], m(in_tok, idx, rng=EventRNG(torch.arange(8)))[~pt_mask])
 
 
 def test_training_step_consumes_the_passthrough_label() -> None:
@@ -92,21 +95,21 @@ def test_training_step_consumes_the_passthrough_label() -> None:
     m.trainer = None
     n = 8
     in_tok = torch.randn(n, m.rc.in_dim)
-    counts = torch.randint(0, m.rc.max_particles, (n, m.rc.max_seq_len))
+    counts = torch.randint(0, m.rc.n_counts, (n, m.rc.n_ptypes))
     idx = torch.zeros(n, dtype=torch.long)
-    lo = m.training_step((in_tok, counts, idx, torch.zeros(n)), 0)
-    hi = m.training_step((in_tok, counts, idx, torch.ones(n)), 0)
+    lo = m.training_step(MultBatch(in_tok, counts, idx, torch.zeros(n, dtype=torch.bool)), 0)
+    hi = m.training_step(MultBatch(in_tok, counts, idx, torch.ones(n, dtype=torch.bool)), 0)
     assert torch.isfinite(lo) and torch.isfinite(hi)
     assert not torch.allclose(lo, hi)
 
 
-def test_training_step_without_the_head_ignores_a_fourth_element() -> None:
+def test_training_step_without_the_head_needs_no_label() -> None:
     m = _model()
     m.trainer = None
     n = 8
-    batch = (torch.randn(n, m.rc.in_dim),
-             torch.randint(0, m.rc.max_particles, (n, m.rc.max_seq_len)),
-             torch.zeros(n, dtype=torch.long))
+    batch = MultBatch(torch.randn(n, m.rc.in_dim),
+                      torch.randint(0, m.rc.n_counts, (n, m.rc.n_ptypes)),
+                      torch.zeros(n, dtype=torch.long))
     assert torch.isfinite(m.training_step(batch, 0))
 
 
@@ -131,14 +134,14 @@ def test_passthrough_dim_is_configurable() -> None:
 def _count_batch(m, n=64, seed=3):
     torch.manual_seed(seed)
     return (torch.randn(n, m.rc.in_dim),
-            torch.randint(0, m.rc.max_particles, (n, m.rc.max_seq_len)),
+            torch.randint(0, m.rc.n_counts, (n, m.rc.n_ptypes)),
             torch.zeros(n, dtype=torch.long))
 
 
 def _trunk(m, in_tok, counts, idx):
     """Returns ``(in_embd, out)``, the incoming embedding and the trunk's outputs of training's teacher-forced pass."""
     in_embd = m.proj_in(in_tok) + m.embd_pp_(idx)
-    seq = torch.cat((in_embd.unsqueeze(1), m.embd_in_(counts[:, : m.rc.max_seq_len - 1] + m._in_offsets)), dim=1)
+    seq = torch.cat((in_embd.unsqueeze(1), m.embd_in_(counts[:, : m.rc.n_ptypes - 1] + m._in_offsets)), dim=1)
     return in_embd, m.model(seq, mask=None, condition=in_embd)
 
 
@@ -149,15 +152,14 @@ def test_count_loss_ignores_passthrough_rows() -> None:
     m = _model(passthrough_head=True)
     m.trainer = None
     in_tok, counts, idx = _count_batch(m)
-    label = torch.zeros(len(in_tok))
-    label[::2] = 1.0
-    a = m.training_step((in_tok, counts, idx, label), 0)
+    label = torch.arange(len(in_tok)) % 2 == 0
+    a = m.training_step(MultBatch(in_tok, counts, idx, label), 0)
     masked = counts.clone()
-    masked[::2] = (counts[::2] + 1) % m.rc.max_particles
-    assert torch.allclose(a, m.training_step((in_tok, masked, idx, label), 0))
+    masked[::2] = (counts[::2] + 1) % m.rc.n_counts
+    assert torch.allclose(a, m.training_step(MultBatch(in_tok, masked, idx, label), 0))
     kept = counts.clone()
-    kept[1::2] = (counts[1::2] + 1) % m.rc.max_particles
-    assert not torch.allclose(a, m.training_step((in_tok, kept, idx, label), 0))
+    kept[1::2] = (counts[1::2] + 1) % m.rc.n_counts
+    assert not torch.allclose(a, m.training_step(MultBatch(in_tok, kept, idx, label), 0))
 
 
 def test_a_passthrough_row_the_token_cannot_own_still_trains_the_decoder() -> None:
@@ -165,10 +167,10 @@ def test_a_passthrough_row_the_token_cannot_own_still_trains_the_decoder() -> No
     m.trainer = None
     in_tok, counts, _ = _count_batch(m)
     idx = torch.full((len(in_tok),), 1, dtype=torch.long)  # 211, charged
-    label = torch.ones(len(in_tok))
-    a = m.training_step((in_tok, counts, idx, label), 0)
-    other = (counts + 1) % m.rc.max_particles
-    assert not torch.allclose(a, m.training_step((in_tok, other, idx, label), 0))
+    label = torch.ones(len(in_tok), dtype=torch.bool)
+    a = m.training_step(MultBatch(in_tok, counts, idx, label), 0)
+    other = (counts + 1) % m.rc.n_counts
+    assert not torch.allclose(a, m.training_step(MultBatch(in_tok, other, idx, label), 0))
 
 
 def test_an_unmasked_batch_is_the_plain_cross_entropy() -> None:
@@ -176,8 +178,8 @@ def test_an_unmasked_batch_is_the_plain_cross_entropy() -> None:
     m.trainer = None
     in_tok, counts, idx = _count_batch(m)
     logits = torch.einsum("bsh,shp->bsp", _trunk(m, in_tok, counts, idx)[1], m.proj_out_w) + m.proj_out_b
-    expect = torch.nn.functional.cross_entropy(logits.reshape(-1, m.rc.max_particles), counts.reshape(-1))
-    assert torch.allclose(m.training_step((in_tok, counts, idx), 0), expect, atol=1e-6)
+    expect = torch.nn.functional.cross_entropy(logits.reshape(-1, m.rc.n_counts), counts.reshape(-1))
+    assert torch.allclose(m.training_step(MultBatch(in_tok, counts, idx), 0), expect, atol=1e-6)
 
 
 def test_validation_rolls_out_with_the_token() -> None:
@@ -188,13 +190,12 @@ def test_validation_rolls_out_with_the_token() -> None:
     idx = torch.full((16,), 2, dtype=torch.long)  # neutron in, ptypes index 2
     m.on_validation_epoch_start()
     m.validation_step((in_tok, counts, idx), 0)
-    assert m._val_acc[0].tolist() == [0.0, 0.0, 16.0]
+    assert m._val_sums[0].tolist() == [0.0, 0.0, 16.0]
 
 
 def test_deep_head_is_residual_and_configurable() -> None:
-    from legofmt.legacy.mult_model import ResidualHead as _ResidualHead
     m = _model(passthrough_head=True, passthrough_depth=2, passthrough_dim=32)
-    assert isinstance(m.pt_head, _ResidualHead)
+    assert isinstance(m.pt_head, ResidualHead)
     assert len(m.pt_head.blocks) == 2
     assert m.pt_head.blocks[0][1].out_features == 32
     in_tok, idx = _inputs(m, 2)
@@ -224,7 +225,7 @@ def test_trunk_head_trains_the_trunk_and_in_embd_head_does_not() -> None:
         m.trainer = None
         in_tok, counts, _ = _count_batch(m, n=16)
         idx = torch.full((16,), 2, dtype=torch.long)  # neutron: the head covers it
-        m.training_step((in_tok, counts, idx, torch.ones(16)), 0).backward()
+        m.training_step(MultBatch(in_tok, counts, idx, torch.ones(16, dtype=torch.bool)), 0).backward()
         return max(float(p.grad.abs().max()) for p in m.model.parameters()
                    if p.grad is not None)
     assert trunk_grad(passthrough_on="trunk") > 0.0

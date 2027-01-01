@@ -259,7 +259,7 @@ def build_optimizer(params, opt_conf, no_decay=()):
     opt_args  = {**opt_conf}
     scheduler = opt_args.pop("scheduler", None)
     name      = opt_args.pop("opt")
-    no_decay  = opt_args.pop("no_decay", no_decay)   # temporary: LEGOLtng and MultModel still put it in there
+    no_decay  = opt_args.pop("no_decay", no_decay)   # temporary: LEGOLtng still puts it in there
     if name == "muon":
         opt_args["no_decay"] = no_decay
     opt = OPTIMIZERS[name](params, **opt_args)

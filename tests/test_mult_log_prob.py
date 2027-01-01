@@ -10,12 +10,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from legofmt.data.load.counts import MultBatch
 from test_helpers import _pt_mult_model as _model
 
 
 def _batch(m, B: int = 8, seed: int = 5):
     g = torch.Generator().manual_seed(seed)
-    S, P = m.rc.max_seq_len, m.rc.max_particles
+    S, P = m.rc.n_ptypes, m.rc.n_counts
     return (torch.randn(B, m.rc.in_dim, generator=g), torch.randint(0, P, (B, S), generator=g),
             torch.randint(0, len(m.rc.ptypes_in), (B,), generator=g))
 
@@ -23,8 +24,8 @@ def _batch(m, B: int = 8, seed: int = 5):
 def test_log_prob_equals_minus_summed_ce() -> None:
     m = _model()
     in_tok, counts, idx = _batch(m)
-    logits, _, _ = m._teacher_logits(in_tok, counts, idx)
-    ce = F.cross_entropy(logits.reshape(-1, m.rc.max_particles), counts.reshape(-1), reduction="none")
+    logits, _ = m._teacher_logits(in_tok, counts, idx)
+    ce = F.cross_entropy(logits.reshape(-1, m.rc.n_counts), counts.reshape(-1), reduction="none")
     torch.testing.assert_close(m.log_prob(in_tok, counts, idx), -ce.view(counts.shape).sum(-1))
 
 
@@ -35,7 +36,7 @@ def test_log_prob_matches_sampling_frequencies() -> None:
     idx = torch.zeros(n, dtype=torch.long)
     torch.manual_seed(11)
     with torch.no_grad():
-        counts = m((in_tok, None, idx))
+        counts = m(in_tok, idx)
     vals, freq = counts.unique(dim=0, return_counts=True)
     top = vals[freq.argmax()]
     p_hat = freq.max().item() / n
@@ -59,10 +60,10 @@ def test_log_prob_passthrough_term() -> None:
     idx = torch.tensor([2, 2, 0, 3, 2, 0, 3, 2])           # 2112 (neutral, covered), 22 (covered), 2212 (charged)
     pt = torch.tensor([True, False, True, False, False, False, False, True])
     lp = m.log_prob(in_tok, counts, idx, pt)
-    logits, _, _ = m._teacher_logits(in_tok, counts, idx)
+    logits, _ = m._teacher_logits(in_tok, counts, idx)
     count_term = logits.log_softmax(-1).gather(-1, counts.unsqueeze(-1)).squeeze(-1).sum(-1)
     p = m.passthrough_prob(in_tok, idx)
-    covered = m._pt_pdgid_allowed[idx].bool()
+    covered = m._pt_covered[idx]
     torch.testing.assert_close(lp[pt], torch.log(p[pt]))
     keep = ~pt & covered
     torch.testing.assert_close(lp[keep], count_term[keep] + torch.log1p(-p[keep]))
@@ -83,5 +84,5 @@ def test_training_loss_unchanged() -> None:
         m = _model(passthrough_head=True) if pt else _model()
         m.train()
         in_tok, counts, idx = _batch(m)
-        batch = (in_tok, counts, idx) + ((torch.tensor([1, 0] * 4, dtype=torch.bool),) if pt else ())
+        batch = MultBatch(in_tok, counts, idx, torch.tensor([1, 0] * 4, dtype=torch.bool) if pt else None)
         assert abs(float(m.training_step(batch, 0)) - expected) < 1e-6

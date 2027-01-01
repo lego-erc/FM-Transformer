@@ -136,7 +136,7 @@ class CubeSymmetry(nn.Module):
         negative = pos.gather(-1, axis) < 0
         return (2 * axis + negative).squeeze(-1)
 
-    # temporary: main/modules.py and multiplicity/model.py still hand over ``map_index`` and ``g``, not ``Q``
+    # temporary: main/modules.py still hands over ``map_index`` and ``g``, not ``Q``
 
     def pick_map(self, pos):
         return self.map_index(pos)
@@ -182,5 +182,5 @@ def canon_symmetry(cuboid: bool | None = None) -> CubeSymmetry:
 
     Used for bringing events into one orientation, whether in a cube or in a cuboid (``Frame``, ``MultModelBase``).
     """
-    if cuboid is None: cuboid = cond_dim("Size") == 3   # temporary: main/modules.py and multiplicity/model.py
+    if cuboid is None: cuboid = cond_dim("Size") == 3   # temporary: main/modules.py
     return CuboidSymmetry() if cuboid else CubeSymmetry()

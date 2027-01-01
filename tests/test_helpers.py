@@ -14,6 +14,8 @@ from legofmt.data.write.norm import DataPrep
 from legofmt.data.write.pack import pack
 from legofmt.legacy.norm import norm_out_energy_log
 from legofmt.legacy.reflow import LEGOLtngDirect
+from legofmt.multiplicity.count_flow import build_mult_model
+from legofmt.multiplicity.training import MultModelLtng
 
 MANIFOLD = [{"name": "euclidean", "dim": 1},
             {"name": "sphere", "dim": 3}, {"name": "sphere", "dim": 3}]
@@ -193,20 +195,18 @@ def _pt_mult_config(**mm) -> dict:
 
 
 def _pt_mult_model(**mm):
-    """Returns a seeded ``MultModel`` over ``ptypes`` [22, 211, 2112] and ``ptypes_in`` [22, 211, 2112, 2212]."""
-    from legofmt.multiplicity.model import MultModel
-
+    """Returns a seeded ``MultModelLtng`` over ``ptypes`` [22, 211, 2112] and ``ptypes_in`` [22, 211, 2112, 2212]."""
     torch.manual_seed(0)
-    return MultModel({"state_dict": {}, "config": _pt_mult_config(
+    return MultModelLtng({"state_dict": {}, "config": _pt_mult_config(
         ptypes=torch.tensor([22, 211, 2112], dtype=torch.int64),
         ptypes_in=torch.tensor([22, 211, 2112, 2212], dtype=torch.int64), **mm)})
 
 
 def _save_mult_ckpt(tmp_path: Path, cfg: dict | None = None) -> Path:
-    from legofmt.multiplicity.model import MultModel
-
+    """Writes the checkpoint of an untrained multiplicity model with the config ``cfg`` (None: ``_mult_config``) and
+    returns its path."""
     cfg = cfg or _mult_config()
-    m = MultModel({"state_dict": {}, "config": cfg})
+    m = build_mult_model({"state_dict": {}, "config": cfg})
     path = tmp_path / "mult.pt"
     torch.save({"state_dict": m.state_dict(), "config": cfg}, path)
     return path

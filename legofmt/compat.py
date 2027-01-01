@@ -365,23 +365,3 @@ def _rename(conf: dict, names: dict[str, str]) -> None:
     for old, new in names.items():
         if old in conf:
             conf.setdefault(new, conf.pop(old))
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-def needs_fp32_attention(model_args: dict) -> bool:
-    """Returns whether a model needs fp32 attention: ``attn_qk_norm`` with a scale above ``FP32_ATTN_QK_SCALE``."""
-    return bool(model_args.get("attn_qk_norm")) and model_args.get("attn_qk_norm_scale", 10) > FP32_ATTN_QK_SCALE
-
-
-def fp32_attention(module: nn.Module) -> None:
-    """Makes every ``Attend`` of ``module`` run in fp32 even under autocast (see ``needs_fp32_attention``)."""
-    def _wrap(fwd):
-        def forward(q, k, v, *args, **kwargs):
-            with torch.autocast(q.device.type, enabled=False):
-                return fwd(q.float(), k.float(), v.float(), *args, **kwargs)
-        return forward
-
-    for m in module.modules():
-        if isinstance(m, Attend):
-            m.forward = _wrap(m.forward)

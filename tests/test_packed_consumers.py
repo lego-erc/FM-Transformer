@@ -10,12 +10,12 @@ import pytest
 import torch
 from torch.utils.data import random_split
 
-from test_helpers import PACKED_COND, packed_prep, write_two_dirs
-from legofmt.data.load.packed import load_dataset
-from legofmt.data.load.loader import event_lengths as _event_lengths
+from legofmt.data.load.counts import MultDataset
 from legofmt.data.load.loader import split_val
-from legofmt.data.load.packed import without
-from legofmt.multiplicity.model import MultLoader
+from legofmt.data.load.packed import load_dataset, without
+from legofmt.main.modules import LEGOLtng
+from legofmt.multiplicity.training import MultModelLtng
+from test_helpers import PACKED_COND, _tiny_config, packed_prep, write_two_dirs
 
 
 @contextmanager
@@ -30,12 +30,12 @@ def test_event_lengths_and_interacting_match(tmp_path) -> None:
     a, b = (load_dataset(str(d), prep=packed_prep()) for d in (pad, pk))
     split = lambda ds: split_val(ds, {"val_frac": 0.34})[0]
     with _no_materialising():
-        lb, ib = _event_lengths(split(b)), without(b, passthrough=True)
-        lib = _event_lengths(ib)
-    assert torch.equal(_event_lengths(split(a)), lb)
+        lb, ib = split(b).lengths, without(b, passthrough=True)
+        lib = ib.lengths
+    assert torch.equal(split(a).lengths, lb)
     ia = without(a, passthrough=True)
     assert torch.equal(ia.idx, ib.idx)
-    assert torch.equal(_event_lengths(ia), lib)
+    assert torch.equal(ia.lengths, lib)
 
 
 def _mult_cfg(d, train_inverse: bool) -> dict:
@@ -46,20 +46,19 @@ def _mult_cfg(d, train_inverse: bool) -> dict:
 
 
 @pytest.mark.parametrize("train_inverse", [False, True])
-def test_multloader_matches(tmp_path, train_inverse) -> None:
+def test_the_multiplicity_dataset_matches(tmp_path, train_inverse) -> None:
     pad, pk, _ = write_two_dirs(tmp_path)
-    a = MultLoader(_mult_cfg(pad, train_inverse))
+    a = MultDataset(_mult_cfg(pad, train_inverse))
     if train_inverse:
-        b = MultLoader(_mult_cfg(pk, train_inverse))
+        b = MultDataset(_mult_cfg(pk, train_inverse))
     else:
         with _no_materialising():
-            b = MultLoader(_mult_cfg(pk, train_inverse))
-    names = ["in_tok", "counts", "pdgid_in_idx", "pt_target"]
+            b = MultDataset(_mult_cfg(pk, train_inverse))
+    for name in ("in_tok", "counts", "pdgid_in_idx", "passed"):
+        assert torch.equal(getattr(a.events, name), getattr(b.events, name)), name
     if train_inverse:
-        names += ["out_tok", "out_pid_idx", "out_mask", "edep"]
-    for n in names:
-        assert torch.equal(getattr(a, n), getattr(b, n)), n
-    assert b.counts.dtype == torch.int16 and b[[0, 1]][1].dtype == torch.int64   # stored small, batched as targets
+        assert all(torch.equal(x, y) for x, y in zip(a.events.inverse, b.events.inverse, strict=True))
+    assert b.events.counts.dtype == torch.int16 and b[[0, 1]].counts.dtype == torch.int64   # batched as targets
 
 
 def test_split_val_holds_index_tensors_of_random_splits_events() -> None:
@@ -76,27 +75,24 @@ def test_split_val_holds_index_tensors_of_random_splits_events() -> None:
 def test_fresh_count_model_reads_the_dataset_once(tmp_path, monkeypatch) -> None:
     """Resolving a fresh config reads the dataset for its largest counts, which size the count heads and each species'
     range; ``setup`` must reuse that dataset, not read the file again."""
-    from legofmt.multiplicity import model as mm
     _, pk, _ = write_two_dirs(tmp_path)
-    built, init = [], mm.MultLoader.__init__
-    monkeypatch.setattr(mm.MultLoader, "__init__", lambda self, c: (built.append(1), init(self, c))[1])
-    model = mm.MultModel({"mm_conf": {"h_dim": 16, "n_layers": 1, "n_heads": 2},
-                          "dl_conf": {"lds_args": {"data": str(pk)}, "bs": 2, "num_workers": 0}})
+    built, init = [], MultDataset.__init__
+    monkeypatch.setattr(MultDataset, "__init__", lambda self, c: (built.append(1), init(self, c))[1])
+    model = MultModelLtng({"mm_conf": {"h_dim": 16, "n_layers": 1, "n_heads": 2},
+                      "dl_conf": {"lds_args": {"data": str(pk)}, "bs": 2, "num_workers": 0}})
     model.setup("fit")
     assert len(built) == 1 and len(model._train_ds) + len(model._val_ds) == 6
-    assert model.rc.max_particles == int(model._train_ds.ds.counts.max()) + 1
-    assert model.rc.count_max == model._train_ds.ds.counts.amax(0).tolist() and model.rc.sample_tail == 1e-3
+    counts = model._train_ds.ds.events.counts
+    assert model.rc.n_counts == int(counts.max()) + 1
+    assert model.rc.count_max == counts.amax(0).tolist() and model.rc.sample_tail == 1e-3
 
 
 def test_training_step_identical(tmp_path) -> None:
-    from test_helpers import _tiny_config
-    from legofmt.main.modules import LEGOLtng
     pad, pk, _ = write_two_dirs(tmp_path)
     losses = []
     for d in (pad, pk):
-        cfg = _tiny_config()
+        cfg = _tiny_config({"max_seq_l": 10, "ntypes": len(PACKED_COND) + 3}, cond_scalars=PACKED_COND)
         cfg["config"]["dl_conf"]["lds_args"]["data"] = str(d)
-        cfg["config"]["model_conf"]["model_args"]["max_seq_l"] = 10   # prepped_padded's L with 4 conditioning scalars
         torch.manual_seed(0)
         model = LEGOLtng(cfg)
         with _no_materialising():

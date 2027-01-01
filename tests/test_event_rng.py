@@ -16,6 +16,7 @@ from legofmt.cfm.edep_ae import EdepLayerAE
 from legofmt.data.struct import DataStruct, set_layout
 from legofmt.main.generate import GenerateOut, fit_counts
 from legofmt.main.modules import LEGOLtng
+from legofmt.multiplicity import model_base
 from legofmt.rng import EventRNG, categorical, species_rank_ids
 from test_edep_latents import _batch as _latent_batch, _model as _latent_model, _wake
 from test_helpers import _flow_config, _gun_cond, _pt_mult_config, _save_mult_ckpt
@@ -182,22 +183,21 @@ def test_keyed_counts_couple_two_count_models(generator: GenerateOut) -> None:
     other = copy.deepcopy(generator.gen_mult)
     other.proj_out_b.data += 0.2 * torch.randn(other.proj_out_b.shape, generator=torch.Generator().manual_seed(0))
     keys = torch.arange(len(pidx))
-    a = generator.gen_mult((mult_in, None, pidx), rng=EventRNG(keys))
-    same = (a == other((mult_in, None, pidx), rng=EventRNG(keys))).all(-1).float().mean()
-    unpaired = (a == other((mult_in, None, pidx), rng=EventRNG(keys, seed=1))).all(-1).float().mean()
+    a = generator.gen_mult(mult_in, pidx, rng=EventRNG(keys))
+    same = (a == other(mult_in, pidx, rng=EventRNG(keys))).all(-1).float().mean()
+    unpaired = (a == other(mult_in, pidx, rng=EventRNG(keys, seed=1))).all(-1).float().mean()
     assert same < 1.0 and same > unpaired + 0.2
 
 
 @torch.no_grad()
 def test_keyed_counts_do_not_depend_on_the_decode_chunks(generator: GenerateOut, monkeypatch) -> None:
-    """The multiplicity model decodes at most ``DECODE_SLOTS`` events x slots at once: keyed, every event keeps its
+    """The multiplicity model decodes at most ``COUNTS_PER_CHUNK`` events x slots at once: keyed, every event keeps its
     counts."""
-    import legofmt.multiplicity.model as mm
     mult_in, pidx = generator._mult_in(generator._model_cond(_mixed_cond(50), False))
     keys = torch.arange(len(pidx))
-    whole = generator.gen_mult((mult_in, None, pidx), rng=EventRNG(keys))
-    monkeypatch.setattr(mm, "DECODE_SLOTS", 7 * generator.gen_mult.rc.max_seq_len)   # 7 events at once
-    assert torch.equal(generator.gen_mult((mult_in, None, pidx), rng=EventRNG(keys)), whole)
+    whole = generator.gen_mult(mult_in, pidx, rng=EventRNG(keys))
+    monkeypatch.setattr(model_base, "COUNTS_PER_CHUNK", 7 * generator.gen_mult.rc.n_ptypes)   # 7 events at once
+    assert torch.equal(generator.gen_mult(mult_in, pidx, rng=EventRNG(keys)), whole)
 
 
 def test_fit_counts_keeps_every_species_in_proportion() -> None:
