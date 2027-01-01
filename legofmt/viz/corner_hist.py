@@ -1,124 +1,195 @@
 """``CornerHist``: corner plots of generated events against the data, as a figure or an animation.
 
-It calls the ``LEGOLtng`` itself, so ``odeint_conf.return_timesteps`` (set from ``anim_intermediates``) decides
-whether a call returns the solver's intermediate states to animate.
+```
+a call on                            plots
+a batch (f, m, am)                   the model's samples of it against its data; with anim_intermediates an animation
+                                     over the solver's states
+tokens (B, L, 7 or 8)[, the truth]   them as they are
+two tuples of such tokens            an animation, one frame per pair
+```
+
+The corner plot shows the outgoing particles' directions, with ``plot_en`` their energy and with ``plot_edep`` their
+event's E_dep too. With ``cube`` the particles stand on two cubes below it, the model's on the left, the true ones on
+the right.
 """
 
 import shutil
 
 import corner
 import matplotlib.pyplot as plt
-import numpy as np
 import torch
-from flow_matching.utils.manifolds import Euclidean, Sphere
 from matplotlib.animation import FuncAnimation
 from matplotlib.lines import Line2D
 
-from legofmt.data.struct import _F
+from legofmt.cfm.flow import Flow
+from legofmt.data.struct import _F, DataStruct
 from legofmt.geometry.geom_trafos import GeomTrafos
-from legofmt.geometry.product_manifold import ProductManifold
-from legofmt.main.modules import LEGOLtng
-from legofmt.viz.plot_geom import PlotGeom
+from legofmt.viz.plot_geom import plot_cube
 
-# on top of plot_geom's style (imported above)
-plt.rcParams.update({"text.usetex": all(shutil.which(b) for b in ("latex", "dvipng", "gs")), "axes.labelsize": 20})
+plt.rcParams.update({"axes.labelpad": 8, "font.serif": "Computer Modern", "axes.labelsize": 20, "axes.titlesize": 16,
+                     "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 12,
+                     "text.usetex": all(shutil.which(b) for b in ("latex", "dvipng", "gs"))})
+
+MODEL, TRUTH = "#FF9D00", "maroon"   # the colours
+CUBE_EVENTS  = 1024                  # a cube shows the first ones
 
 
 class CornerHist:
-    """A corner plot of the outgoing directions, the model in orange and the truth in maroon.
+    """A corner plot of the outgoing directions, the model in orange and the truth in maroon (module docstring).
 
     Args:
-        config:             the ``LEGOLtng``'s ``{"config": ...}`` dict; None: no model, a call plots given tensors.
+        config:             the ``Flow``'s ``{"config": ...}`` dict; None: no model, a call plots given tensors.
         figsize:            the figure's size without the cube plots.
-        title:              the figure's title.
+        title:              the figure's title; None: no title.
         anim_save_path:     where an animation is saved.
-        cube:               also plot the particles on the cube, model and truth side by side (``PlotGeom``).
+        cube:               also plot the particles on the cube, model and truth side by side (``plot_cube``).
         corner:             plot the corner plot.
         plot_en:            add the outgoing energy channel to the corner plot.
         plot_edep:          add E_dep to the corner plot.
         anim_intermediates: a call on a batch animates the solver's states.
-        device:             the model's device (keyword).
+        device:             the model's device.
+        cutoff_en:          not read; lego-eval passes it.
     """
 
-    def __init__(
-        self,
-        config: dict,
-        figsize=(8, 6),
-        plot_vars="default",
-        title=None,
-        anim_save_path=None,
-        cube=False,
-        corner=True,
-        plot_en=False,
-        plot_edep=False,
-        anim_intermediates=False,
-        cutoff_en=10.0,
-        **kwargs,
-    ):
+    def __init__(self, config: dict | None, figsize=(8, 6), title=None, anim_save_path=None, cube=False, corner=True,
+                 plot_en=False, plot_edep=False, anim_intermediates=False, device=None, cutoff_en=None):
         if config is not None:
-            config["config"].setdefault("odeint_conf", {})["return_timesteps"] = anim_intermediates
-            self.model = LEGOLtng(config).to(kwargs.get("device", torch.get_default_device()))
-        self.anim_intermediates = anim_intermediates
-        self.geom_trafos = GeomTrafos()
-        self.disp_man = ProductManifold([Euclidean(), Sphere(), Sphere()], (1, 3, 3))
+            self.model = Flow(config).to(device or torch.get_default_device())
+            self.model.rc.odeint_conf["return_timesteps"] = anim_intermediates
         self.figsize = figsize
-        self.plot_vars = plot_vars
         self.title = title
         self.anim_save_path = anim_save_path
-        self.cube = cube
-        self.corner_ = corner
-        self.plot_en = plot_en
-        self.plot_edep = plot_edep
-        self.create_handle = lambda col: Line2D([0], [0], linestyle="None", marker="s", markersize=10,
-                                                markerfacecolor=col)
+        self.cube, self.corner = cube, corner
+        self.plot_en, self.plot_edep = plot_en, plot_edep
+        self.anim_intermediates = anim_intermediates
+        self.geom_trafos = GeomTrafos()
 
-    def __call__(self, batch: tuple, truth=None):
-        """Plots ``batch``; returns the figure, or the animation.
+    def __call__(self, batch, truth=None):
+        """Plots ``batch`` (module docstring); returns the figure, or the animation.
 
-        ```
-        a batch (f, m, am)                  the model's samples against the batch's data; with
-                                            ``anim_intermediates`` an animation over the solver's states
-        a tensor of samples [, truth]       the tensors as given, (B, N, 7) or (B, N, 8)
-        tuples of such tensors, truth       an animation, one frame per pair
-        a tuple of tensors of > 3 axes      an animation, one frame per entry: each is run through the model
-        ```
+        Used for seeing by eye how well generated events match the true ones (notebooks).
         """
-        self.fig_sup, self.fig = self.make_fig(self.title, cube=self.cube, corner_=self.corner_)
-
-        def is_t_tup(x):
-            return isinstance(x, tuple) and all(isinstance(t, torch.Tensor) for t in x)
-
-        if is_t_tup(batch) and truth is not None and is_t_tup(truth):
-            return self._make_anim(lambda i: self.plot_tensors(batch[i], truth[i]), len(batch))
-
-        if is_t_tup(batch) and not self.anim_intermediates:
-            if batch[0].ndim > 3:  # sequence of batches
-
-                def draw(i):
-                    prepped = self.prep(batch[i])
-                    self.fig_sup.suptitle(
-                        rf"$\mathrm{{Density:\;}}{self.sols_density.item():.2f}"
-                        rf"\mathrm{{,\;Deposited\;Energy\;Mean:\;}}"
-                        rf"{self.sols_e_dep.item():.3f}$",
-                        fontsize=20,
-                    )
-                    return prepped
-
-                return self._make_anim(draw, len(batch))
-            return self.prep(batch)
-
-        if isinstance(batch, torch.Tensor) and not self.anim_intermediates:
+        self.make_fig()
+        if isinstance(batch, torch.Tensor):   # tokens
             return self.plot_tensors(batch, truth)
+        if truth is not None:                 # the tokens of every frame
+            return self._animate(lambda i: self.plot_tensors(batch[i], truth[i]), len(batch))
+        return self.plot_model(batch)
 
+    def plot_model(self, batch):
+        """Samples the ``batch`` and plots the result, or with ``anim_intermediates`` animates the solver's states.
+
+        Used for seeing what a flow generates without having to sample events first (``__call__``).
+        """
+        sols = self.model(batch)[0]
         if self.anim_intermediates:
-            sols, _, _ = self.model(batch)
-            return self._make_anim(lambda i: self.prep(batch, sols=sols[i]), len(sols))
+            return self._animate(lambda i: self.plot_batch(batch, sols[i]), len(sols))
+        return self.plot_batch(batch, sols)
 
-    def _make_anim(self, draw, frames):
-        axes_fig = self.fig[1] if self.cube else self.fig
+    def plot_batch(self, batch, sols):
+        """Plots the model's samples ``sols`` of ``batch`` against the true events of the batch; returns the figure.
 
+        A wrapper around ``plot_tensors``, which takes the true tokens: gets them from ``batch``, with NaN on the
+        padding, where ``sols`` has it too.
+
+        Used for seeing generated events next to the true ones of the same batch (``plot_model``).
+        """
+        truth = torch.where(sols.isnan(), torch.nan, DataStruct.of(batch).f.full)
+        return self.plot_tensors(sols, truth)
+
+    def plot_tensors(self, sols, truth=None):
+        """Plots the model's tokens ``sols`` and, if given, the true ones; returns the figure.
+
+        Used for comparing any set of generated events with the true ones by eye (e.g. ``__call__``).
+        """
+        left, right = self.cube_axes
+        self._plot_set(sols, left, MODEL)
+        if truth is not None:
+            self._plot_set(truth, right, TRUTH)
+        return self.fig_sup
+
+    def _plot_set(self, tokens, cube_ax, color) -> None:
+        """Plots one set of tokens, the model's or the true ones, into the corner plot and onto its cube.
+
+        Part of ``plot_tensors``.
+        """
+        if self.cube:
+            shown = _F(tokens[:CUBE_EVENTS])
+            self.make_cube(shown.out_cc, cube_ax, shown.in_cc, color)
+        if self.corner:
+            self.make_corner(tokens[..., :7], self.fig, color, data_add=_F(tokens).edep)
+
+    # ---- the figure --------------------------------------------------------------------------------------------------
+
+    def make_fig(self) -> None:
+        """Builds the figure ``fig_sup`` with its title and legend: ``fig`` for the corner plot, ``cube_axes`` below.
+
+        The first step of ``__call__``.
+        """
+        both          = self.cube and self.corner
+        width, height = self.figsize
+        self.fig_sup  = plt.figure(figsize=(width, 2 * height if both else height))
+        self.fig_sup.suptitle(self.title, fontsize=20)
+        _title, plots = self.fig_sup.subfigures(2, 1, height_ratios=[0.1, 0.9])
+        plots.legend(handles=[self.create_handle(MODEL), self.create_handle(TRUTH)],
+                     labels=[r"$\mathrm{Model}$", r"$\mathrm{Truth}$"], loc="upper right")
+
+        above, below   = plots.subfigures(2, 1, height_ratios=[0.5, 0.4]) if both else (plots, plots)
+        self.fig       = above
+        self.cube_axes = (None, None)
+        if self.cube:
+            self.cube_axes = tuple(below.add_subplot(1, 2, k, projection="3d") for k in (1, 2))
+
+    def create_handle(self, col):
+        """Returns the legend's square in the colour ``col``.
+
+        Used for telling the model's points from the true ones in a plot (``make_fig``, ``lego_eval``).
+        """
+        return Line2D([0], [0], linestyle="None", marker="s", markersize=10, markerfacecolor=col)
+
+    @torch.no_grad()
+    def make_corner(self, data_cc, fig, color=MODEL, data_add=None):
+        """Plots the outgoing particles of the tokens ``data_cc`` (B, L, 7) into ``fig``; returns the corner plot.
+
+        A wrapper around the ``corner`` package's ``corner.corner``, which draws columns of numbers: converts the
+        directions to angles and labels them. ``data_add`` (B,) is each event's E_dep; with ``plot_edep`` it becomes one
+        more column, the same number for every particle of the event.
+
+        Used for seeing how well generated directions match the true ones (``_plot_set``, ``lego_eval``).
+        """
+        out = _F(data_cc).out_p.reshape(-1, 7)
+        theta_mom, phi_mom, theta_pos, phi_pos = self.geom_trafos.to_sph(out[:, 1:7]).unbind(-1)
+        columns = [(r"$\theta_\mathrm{mom}$", theta_mom, (0.0, torch.pi)),
+                   (r"$\phi_\mathrm{mom}$",   phi_mom,   (-torch.pi, torch.pi)),
+                   (r"$\theta_\mathrm{pos}$", theta_pos, (0.0, torch.pi)),
+                   (r"$\phi_\mathrm{pos}$",   phi_pos,   (-torch.pi, torch.pi))]
+        if self.plot_en:
+            columns.append((r"$\hat{E}$", out[:, 0].clamp(0.0, 1.0), (-0.2, 1.2)))
+        if self.plot_edep:
+            edep = data_add.clamp(min=0.0).repeat_interleave(len(out) // len(data_add))
+            columns.append((r"$E_\mathrm{dep}$", edep, (-0.2, 1.2)))
+        labels, values, ranges = zip(*columns)
+        return corner.corner(torch.column_stack(values).cpu().numpy(), bins=99, fig=fig, labelpad=0.01, labels=labels,
+                             color=color, max_n_ticks=4, range=ranges)
+
+    @torch.no_grad()
+    def make_cube(self, outgoing, ax, incoming, color=MODEL) -> None:
+        """Plots the ``outgoing`` and ``incoming`` particles, tokens (..., 7), on the cube in the 3-D axes ``ax``.
+
+        A wrapper around ``plot_cube``, which takes points on the cube: the tokens hold only their directions.
+
+        Used for seeing whether particles leave the cube in the right places (``_plot_set``).
+        """
+        on_cube = lambda tokens: self.geom_trafos.to_cuboid(tokens[..., 1:7])
+        plot_cube(ax, on_cube(outgoing), on_cube(incoming), color)
+
+    def _animate(self, draw, frames: int) -> FuncAnimation:
+        """Returns the animation whose frame ``i`` is ``draw(i)``, saved to ``anim_save_path`` if there is one.
+
+        A wrapper around matplotlib's ``FuncAnimation``. Shared by ``__call__`` and ``plot_model``.
+        """
         def frame(i):
-            for axis in axes_fig.get_axes():  # blank the previous frame; draw() builds a fresh axes grid
+            for axis in self.fig.get_axes():   # blank the previous frame, on whose axes this one is drawn
                 axis.clear()
             return draw(i)
 
@@ -126,86 +197,3 @@ class CornerHist:
         if self.anim_save_path:
             anim.save(self.anim_save_path, writer="pillow")
         return anim
-
-    # sols / truth: (B, N, 7) tokens, or (B, N, 8) with the pdgid channel; [..., :7] are the model's channels of both
-
-    def plot_tensors(self, sols, truth=None):
-        truth_e_dep = truth_cc = None
-        if truth is not None:
-            sols = sols[:, :truth.shape[1]]
-            truth_e_dep, truth_cc = truth[:, 1, 0], truth[..., :7]
-        sols_cc = sols[..., :7]
-        return self.arrange_plots_(self.fig_sup, self.fig, sols_cc, sols_true=truth_cc,
-                                   incoming=_F(sols_cc).in_p if self.cube else None,
-                                   data_add=(sols[:, 1, 0], truth_e_dep))
-
-    def prep(self, batch, sols=None):
-        if sols is None:
-            sols, _, _ = self.model(batch)
-        e_dep = sols[:, 1, 0]
-        self.sols_density, self.sols_e_dep = sols[:, 0, 0].mean(), e_dep.mean()
-
-        truth = _F(batch[0])
-        sols_true = batch[0][..., :7]
-        sols_cc = sols[..., :7][:, :sols_true.shape[1]]
-        sols_true = torch.where(torch.isnan(sols_cc), torch.nan, sols_true)
-        return self.arrange_plots_(self.fig_sup, self.fig, sols_cc, sols_true,
-                                   incoming=truth.in_cc if self.cube else None, data_add=(e_dep, truth.edep))
-
-    def make_fig(self, title=None, cube=False, corner_=True):
-        title = title or r"$\mathrm{LEGO\;Fixed\;Gun\;with\;Random\;Training,\;Isotropic\;Base\;Noise,\;}t=1.0$"
-        fig_w, fig_h = self.figsize
-        fig_sup = plt.figure(figsize=(fig_w, fig_h * 2 if cube and corner_ else fig_h))
-        _, fig = fig_sup.subfigures(2, 1, height_ratios=[0.1, 0.9])
-        fig.legend(handles=[self.create_handle("#FF9D00"), self.create_handle("maroon")],
-                   labels=[r"$\mathrm{Model}$", r"$\mathrm{Truth}$"], loc="upper right")
-        fig_sup.suptitle(title, fontsize=20)
-        if not cube:
-            return fig_sup, fig
-
-        fig_t = fig_b = fig
-        if corner_:
-            fig_t, fig_b = fig.subfigures(2, 1, height_ratios=[0.5, 0.4])
-        ax_l, ax_r = fig_b.add_subplot(121, projection="3d"), fig_b.add_subplot(122, projection="3d")
-        return fig_sup, (fig, fig_t, PlotGeom(figure=fig_b, ax=ax_l), PlotGeom(figure=fig_b, ax=ax_r))
-
-    @torch.no_grad()
-    def make_corner(self, data_cc, fig, color="#FF9D00", data_add=None):
-        proj = self.disp_man.projx(_F(data_cc).out_p.reshape(-1, 7))
-        data = self.geom_trafos.to_sph(proj[:, 1:7]).cpu().numpy()
-        labels = [r"$\theta_\mathrm{mom}$", r"$\phi_\mathrm{mom}$", r"$\theta_\mathrm{pos}$", r"$\phi_\mathrm{pos}$"]
-        range_ = [(0.0, np.pi), (-np.pi, np.pi)] * 2
-        if self.plot_en:
-            labels.append(r"$\hat{E}$")
-            range_.append((-0.2, 1.2))
-            data = np.concatenate([data, proj[:, 0:1].clamp(0.0, 1.0).cpu().numpy()], axis=-1)
-        if self.plot_edep:
-            labels.append(r"$E_\mathrm{dep}$")
-            range_.append((-0.2, 1.2))
-            data_add = data_add.repeat_interleave(data.shape[0] // data_add.shape[0]).unsqueeze(-1).clamp_min(0.0)
-            data = np.concatenate([data, data_add.cpu().numpy()], axis=-1)
-        return corner.corner(data, bins=99, fig=fig, labelpad=0.01, labels=labels, color=color, max_n_ticks=4,
-                             range=range_)
-
-    @torch.no_grad()
-    def make_cube(self, data, cube, incoming, color="#FF9D00"):
-        if incoming is not None:
-            incoming = self.geom_trafos.to_cuboid(self.disp_man.projx(incoming)[..., 1:7])
-        return cube.plot_cube_with_points(self.geom_trafos.to_cuboid(data[..., 1:7]), incoming=incoming, arr_c=color,
-                                          arr_lr=0.0, arr_l=1.0, arr_lw=1.0)
-
-    @torch.no_grad()
-    def arrange_plots_(self, fig_sup, fig, sols, sols_true=None, incoming=None, data_add=None):
-        if self.cube:
-            _, _, pc_s, pc_t = fig
-            incoming = incoming[:2**10] if incoming is not None else None
-            self.make_cube(sols[:2**10], pc_s, incoming)
-            if sols_true is not None:
-                self.make_cube(sols_true[:2**10], pc_t, incoming, color="maroon")
-
-        if self.corner_:
-            fig_inner = fig[1] if self.cube else fig
-            self.make_corner(sols, fig_inner, data_add=data_add[0] if data_add else None)
-            if sols_true is not None:
-                self.make_corner(sols_true, fig_inner, color="maroon", data_add=data_add[1] if data_add else None)
-        return fig_sup

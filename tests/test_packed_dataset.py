@@ -7,15 +7,15 @@ from __future__ import annotations
 
 import json
 import warnings
+from pathlib import Path
 
 import pytest
 import torch
-from legofmt.data.load.loader import split_val
 
-from test_helpers import packed_prep, write_two_dirs
-from legofmt.data.load.packed import load_dataset, without
-from legofmt.data.load.packed import PackedData
+from legofmt.data.load.loader import split_val
+from legofmt.data.load.packed import load_dataset, PackedData, without
 from legofmt.data.struct import n_prefix
+from test_helpers import packed_prep, write_two_dirs
 
 
 @pytest.fixture
@@ -62,7 +62,8 @@ def test_bad_indices_raise_like_padded(two_dirs) -> None:
                 ds[idx]
 
 
-def test_stale_packed_file_is_refused(two_dirs) -> None:
+def test_stale_packed_file_is_refused(two_dirs, monkeypatch) -> None:
+    """By ``load_dataset`` and by ``scripts/preflight.py``."""
     _, _, both = two_dirs
     meta = json.loads((both / "meta.json").read_text())
     (both / "meta.json").write_text(json.dumps({k: v for k, v in meta.items() if k != "format"}))
@@ -70,6 +71,20 @@ def test_stale_packed_file_is_refused(two_dirs) -> None:
         load_dataset(str(both))
     assert not isinstance(load_dataset(str(both / "data_prepped.pt")), PackedData)
     assert isinstance(load_dataset(str(both / "data_packed.pt")), PackedData)
+
+    monkeypatch.syspath_prepend(Path(__file__).parent.parent / "scripts")
+    import preflight
+    preflight.check_memory(both, sharded=False, n_ranks=1, files_per_rank=1.0)
+    assert "stale" in preflight.FAIL[-1]
+
+
+@pytest.mark.parametrize("devices, n_ranks",
+                         [([0, 1, 2], 3), ([0], 1), (4, 4), (1, 1), ("auto", 1), (-1, 1), (None, 1)])
+def test_preflight_counts_the_ranks_of_every_form_of_devices(devices, n_ranks, monkeypatch) -> None:
+    """``run.devices`` is a list of GPUs or their number; "auto" and -1, all of a node, are counted as one."""
+    monkeypatch.syspath_prepend(Path(__file__).parent.parent / "scripts")
+    import preflight
+    assert preflight.count_ranks(devices) == n_ranks
 
 
 def test_subset_chain(two_dirs) -> None:

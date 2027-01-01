@@ -28,7 +28,7 @@ from legofmt.data.load.loader import AUTO_MIN_BATCHES, LengthBucketBatchSampler,
 from legofmt.data.load.packed import PackedData, load_dataset, without
 from legofmt.data.write.norm import DataPrep
 from legofmt.legacy.train_step import init_reflow, refresh_teacher
-from legofmt.main.checkpoint import flow_checkpoint, load_loss_weights  # noqa: F401  flow_checkpoint: temporary, for scripts/
+from legofmt.main.checkpoint import load_loss_weights
 from legofmt.main.train_step import TrainStep
 from legofmt.main.val_metrics import TestSetMetrics
 from legofmt.numerics import ceil_div
@@ -253,9 +253,6 @@ class LEGOLtng(TrainStep, Trainable, Flow, ltng.LightningModule):
         Used for stable runs on a sharded dataset, which gets new loaders every epoch (e.g. ``train_dataloader``).
         """
         return super()._make_loader(dataset, persistent=self._shard is None, **kwargs)
-
-    # temporary: scripts/train.py compiles ``_sample_prior`` by its old name
-    _draw_prior = property(lambda self: self._sample_prior, lambda self, f: setattr(self, "_sample_prior", f))
 
 
 def _averages_weights(trainer) -> bool:

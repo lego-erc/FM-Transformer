@@ -424,8 +424,3 @@ def build_mult_model(full_config: dict) -> MultModelBase:
     """
     Model = CountFlow if is_count_flow(full_config) else MultModel
     return Model(full_config)
-
-
-def mult_model(full_config: dict) -> MultModelBase:   # temporary: the name in scripts/train.py and scripts/preflight.py
-    from legofmt.multiplicity.training import build_mult_ltng
-    return build_mult_ltng(full_config)

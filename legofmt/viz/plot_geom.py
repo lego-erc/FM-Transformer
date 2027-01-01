@@ -1,78 +1,45 @@
-"""``PlotGeom``: the 3-D cube plot underneath the corner-plot animations."""
+"""``plot_cube``: particles on the cube, the 3-D plots below ``CornerHist``'s corner plot."""
 
-import matplotlib.pyplot as plt
 import torch
+from matplotlib.axes import Axes
 from mpl_toolkits.mplot3d.art3d import Line3DCollection
-
-plt.rcParams.update({"axes.labelpad": 8, "font.serif": "Computer Modern", "axes.labelsize": 14, "axes.titlesize": 16,
-                     "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 12})
+from torch import Tensor
 
 
-class PlotGeom:
-    """A 3-D axes that shows particles as points with momentum arrows inside the cube's edges."""
+def plot_cube(ax: Axes, particles: Tensor, incoming: Tensor, color: str) -> None:
+    """Draws the edges of the cube with corners at +-1 into the 3-D axes ``ax``, and the particles on it.
 
-    def __init__(self, figure=None, ax=None):
-        self.figure = figure
-        self.ax = ax
+    Used for seeing in 3-D where particles leave the cube and which way they fly (``CornerHist.make_cube``).
 
-    def do_ax(self):
-        if self.figure is None:
-            self.figure = plt.figure(figsize=(8, 8))
-            self.ax = self.figure.add_subplot(projection="3d")
-        else:
-            self.ax.cla()
-        return self.ax
+    Args:
+        ax:        the axes, cleared first.
+        particles: (..., 6), momentum direction and position; each a point with an arrow along its momentum.
+        incoming:  (..., 6), the incoming particles, in red at ``-position``. Their position is where the straight line
+            leaves the cube; a line through the centre came in at the opposite point.
+        color:     the colour of ``particles``.
+    """
+    ax.cla()
+    ax.add_collection(Line3DCollection(_cube_edges().cpu().numpy(), linestyles="--", colors="k", linewidths=1))
 
-    def plot_points(
-        self,
-        ax: plt.Axes,
-        coord: torch.Tensor,
-        incoming: torch.Tensor | None = None,
-        arr_lw: float = 1.0,
-        arr_l: float = 1.0 / 4,
-        arr_lr: float = 0.04,
-        arr_c: str = "y",
-        lims: float = 1.4,
-    ) -> plt.Axes:
-        """Plots ``coord``: (mom, pos) 6-vectors as points with arrows, 3-vectors as points only.
+    arrows       = dict(length=1.0, normalize=True, arrow_length_ratio=0.0, zorder=3)
+    mom, pos     = particles.movedim(-1, 0).cpu().split(3)
+    in_mom, in_x = incoming.movedim(-1, 0).cpu().split(3)
+    ax.quiver(*pos.numpy(), *mom.numpy(), color=color, linewidths=1.0, alpha=0.2, **arrows)
+    ax.scatter(*pos.numpy(), color=color, zorder=3)
+    ax.scatter(*-in_x.numpy(), color="r", zorder=3)
+    ax.quiver(*-in_x.numpy(), *in_mom.numpy(), color="r", linewidths=2.0, **arrows)
 
-        ``incoming`` (mom, pos) is drawn in red at ``-pos``. ``arr_l``, ``arr_lw``, ``arr_lr`` and ``arr_c`` are the
-        arrows' length, line width, head ratio and colour; ``lims`` the axes' limits. Returns ``ax``.
-        """
-        if coord.shape[-1] == 6:
-            vec, pts = coord.movedim(-1, 0).split(3, 0)
-            ax.quiver(*pts.cpu().numpy(), *vec.cpu().numpy(), length=arr_l, normalize=True, arrow_length_ratio=arr_lr,
-                      linewidths=arr_lw, color=arr_c, zorder=3, alpha=0.2)
-        else:
-            pts = coord.movedim(-1, 0)
-        ax.scatter(*pts.cpu().numpy(), color=arr_c, depthshade=True, zorder=3)
+    ax.set(xlim=(-1.4, 1.4), ylim=(-1.4, 1.4), zlim=(-1.4, 1.4), xlabel="$x$", ylabel="$y$", zlabel="$z$")
+    ax.set_box_aspect((1, 1, 1))
 
-        if incoming is not None:
-            vec_in, pts_in = incoming.split(3, -1)
-            pts_in = -pts_in.movedim(-1, 0).cpu().numpy()
-            ax.scatter(*pts_in, color="r", depthshade=True, zorder=3)
-            ax.quiver(*pts_in, *vec_in.movedim(-1, 0).cpu().numpy(), length=arr_l, normalize=True,
-                      arrow_length_ratio=0.0, linewidths=2.0, color="r", zorder=3)
 
-        ax.set(xlim=(-lims, lims), ylim=(-lims, lims), zlim=(-lims, lims), xlabel=r"$x$", ylabel=r"$y$", zlabel=r"$z$")
-        ax.set_box_aspect((1, 1, 1))
-        return ax
+def _cube_edges() -> Tensor:
+    """Returns the 12 edges of the cube, (12, 2, 3): the pairs of its corners that differ along one axis.
 
-    def plot_cube_with_points(
-        self,
-        coords: torch.Tensor,
-        incoming: torch.Tensor | None = None,
-        arr_lw: float = 1.0,
-        arr_l: float = 1.0 / 4,
-        arr_lr: float = 0.1,
-        arr_c: str = "y",
-    ) -> plt.Axes:
-        """Draws the edges of the cube with corners at +-1 and plots ``coords`` into it (``plot_points``)."""
-        v = torch.tensor([-1, 1])
-        vertices = torch.cartesian_prod(v, v, v)
-        cc_edges = vertices[torch.combinations(torch.arange(8), r=2)]
-        cc_edges = cc_edges[cc_edges.diff(dim=1).squeeze(1).abs().sum(dim=-1) == 2.0]  # the vertex pairs one edge apart
-
-        ax = self.do_ax()
-        ax.add_collection(Line3DCollection(cc_edges.cpu().numpy(), linestyles="--", colors="k", linewidths=1))
-        return self.plot_points(ax, coords, incoming, arr_lw, arr_l, arr_lr, arr_c)
+    Part of ``plot_cube``.
+    """
+    ends    = torch.tensor([-1, 1])
+    corners = torch.cartesian_prod(ends, ends, ends)
+    pairs   = corners[torch.combinations(torch.arange(8), r=2)]   # (28, 2, 3)
+    n_axes  = (pairs[:, 0] != pairs[:, 1]).sum(-1)                # that the two corners differ along
+    return pairs[n_axes == 1]

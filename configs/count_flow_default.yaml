@@ -11,7 +11,6 @@ run:
   matmul_precision: medium
   dtype: float32
   epochs: 10
-  dataset_size: 16_000_000   # for the scheduler's step count at construction only; fit uses the exact count
   compile: model             # false | model: the network and its likelihood in one graph
   gradient_clip_val: 1.0
   val_check_interval: 0.2
@@ -29,8 +28,7 @@ config:
     lds_args:
       data: rp_200726        # the dataset directory, under $LEGO_DATA_DIR
       frac: 1.0
-      cutoff_mev: 10
-      min_particles: 0
+      cutoff_mev: 10         # [MeV]; counts only where the dataset's meta.json has none
     bs: 8192
     num_workers: 16
 
@@ -44,7 +42,6 @@ config:
     h_dim: 128
     n_layers: 8
     n_heads: 4
-    bs: 8192                 # the loader's batch; must equal dl_conf.bs
     canon_sym: false
     passthrough_head: true
     model_args:              # keyword arguments of the network's x-transformers Encoder

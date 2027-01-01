@@ -253,10 +253,6 @@ class ResolvedMultConfig:
     inv_n_layers: int
     inv_n_heads: int
 
-    # temporary: scripts/preflight.py still uses the old names
-    max_seq_len   = property(lambda self: self.n_ptypes)
-    max_particles = property(lambda self: self.n_counts)
-
 
 # ---- the flow --------------------------------------------------------------------------------------------------------
 
