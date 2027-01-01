@@ -204,18 +204,3 @@ def _round_up(n: int, to: int) -> int:
     Part of ``PackedRows.__init__``: batches then come in only a few shapes, which saves compile time.
     """
     return ceil_div(n, to) * to
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-class Packer:
-    """What ``main/train_step.py`` and ``cfm/flow_map.py`` still call: the field on packed rows."""
-
-    def __init__(self, model, lengths, L, device):
-        self.model, self.rows = model, PackedRows(torch.as_tensor(lengths), L, device)
-
-    def on(self, events):
-        return Packer(self.model, self.rows.lengths[events], self.rows.L, self.rows.device)
-
-    def __call__(self, x, t, **batch):
-        return self.rows.run(self.model, x, t, **batch)

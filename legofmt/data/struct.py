@@ -428,9 +428,6 @@ def species_values(table: dict, pid: Tensor, like: Tensor) -> tuple[Tensor, Tens
 
 # ---- temporary: old names that files still use until they change too -------------------------------------------------
 
-keep_wide_cond = restore_wide_cond
-
-
 def cond_positions() -> tuple[list[int], list[int]]:
     """Returns the token and the channel of every conditioning value, in the order of ``cond_scalars``."""
     at = [(s, c + k) for s, c, w in _COND_AT.values() for k in range(w)]

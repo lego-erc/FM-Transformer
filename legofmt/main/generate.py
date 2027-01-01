@@ -15,12 +15,12 @@ slots     n_s = c_s, scaled by max_particles / C and rounded at random when C = 
 tokens    [prefix, incoming, slot_1 .. slot_max_particles], the prefix being the conditioning scalar tokens and the
           E_dep token (struct.py): each slot a copy of the incoming token with its species index, 0 when empty
           (build_batch)
-flow      LEGOLtng.forward flows the base to the outgoing particles and E_dep; pass-through events skip it, and with
+flow      Flow.forward flows the base to the outgoing particles and E_dep; pass-through events skip it, and with
           model_conf.exclude_absorbed so do absorbed events (no outgoing particle)
 output    the species stay vocabulary indices (pdgids_of: the PDG ids); the E_dep token capped at
           norm_edep_layer(E_in + excess(species)) (DataPrep.clamp_edep);
           an absorbed event's E_dep = E_in, + 2 m_e for an e+ (absorbed_deposit); an exit point just
-          across an edge from the face its momentum leaves through mirrored onto that face (CubeTrace.exit_across_edge);
+          across an edge from the face its momentum leaves through mirrored onto that face (moved_to_exit_face);
           with model_conf.edep_ae the E_dep layers [MeV], left in self.edep_layers
 ```
 
@@ -37,15 +37,15 @@ from dataclasses import replace
 import torch
 import torch.nn.functional as F
 
+from legofmt.cfm.flow import Flow
 from legofmt.cfm.project_model import is_compiled
 from legofmt.compat import dynamic_shape_attention
 from legofmt.data.write.norm import DataPrep
 from legofmt.data.struct import (_F, _M, cond_dim, cond_positions, loss_mask, set_layout, species_values,
                                  vocab_index)
 from legofmt.geometry.geom_trafos import permute_axes
-from legofmt.geometry.raytracing_proj import CubeTrace
+from legofmt.geometry.raytracing_proj import CubeTrace, moved_to_exit_face
 from legofmt.legacy.generate import balance_passthrough, close_balance, generate_in
-from legofmt.main.modules import LEGOLtng
 from legofmt.multiplicity.count_flow import build_mult_model
 from legofmt.rng import REFILL, rng_on, rng_sub, uniform_like
 
@@ -81,7 +81,7 @@ def finish_flow(sols: torch.Tensor, e_in: torch.Tensor, pid_in: torch.Tensor, ab
     out.edep.copy_(dp.clamp_edep(out.edep, e_in, pid_in))
     e_absorbed = dp.norm_edep_margin(absorbed_deposit(e_in, pid_in), e_in, pid_in).to(out.edep)
     out.edep.copy_(torch.where(absorbed, e_absorbed, out.edep))   # an absorbed event deposits everything
-    out.out_pos.copy_(dp.ppa.exit_across_edge(out.out_mom, out.out_pos))   # no exit point across an edge
+    out.out_pos.copy_(moved_to_exit_face(out.out_mom, out.out_pos))   # no exit point across an edge
 
 
 def fit_counts(counts: torch.Tensor, max_particles: int, rng=None) -> torch.Tensor:
@@ -179,7 +179,7 @@ class GenerateOut(torch.nn.Module):
             incoming species ``ptypes_in``; the others come back NaN with pdgid 0 (``odeint_conf.filter_pdgid``).
     """
 
-    flow_cls = LEGOLtng
+    flow_cls = Flow
     cond_pid_is_idx = False   # True: ``cond``'s pdgid column holds vocabulary indices (float32 merges d and t)
 
     def __init__(self, flow_conf_path: str, mult_conf_path: str, device="cpu", couple_in_out_pdgids=False):
@@ -534,7 +534,7 @@ class GenerateOut(torch.nn.Module):
         The events skipped are the pass-through events, and with ``model_conf.exclude_absorbed`` the absorbed ones.
 
         Returns:
-            ``(sols, mask, attn_mask)``, as ``LEGOLtng.forward`` returns them.
+            ``(sols, mask, attn_mask)``, as ``Flow.forward`` returns them.
         """
         if skip.all():
             return cond_fm.clone(), mask, attn_mask

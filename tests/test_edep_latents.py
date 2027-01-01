@@ -14,13 +14,14 @@ import copy
 import pytest
 import torch
 
-from legofmt.cfm.bucketing import group_events
 from legofmt.cfm.edep_ae import EdepLayerAE, build_edep_ae
-from legofmt.data.struct import DataStruct
-from legofmt.main.modules import LEGOLtng
+from legofmt.cfm.bucketing import group_events
 from legofmt.config import resolve_legoltng_config
-
-from test_helpers import GEOM, _fake_batch, _head_batch, _head_config, _tiny_config, _vf_kwargs
+from legofmt.data.struct import DataStruct
+from legofmt.main.checkpoint import flow_checkpoint
+from legofmt.main.modules import LEGOLtng
+from legofmt.main.val_metrics import batch_metrics
+from test_helpers import GEOM, _fake_batch, _head_batch, _head_config, _tiny_config, _vf_kwargs, _wake_time_gains
 
 N_LAYERS, K = 6, 3
 
@@ -106,11 +107,12 @@ def test_latent_token_and_particles_see_each_other() -> None:
     assert not torch.allclose(vz, vz2)                  # and it attends to them
 
 
-def test_packed_and_per_token_conditions_agree() -> None:
+def test_per_event_and_per_token_conditions_agree() -> None:
     """A per-event ``t`` takes the per-event (B, 3, D) adaptive-norm condition, whose selector must mark the latent
     token as generated. The same times given per token (conditioning tokens at t = 1) take the per-token path."""
     m = _model()
     _wake(m)
+    _wake_time_gains(m.model.vf)
     ds = _batch()
     vf, z = m.model.vf, torch.randn(2, K)
     x = ds.f.model_in
@@ -128,6 +130,13 @@ def test_training_step_reaches_the_latent_token(flow_map: bool) -> None:
     loss.backward()
     assert m.model.vf.lat_out.weight.grad.abs().sum() > 0   # zero-init: its gradient can only come from z's loss
     assert all(p.grad is None for p in m.edep_ae.parameters())   # frozen
+
+
+def test_a_batch_that_the_flow_map_takes_whole_trains() -> None:
+    """``psd_frac`` of a single event is that event: the velocity loss has none, and its cells are 0, not NaN."""
+    m = _model(train=True, step_cond=True, psd_fac=0.5, psd_frac=0.25)
+    loss = m._step(_batch()[:1], 0)
+    assert torch.isfinite(loss)
 
 
 def test_latent_cell_has_its_own_loss_weight() -> None:
@@ -171,19 +180,16 @@ def test_solve_splits_and_buckets_the_latents_with_their_events() -> None:
 
 def test_val_metrics_report_the_layers() -> None:
     m = _model()
-    out = m.val_metrics(m, _batch())
+    out = batch_metrics(m, _batch())
     for k in ("val/layers/mean_ratio", "val/layers/sd_ratio", "val/layers/depth_ratio"):
         assert torch.isfinite(torch.as_tensor(out[k]))
 
 
-def test_checkpoint_carries_the_autoencoder_and_the_token(tmp_path) -> None:
+def test_checkpoint_carries_the_autoencoder_and_the_token() -> None:
     torch.manual_seed(0)
     m = LEGOLtng(_config(learned_loss_weights=True, edep_cell=True))
     _wake(m)
-    m.rc.config["model_conf"]["loss_weights"] = {"lv": m.lv.detach().clone()}
-    path = tmp_path / "flow.pt"
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": m.rc.config}, path)
-    m2 = LEGOLtng(torch.load(path, weights_only=False))
+    m2 = LEGOLtng(flow_checkpoint(m.state_dict(), m.rc.config))
     for k, v in m.edep_ae.state_dict().items():
         torch.testing.assert_close(m2.edep_ae.state_dict()[k], v)
     torch.testing.assert_close(m2.model.vf.lat_out.weight, m.model.vf.lat_out.weight)
@@ -251,6 +257,7 @@ def test_latent_token_with_the_geometry_encoder() -> None:
     latent token generated and the geometry tokens conditioning, so the per-event and the per-token path must agree.
     A training step reaches both read-ins, and a solve runs."""
     m = _with_geometry()
+    _wake_time_gains(m.model.vf)
     m.eval()
     ds = _batch()
     vf, z, x = m.model.vf, torch.randn(2, K), ds.f.model_in
@@ -313,9 +320,9 @@ def test_a_step_evaluates_the_head_once() -> None:
     m.base_head.register_forward_hook(lambda *a: calls.append(1))
     m._step(ds, 0)
     assert len(calls) == 1
-    by_head = m._edep_whiten(ds.f.full, ds)                # the solver's call: the head, on the batch it is handed
+    by_head = m._whiten_edep_with_prior(ds.f.full, ds)     # the solver's call: the head, on the batch it is handed
     m.gen_base_wrapper(ds)
-    assert torch.equal(m._edep_whiten(ds.f.full, ds, drawn=True), by_head) and len(calls) == 3
+    assert torch.equal(m._whiten_edep_with_prior(ds.f.full, ds, prior_is_set=True), by_head) and len(calls) == 3
 
 
 def test_whitened_training_step_reaches_the_latent_token() -> None:
@@ -324,3 +331,13 @@ def test_whitened_training_step_reaches_the_latent_token() -> None:
     assert torch.isfinite(loss)
     loss.backward()
     assert m.model.vf.lat_out.weight.grad.abs().sum() > 0
+
+
+def test_the_base_has_latents_of_its_own() -> None:
+    """``return_base``: the E_dep layers are decoded from the base's own latents, not from the last solve's."""
+    m, ds = _model(), _batch()
+    m.solve(ds, step_size=0.5)
+    solved = m._edep_latents
+    m.rc.odeint_conf["return_base"] = True
+    m(ds)
+    assert m._edep_latents.shape == solved.shape and not torch.equal(m._edep_latents, solved)

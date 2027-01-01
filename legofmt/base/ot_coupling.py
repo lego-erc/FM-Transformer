@@ -16,7 +16,7 @@ import torch
 from flow_matching.utils.manifolds import Sphere
 from torch import Tensor
 
-from legofmt.base.assignment import BLOCKED, assign, require_lap  # noqa: F401  require_lap: temporary, for modules.py
+from legofmt.base.assignment import BLOCKED, assign
 from legofmt.data.struct import DataStruct, _F
 
 

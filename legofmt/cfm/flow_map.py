@@ -1,207 +1,178 @@
-"""The flow-map term ``L_fm``: self-distillation of the field into few-step sampling.
+"""The flow-map loss ``L_fm``: self-distillation of the field into few-step sampling.
+
+A flow-map field (``step_cond``) is told a step size ``d``: ``v(s, t; d)`` is the mean velocity over [t, t + d], so one
+Euler step of ``d`` lands where the ODE does, and ``v(s, t; 0)`` is the instantaneous velocity. The loss teaches it the
+steps ``d = 2**-k`` from its own shorter steps:
 
 ```
-step      d = 1/n, one rung per event, uniform over n = psd_long_n_steps, 2 psd_long_n_steps, ..., psd_short_n_steps
-          (powers of 2; the rung k = log2 n);   t0 ~ the grid of d in [0, 1). With psd_unlock the rungs are unlocked
-          from the shortest step up (``top_rung``)
-teacher   s_end from s0 = s_{t0}, without gradient:
-            shortest d (the anchor)   the instantaneous velocity v(.; 0), which the velocity loss trains, solved over
-                                      [t0, t0 + d] in psd_steps steps of the ode.py method psd_method
-                                      (default rk4 in 2; euler in 2 is the half steps at d = 0)
-            every larger d            two half steps of the map
-                                        s_mid = exp_{s0}(d/2 v(s0, t0; d/2))
-                                        s_end = exp_{s_mid}(d/2 v(s_mid, t0 + d/2; d/2))
-target    log_{s0}(s_end) / d          the mean velocity over the step; through the logmap, as the manifold has
+step      one rung k per event, uniform between the longest step 1 / psd_long_n_steps and the shortest one
+          1 / psd_short_n_steps;   t_start ~ the grid of d in [0, 1). With psd_unlock the rungs are unlocked from
+          the shortest step up (``longest_rung``)
+teacher   s_end: the state at t_start + d, solved without gradient (ode.py) from s_start, the path's state at t_start.
+          The solver depends on the step:
+            the shortest (the anchor)   psd_steps steps of psd_method (default 2 of rk4) with v(.; 0), which the
+                                        velocity loss trains
+            a longer one                2 Euler steps of the map, with v(.; d/2)
+target    log_{s_start}(s_end) / d     the mean velocity over the step; through the logmap, as the manifold has
                                        sphere factors
-L_fm      the mean of |v(s0, t0; d) - target|**2 over the channels of the generated tokens;
-          psd_cell_weights: sum_c exp(-lv_c) L_c / sum_c exp(-lv_c) over the loss cells (``loss_cells``),
+L_fm      the mean of |v(s_start, t_start; d) - target|**2 over the channels of the generated tokens and the latent;
+          psd_cell_weights: sum_c exp(-lv_c) L_c / sum_c exp(-lv_c) over the loss cells (loss.py),
           the velocity loss's weights without gradient
 ```
 
-The anchor's error must stay well below the map's own. On problem 3 (2026-12) the 1/8 rung's rk4 in 2 steps is 2.5x
-below it, one rk4 step only 1.3x, and the map trained on one step was 0.04 worse in Wasserstein at 4 and 8 steps. The
-cell weights give the outgoing energy, 1 of the 7 channels in the plain mean, the weight the velocity loss gives it.
+The anchor's error must stay well below the map's own: for a step of 1/8 two rk4 steps are accurate enough, one is not.
+The cell weights give the outgoing energy, 1 of the 7 channels in the plain mean, the weight the velocity loss gives it.
 
-``s = (x, z)`` is the state of ``cfm/state.py``: the tokens and the ``edep_ae`` latent. The latent takes the same
-steps (Euclidean, from ``z_{t0} = z_0 + t0 (z_1 - z_0)`` on its straight path), and its error joins the mean as K
-more entries (with the cell weights: its own cell). Only the generated tokens move. The step sizes ``d = 2**-k`` are
-the rungs ``k`` of a ladder.
-``psd_loss`` takes the ``LEGOLtng`` as its first argument. A step that predicts in a forward of its own
-(``psd_frac``) takes the teacher's part from ``ladder_targets`` and the loss from ``ladder_error``.
+``lego`` is the ``LEGOLtng`` (``main/modules.py``). Besides the flow, the functions read its path sampler ``ps``, its
+loss weights (``lv``, ``lv_floor``), and for ``psd_unlock`` its ``global_step`` and ``trainer``.
 """
 
 import torch
 from torch import Tensor
 
-from legofmt.cfm.packing import Packer, upload
-from legofmt.cfm.ode import STEPS
-from legofmt.cfm.state import BatchField, State, StateManifold, no_latent, update_generated
-from legofmt.numerics import held
+from legofmt.cfm.loss import generated_mask, loss_cells
+from legofmt.cfm.ode import integrate
+from legofmt.cfm.path_sampler import Paths
+from legofmt.cfm.state import BatchField, State, StateManifold, upload
+from legofmt.data.struct import DataStruct
+from legofmt.numerics import hold_above_
 
 
-def psd_loss(lego, base: Tensor, ds_t, pdgid_idx: Tensor, model=None, z=None) -> Tensor:
-    """Computes ``L_fm`` in fp32.
+def flow_map_loss(lego, paths: Paths) -> Tensor:
+    """Computes ``L_fm`` of the ``LEGOLtng`` ``lego`` on a batch's paths, in fp32.
 
-    The loss is ~5e-5 and bf16 autocast inflates it ~390x, so it is computed outside autocast.
+    Compares the field's prediction for the steps that ``map_targets`` samples with their targets (``map_loss``). The
+    loss is ~5e-5 and bf16 autocast inflates it ~390x, so it is computed outside autocast.
 
-    Args:
-        lego:      the ``LEGOLtng``.
-        base:      (B, L, 7), the batch's ``x_0``.
-        ds_t:      the batch, in the frame and units of the velocity loss.
-        pdgid_idx: (B, L, 1), the tokens' species indices.
-        model:     the field to call; None: ``lego.model``.
-        z:         ``(z_0, z_1)`` of the ``edep_ae`` latent, each (B, K), or None.
+    Used for training the flow to generate events in few solver steps (``TrainStep._step``).
+    """
+    with torch.autocast(paths.s0.x.device.type, enabled=False):
+        s_start, t_start, d, target = map_targets(lego, paths)
+        return map_loss(lego, paths.field(s_start, t_start, d=d), target, paths.ds_t)
+
+
+@torch.no_grad()
+def map_targets(lego, paths: Paths) -> tuple[State, Tensor, Tensor, State]:
+    """Samples one step per event and computes its target, the mean velocity over the step, in fp32.
+
+    In training with ``psd_frac`` the prediction shares the velocity loss's forward: ``TrainStep._joint_step`` then
+    calls this and ``map_loss`` itself.
+
+    Used for teaching the flow where a large step has to land (``flow_map_loss``, ``TrainStep._joint_step``).
 
     Returns:
-        The loss (a scalar).
+        ``(s_start, t_start, d, target)``: the start state, its time and step (B, 1), and the target of
+        ``v(s_start, t_start; d)``.
     """
-    with torch.autocast(base.device.type, enabled=False):
-        z = None if z is None else tuple(a.float() for a in z)
-        model = lego.model if model is None else model
-        return _psd_loss_fp32(lego, base.float(), ds_t, pdgid_idx, model, z)
+    device  = paths.s0.x.device
+    k_short = rung(lego.rc.psd_short_n_steps)
+    with torch.autocast(device.type, enabled=False):
+        k          = torch.randint(longest_rung(lego), k_short + 1, (len(paths.ds_t), 1))   # uniform, on the CPU
+        is_anchor  = k.squeeze(-1) == k_short
+        n_steps    = upload(2 ** k, device).float()                                # of size d over [0, 1]
+        d          = 1.0 / n_steps
+        t_start    = torch.floor(torch.rand_like(d) * n_steps) * d                 # one of the times 0, d, .. 1 - d
+        s_start, _ = lego.ps.point(paths.s0.float(), paths.s1.float(), t_start)    # on the paths
+        s_end      = _solve_with_teacher(lego, paths.field, s_start, t_start, d, is_anchor)
+        target     = StateManifold(lego.model.manifold).logmap(s_start, s_end) / d
+        return s_start, t_start, d, target
 
 
-def ladder_targets(lego, base: Tensor, ds_t, pdgid_idx: Tensor, model, z=None) -> tuple[State, Tensor, Tensor, State]:
-    """Returns each event's rung as ``(s0, t0, d, target)``: the start state, its time and step (B, 1), the target.
+def _solve_with_teacher(lego, field: BatchField, s_start: State, t_start: Tensor, d: Tensor,
+                        is_anchor: Tensor) -> State:
+    """Returns the state that the teacher reaches from ``s_start`` after each event's step, at ``t_start + d``.
 
-    In fp32 and without gradient; arguments as in ``psd_loss``. The prediction ``v(s0, t0; d)`` is the
-    caller's, ``ladder_error`` its loss.
+    The shortest steps (``is_anchor``) are solved with the instantaneous velocity, the longer ones with two Euler steps
+    of the map, each on their own events alone. ``is_anchor`` (B,) is on the CPU, which saves a host-device sync.
+
+    Part of ``map_targets``.
     """
-    with torch.autocast(base.device.type, enabled=False):
-        z = None if z is None else tuple(a.float() for a in z)
-        return _rung_targets(lego, model, ds_t, pdgid_idx, base.float(), z)
+    rc      = lego.rc
+    man     = StateManifold(lego.model.manifold)
+    anchors = is_anchor.nonzero().squeeze(-1)
+    others  = (~is_anchor).nonzero().squeeze(-1)
+    s_end   = s_start
+    if len(anchors):   # the ODE
+        rows      = upload(anchors, t_start.device)
+        sub_field = field.subset(anchors)
+        times     = _step_times(t_start[rows], d[rows], rc.psd_steps)
+        solved    = integrate(sub_field.instantaneous, man, s_start.at(rows), times, rc.psd_method, sub_field.gen)
+        s_end     = s_end.put(rows, solved)
+    if len(others):    # two steps of the map
+        rows      = upload(others, t_start.device)
+        sub_field = field.subset(others)
+        times     = _step_times(t_start[rows], d[rows], 2)
+        solved    = integrate(sub_field, man, s_start.at(rows), times, "euler", sub_field.gen)
+        s_end     = s_end.put(rows, solved)
+    return s_end
 
 
-def ladder_error(lego, pred: State, tgt: State, ds_t, latent: bool) -> Tensor:
-    """Returns ``L_fm`` of a prediction ``pred`` against ``ladder_targets``' target, over the batch ``ds_t``'s
-    generated tokens (and the latent with ``latent``): their mean, or per loss cell with ``psd_cell_weights``
-    (module docstring)."""
-    gen = (ds_t.m.full == 1).unsqueeze(-1) & ds_t.am.full.unsqueeze(-1)
+def _step_times(t_start: Tensor, d: Tensor, n: int) -> list[Tensor]:
+    """Returns the ``n + 1`` times of ``n`` equal steps over the step ``d`` from ``t_start`` on.
+
+    Part of ``_solve_with_teacher``.
+    """
+    return [t_start + d * i / n for i in range(n + 1)]
+
+
+def map_loss(lego, pred: State, target: State, ds_t: DataStruct) -> Tensor:
+    """Returns ``L_fm`` of a prediction against its target (``map_targets``), over the batch ``ds_t``.
+
+    ```
+    the mean over the generated tokens and the latent, or with psd_cell_weights
+    sum_c w_c L_c / sum_c w_c     over the loss cells c;  w_c = exp(-lv_c), or 1 without learned_loss_weights
+    ```
+
+    Used for making a large step land where smaller ones do (``flow_map_loss``, ``TrainStep._joint_step``).
+    """
+    sq = (pred - target) ** 2
     if not lego.rc.psd_cell_weights:
-        return _mean_squared_error(pred, tgt, gen, latent=latent)
-    from legofmt.main.train_step import _edep_token, loss_cells   # train_step imports this module
-    cells = loss_cells((pred.x - tgt.x) ** 2, gen, _edep_token(gen) if lego.rc.edep_cell else None,
-                       (pred.z - tgt.z) ** 2 if latent else None)
-    w = torch.exp(-held(lego.lv, lego.lv_floor)).detach() if lego.rc.learned_loss_weights else torch.ones_like(cells)
-    return (w * cells).sum() / w.sum()
+        return _mean_over_generated(sq, ds_t)
+
+    cells = loss_cells(sq, ds_t, lego.rc.edep_cell)
+    if lego.rc.learned_loss_weights:
+        lv      = hold_above_(lego.lv, lego.lv_floor)   # clamps the parameter itself at its floor, in place
+        weights = torch.exp(-lv).detach()
+    else:
+        weights = torch.ones_like(cells)
+    return (weights * cells).sum() / weights.sum()
 
 
-def _psd_loss_fp32(lego, base: Tensor, ds_t, pdgid_idx: Tensor, model, z=None) -> Tensor:
-    """Computes ``L_fm`` as the module docstring has it, on fp32 inputs; arguments as in ``psd_loss``."""
-    s0, t0, d, tgt = _rung_targets(lego, model, ds_t, pdgid_idx, base, z)
-    field = _ladder_inputs(lego, ds_t, pdgid_idx, model)[0]
-    return ladder_error(lego, field(s0, t0, d=d), tgt, ds_t, latent=z is not None)
+def _mean_over_generated(sq: State, ds_t: DataStruct) -> Tensor:
+    """Returns the mean of ``sq`` over the channels of the generated tokens and the latent. Part of ``map_loss``."""
+    gen   = generated_mask(ds_t)
+    total = (sq.x * gen).sum() + sq.z.sum()
+    count = gen.sum() * sq.x.shape[-1] + sq.z.numel()
+    return total / count.clamp(min=1)
 
 
-def _rung_targets(lego, model, ds_t, pdgid_idx: Tensor, base: Tensor, z) -> tuple[State, Tensor, Tensor, State]:
-    """Draws one rung per event and returns ``(s0, t0, d, target)`` as the module docstring has them.
+# ---- the rungs k, steps 2**-k ----------------------------------------------------------------------------------------
 
-    The anchor's events and the others take their teachers in passes of their own, split on the CPU (no host-device
-    sync). ``model`` is the batch's field: a ``Packer`` places each pass's events anew, any other field gives way to
-    the plain ``lego.model`` (split mode's pieces are cut from the whole batch).
+def rung(n_steps: int) -> int:
+    """Returns the rung ``k = log2 n`` of the step ``1 / n``; ``n`` is a power of 2.
+
+    Shared by ``map_targets`` and ``longest_rung``.
     """
-    short = _rungs(lego)[1]
-    with torch.no_grad():
-        k_cpu  = _uniform_rung(short, len(base), top_rung(lego))
-        d      = 2.0 ** -upload(k_cpu, base.device).to(base.dtype)
-        t0     = (torch.rand_like(d) * (1.0 / d).round()).floor() * d              # on the grid of d
-        s0     = _on_path(lego, base, ds_t, z, t0)                                 # s_{t0}
-        s_end  = s0
-        anchor = k_cpu.squeeze(-1) == short
-        for rows, teacher in ((anchor, _anchor_end), (~anchor, _half_steps_end)):
-            r_cpu = rows.nonzero().squeeze(-1)
-            if r_cpu.numel():
-                r = upload(r_cpu, base.device)
-                sub = model.on(r_cpu) if isinstance(model, Packer) else lego.model
-                field, man, gen = _ladder_inputs(lego, ds_t[r], pdgid_idx[r], sub)
-                e = teacher(lego, field, man, gen, State(s0.x[r], s0.z[r]), t0[r], d[r])
-                s_end = State(s_end.x.index_copy(0, r, e.x), s_end.z.index_copy(0, r, e.z))
-        tgt    = StateManifold(lego.model.manifold).logmap(s0, s_end) / d
-    return s0, t0, d, tgt
+    return n_steps.bit_length() - 1
 
 
-def _anchor_end(lego, field, man, gen: Tensor, s0: State, t0: Tensor, d: Tensor) -> State:
-    """Returns the anchor's ``s_end``: the instantaneous velocity solved over [t0, t0 + d] (module docstring).
-
-    The anchor is one rung, one ``d``: the solver's steps run on a clock ``tau`` from 0 to ``d`` that all its events
-    share, and each event's ``t0`` is added inside the field.
-    """
-    n, step = lego.rc.psd_steps, STEPS[lego.rc.psd_method]
-    h, zero = d[0, 0] / n, torch.zeros_like(t0)
-    velocity = lambda s, tau, **_: field(s, t0 + tau, d=zero)
-    s = s0
-    for i in range(n):
-        s = update_generated(s, step(velocity, man, s, h * i, h * (i + 1)), gen)
-    return s
-
-
-def _half_steps_end(lego, field, man, gen: Tensor, s0: State, t0: Tensor, d: Tensor) -> State:
-    """Returns a larger rung's ``s_end``: two half steps of the map at d/2 (module docstring)."""
-    half  = d / 2
-    s_mid = update_generated(s0, man.expmap(s0, half * field(s0, t0, d=half)), gen)
-    return update_generated(s_mid, man.expmap(s_mid, half * field(s_mid, t0 + half, d=half)), gen)
-
-
-# ---- plumbing ------------------------------------------------------------------------------------------------------
-
-def _ladder_inputs(lego, ds_t, pdgid_idx: Tensor, model):
-    """Returns ``(field, man, gen)``: the field and the manifold's maps on a ``State``, the generated tokens (B, L, 1).
-
-    The field is ``model`` with the batch's masks, token types and species (``BatchField``).
-    """
-    mask = ds_t.m.full
-    field = BatchField(model, mask, ds_t.am.full, lego.types_embd[:, :mask.shape[1]], pdgid_idx)
-    return field, StateManifold(lego.model.manifold), field.gen
-
-
-def top_rung(lego) -> int:
-    """Returns the rung of the longest step drawn now, ``top``: training draws the rungs top, ..., short.
+def longest_rung(lego) -> int:
+    """Returns the rung of the longest step sampled now; training samples the rungs from it to the shortest step's.
 
     ```
-    long, short = the rungs of psd_long_n_steps and psd_short_n_steps (``_rungs``)
-    f     = global_step / the run's optimizer steps          (the count the LR schedule runs on)
-    top   = short - floor((short - long) min(1, f / u))       u = psd_unlock: the shortest steps first
+    k_long, k_short = the rungs of psd_long_n_steps and psd_short_n_steps
+    progress = global_step / the run's optimizer steps              (the count the LR schedule runs on)
+    unlocked = floor((k_short - k_long) min(1, progress / psd_unlock))
+    k_now    = k_short - unlocked                                   the shortest steps first
     ```
-    ``long`` (every rung) in validation and without the curriculum (u = 0).
+
+    In validation and without the curriculum (``psd_unlock`` 0) it is ``k_long``: every rung.
+
+    Used for teaching the short steps first, as the longer ones are learned from them (e.g. ``map_targets``).
     """
-    (long, short), u = _rungs(lego), lego.rc.psd_unlock
-    if u <= 0 or not lego.training:
-        return long
-    f = lego.global_step / lego.trainer.estimated_stepping_batches
-    return short - int((short - long) * min(1.0, f / u))
-
-
-def _rungs(lego) -> tuple[int, int]:
-    """Returns the rungs ``k = log2 n`` of the longest and the shortest step, ``n`` = psd_long_n_steps and
-    psd_short_n_steps (powers of 2)."""
-    return lego.rc.psd_long_n_steps.bit_length() - 1, lego.rc.psd_short_n_steps.bit_length() - 1
-
-
-def _uniform_rung(short: int, n: int, top: int) -> Tensor:
-    """Samples one rung ``k`` for each of ``n`` events, uniform on {top, ..., short}: (n, 1) int64, on the CPU.
-
-    One draw of the same shape for every ``top``, so the curriculum leaves the random stream as it is.
-    """
-    return torch.randint(top + 1, short + 2, (n, 1)) - 1
-
-
-def _on_path(lego, base: Tensor, ds_t, z, t0: Tensor) -> State:
-    """Returns the state at ``t0``: the tokens on the training path, the latent on its straight path.
-
-    The tokens' path runs from ``base`` to the data. The latent's is ``z_0 + t0 (z_1 - z_0)`` for ``z = (z_0, z_1)``;
-    without a latent (``z`` None) it is the empty one (B, 0).
-    """
-    x_t = lego.ps.sample(base, ds_t.f.model_in.float(), t0.squeeze(-1)).x_t
-    z_t = no_latent(t0) if z is None else z[0] + t0 * (z[1] - z[0])
-    return State(x_t, z_t)
-
-
-def _mean_squared_error(pred: State, tgt: State, cells: Tensor, latent: bool) -> Tensor:
-    """Returns the mean of ``|pred - tgt|**2`` over the channels of the tokens ``cells`` (B, L, 1) and the latent.
-
-    The latent's entries count only with ``latent``.
-    """
-    err, n = ((pred.x - tgt.x) ** 2 * cells).sum(), cells.sum() * pred.x.shape[-1]
-    if latent:
-        err, n = err + ((pred.z - tgt.z) ** 2).sum(), n + pred.z.numel()
-    return err / n.clamp(min=1)
+    k_long, k_short = rung(lego.rc.psd_long_n_steps), rung(lego.rc.psd_short_n_steps)
+    if lego.rc.psd_unlock <= 0 or not lego.training:
+        return k_long
+    progress = lego.global_step / lego.trainer.estimated_stepping_batches
+    unlocked = int((k_short - k_long) * min(1.0, progress / lego.rc.psd_unlock))
+    return k_short - unlocked

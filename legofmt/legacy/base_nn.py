@@ -7,13 +7,10 @@ configs and checkpoints still run unchanged: the moment-matched MLP head and no 
 ``base/nn_fit.py`` reach each of them in one line (``if not rc.base_head_lik``).
 """
 
-from dataclasses import replace   # temporary, as ot_couple: for the last lines of this file
-
 import torch
 from torch import Tensor, nn
 
 from legofmt.base.nn import BaseHead
-from legofmt.base.ot_coupling import ot_couple
 from legofmt.data.struct import DataStruct
 
 
@@ -285,30 +282,3 @@ def pretrain_moment_head(flow, batches, steps: int) -> float:
     flow.base_head.requires_grad_(False)
     flow._base_head_loss = None
     return last_loss
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-class LegacyBaseDist:
-    """What ``LEGOLtng``, its training step and ``scripts/train.py`` still expect of the base."""
-
-    def gen_base_wrapper(self, ds_t, all_forward=False, rng=None):   # in training with the OT coupling
-        ds_t = DataStruct.of(ds_t)
-        x0   = super().gen_base_wrapper(ds_t, all_forward, rng)
-        if self.rc.ot_coupling and self.model.training:
-            x0 = ot_couple(x0.detach(), ds_t, self.rc.manifold, self.rc.ot_coupling)
-        return x0
-
-    def _pretrain_base_if_needed(self):
-        from legofmt.base.nn_fit import pretrain_base_if_needed
-        rc, self.rc = self.rc, replace(self.rc, ot_coupling=False)   # the fit needs no coupling
-        try: pretrain_base_if_needed(self)
-        finally: self.rc = rc
-
-    def base_head_params(self, ds_t):
-        return self.run_base_head(ds_t)
-
-    def _edep_whiten(self, f, ds_t, inverse=False, drawn=False):
-        return self._whiten_edep_with_prior(f, ds_t, inverse, prior_is_set=drawn)
-
-    _draw_prior = property(lambda self: self._sample_prior, lambda self, f: setattr(self, "_sample_prior", f))

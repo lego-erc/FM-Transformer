@@ -99,9 +99,6 @@ def hold_above_(lv: Tensor, floor) -> Tensor:
     return lv
 
 
-held = hold_above_   # temporary: cfm/flow_map.py and main/train_step.py still use the old name
-
-
 # ---- plumbing --------------------------------------------------------------------------------------------------------
 
 def _detach_where_pole(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:

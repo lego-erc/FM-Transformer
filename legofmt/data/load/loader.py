@@ -18,7 +18,6 @@ from torch import Tensor
 from torch.utils.data import BatchSampler, DataLoader, DistributedSampler, RandomSampler, SequentialSampler
 
 from legofmt.data.load.packed import EventView
-from legofmt.data.struct import smallest_bucket  # noqa: F401  temporary: modules.py, train_step.py import it from here
 from legofmt.numerics import ceil_div
 
 PACK_FILL        = 0.97   # a pack batch's tokens fill at most this share of its rows' slots (cfm/packing.py)
@@ -124,7 +123,6 @@ class LengthBucketBatchSampler(ShuffledBatchSampler):
 
     def __init__(self, lengths: Tensor, buckets, bs: int, max_tokens: int | None = None, min_batches: int = 0,
                  seq_delta: int | None = None, **kwargs) -> None:
-        seq_delta = kwargs.pop("pack_delta", seq_delta)   # temporary: the old name, from main/modules.py
         super().__init__(len(lengths), bs, **kwargs)
         self.packed = seq_delta is not None
         buckets     = torch.as_tensor(buckets)
@@ -271,9 +269,3 @@ def epoch_seed(seed: int, epoch: int) -> int:
     """
     digest = hashlib.blake2b(f"{seed}:{epoch}".encode(), digest_size=8).digest()
     return int.from_bytes(digest, "big") >> 1
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-def event_lengths(ds):
-    return ds.lengths

@@ -96,5 +96,3 @@ class CubeTrace:
         p, x = cc.split(3, dim=-1)
         t    = exit_time(p, x, self.cuboid_dim.to(x))
         return torch.cat((p, x + p * t), dim=-1)
-
-    exit_across_edge = staticmethod(moved_to_exit_face)   # temporary: main/generate.py still uses the old name

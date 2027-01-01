@@ -1,12 +1,12 @@
-"""Tests for the training time ``t`` (``main/train_step.py``): SD3 mode sampling and the power shift ``t_dist_shift``."""
+"""The training time ``t`` (``cfm/path_sampler.py``): SD3 mode sampling and the power shift ``t_dist_shift``."""
 
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from test_helpers import _fake_batch, _tiny_config
 from legofmt.main.modules import LEGOLtng
+from test_helpers import _fake_batch, _tiny_config
 
 
 def _times(**model_conf) -> tuple[torch.Tensor, torch.Tensor]:
@@ -28,7 +28,7 @@ def test_shift_is_a_power_of_the_sd3_time(k) -> None:
 
 def test_shift_runs_in_the_recipe_path() -> None:
     """The shifted SD3 time is the recipe's own path, not the legacy sampler's."""
-    with patch.object(LEGOLtng, "_sample_t_options", side_effect=AssertionError("legacy path")):
+    with patch("legofmt.main.train_step.sample_t_options", side_effect=AssertionError("legacy path")):
         _times(t_dist="sd3", t_dist_scale=0.0, t_dist_shift=0.7)
 
 
@@ -39,6 +39,12 @@ def test_shift_applies_to_the_legacy_sm_norm_time() -> None:
     t = model._sample_t(ds)
     torch.manual_seed(0)
     assert torch.equal(t, torch.sigmoid(torch.randn_like(ds.f.d)) ** (1 / 0.7))
+
+
+def test_an_unknown_distribution_is_refused() -> None:
+    """At once: ``_sample_t`` would find it in the first training step only, after the base head's fit."""
+    with pytest.raises(ValueError, match="t_dist"):
+        LEGOLtng(_tiny_config(t_dist="sd33"))
 
 
 @pytest.mark.parametrize("k", [0.0, -0.5])

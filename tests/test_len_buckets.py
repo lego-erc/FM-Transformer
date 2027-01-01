@@ -6,7 +6,9 @@ a batch must not change the output of any real token.
 
 from __future__ import annotations
 
+import inspect
 import warnings
+from itertools import combinations
 from types import SimpleNamespace
 
 import pytest
@@ -15,12 +17,11 @@ from torch.utils.data import DistributedSampler
 
 from legofmt.cfm.bucketing import cheapest_groups
 from legofmt.cfm.packing import PackedRows, first_fit_decreasing
+from legofmt.config import resolve_legoltng_config, resolve_len_buckets
 from legofmt.data.load.loader import LengthBucketBatchSampler, merge_sparse
 from legofmt.data.struct import DataStruct
 from legofmt.main.modules import LEGOLtng
-from legofmt.config import resolve_legoltng_config, resolve_len_buckets
 from legofmt.multiplicity.training import MultModelLtng
-
 from test_geom_encoder import _model as _geom_model
 from test_helpers import _fake_batch, _mult_config, _tiny_config
 
@@ -37,7 +38,7 @@ def _config(dl=None, odeint=None, step_cond: bool = False, **model_conf) -> dict
 
 
 def _muon_cosine() -> dict:
-    return {"opt": "muon", "lr": 1e-3, "scheduler": {"cls": "warmup_cosine", "total_steps": 1000, "warmup_frac": 0.1}}
+    return {"opt": "muon", "lr": 1e-3, "scheduler": {"cls": "warmup_cosine", "warmup_frac": 0.1}}
 
 
 def _ragged_batch(n_out=N_OUT, edep_generated: bool = False, L: int = L_MAX) -> DataStruct:
@@ -87,7 +88,8 @@ def test_velocity_is_unchanged_by_trimming_the_padding() -> None:
 # ---------------------------------------------------------------- configuration
 
 def test_auto_buckets_are_four_per_octave_up_to_max_seq_l() -> None:
-    assert resolve_len_buckets("auto", 134) == (8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 134)
+    assert resolve_len_buckets("auto", 134) == (
+        8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 134)
     assert resolve_len_buckets("auto", 28) == (8, 10, 12, 14, 16, 20, 24, 28)
     assert resolve_len_buckets("auto", 8) == (8,)
 
@@ -110,8 +112,10 @@ def test_config_resolves_len_keys() -> None:
 
 
 @pytest.mark.parametrize("dl, match", [({"len_mode": "bin"}, "len_mode"), ({"len_split": 4}, "len_split"),
-                                       ({"len_mode": "pack"}, "len_max_tokens")],
-                         ids=["unknown_len_mode", "len_split_must_divide_bs", "pack_needs_len_max_tokens"])
+                                       ({"len_mode": "pack"}, "len_max_tokens"),
+                                       ({"len_mode": "group", "len_buckets": None}, "len_buckets")],
+                         ids=["unknown_len_mode", "len_split_must_divide_bs", "pack_needs_len_max_tokens",
+                              "len_mode_needs_len_buckets"])
 def test_bad_len_keys_raise(dl, match) -> None:
     with pytest.raises(ValueError, match=match):
         resolve_legoltng_config(_config(dl={"len_buckets": "auto", **dl}))
@@ -138,14 +142,17 @@ def _by_length(ds: DataStruct) -> DataStruct:
 @pytest.mark.parametrize("n_out, width, pieces", [
     (N_OUT, 8, [(slice(0, 3), 6), (slice(3, 6), 8)]),       # lengths 4,5,8,6,4,5 -> 4,4,5 | 5,6,8
     ((1, 2, 1, 2), 6, [(slice(0, 2), 4), (slice(2, 4), 6)]),  # longest 5: the batch is trimmed to bucket 6
-    ((1, 2, 1), 6, [(slice(0, 3), 6)]),                       # a final batch len_split does not divide: whole, unsorted
+    ((1, 2, 1), 6, None),                                     # a final batch len_split does not divide: whole, unsorted
 ], ids=["sorted_equal_pieces", "trimmed_to_longest_bucket", "short_final_batch_whole"])
 def test_split_sorts_and_cuts_equal_pieces_at_their_buckets(n_out, width, pieces) -> None:
     model = _model(_config(dl={"len_buckets": [4, 6], "len_split": 2}))
-    ds, got = model._len_pieces(_ragged_batch(n_out))
-    lengths = ds.am.full.sum(1).tolist()
-    assert got == pieces and ds.am.full.shape[1] == width
-    assert len(pieces) == 1 or lengths == sorted(lengths)     # a split batch is cut in length order
+    ds, layout = model._length_bucket(_ragged_batch(n_out))
+    lengths = ds.lengths.tolist()
+    assert ds.am.full.shape[1] == width and lengths == ds.am.full.sum(1).tolist()
+    if pieces is None:
+        assert layout is None
+    else:
+        assert layout.pieces == pieces and lengths == sorted(lengths)     # a split batch is cut in length order
 
 
 # ---------------------------------------------------------------- split training step
@@ -249,19 +256,23 @@ def test_pack_step_matches_the_unpacked_step(flow_map: bool, frac: float, len_pa
         torch.testing.assert_close(grad_k[n], grad_p[n], rtol=1e-4, atol=1e-6, msg=n)
 
 
-def test_pack_validation_loss_matches_the_unpacked_one() -> None:
-    """Validation packs too: its flow-map term's teacher passes then come in padded shapes as in training."""
+@pytest.mark.parametrize("L", [8, 7], ids=["batch_at_its_bucket", "batch_shorter_than_its_bucket"])
+@pytest.mark.parametrize("dl", [{"len_mode": "pack", "len_pack": 8, "len_max_tokens": 64}, {"len_split": 2}],
+                         ids=["pack", "split"])
+def test_validation_loss_matches_the_unpacked_one(dl: dict, L: int) -> None:
+    """Validation runs in the layout of the training too: its flow-map term's teacher passes then come in the same
+    padded shapes. ``val_conf.val_data`` can be padded to fewer tokens than the bucket of its longest event."""
     extra = dict(step_cond=True, learned_loss_weights=True, edep_cell=True, psd_fac=0.5, psd_short_n_steps=8)
     plain = _model(_config(**extra))
-    pack = _model(_config(dl={"len_buckets": [8], "len_mode": "pack", "len_pack": 8, "len_max_tokens": 64}, **extra))
-    ds, calls = _ragged_batch(PACK_OUT, edep_generated=True), []
-    pack.model.register_forward_pre_hook(lambda mod, args, kwargs: calls.append("pack" in kwargs), with_kwargs=True)
+    laid_out = _model(_config(dl={"len_buckets": [5, 8], **dl}, **extra))
+    ds, calls = _by_length(_ragged_batch([min(n, L - 3) for n in (*PACK_OUT, 3)], edep_generated=True, L=L)), []
+    laid_out.model.register_forward_pre_hook(lambda mod, args, kwargs: calls.append("pack" in kwargs), with_kwargs=True)
     losses = []
-    for m in (plain, pack):
+    for m in (plain, laid_out):
         torch.manual_seed(1)
         with torch.no_grad():
             losses.append(m._step(ds, 0))
-    assert calls and all(calls)
+    assert calls and all(packed == (laid_out.rc.len_mode == "pack") for packed in calls)
     torch.testing.assert_close(losses[1], losses[0], rtol=1e-5, atol=1e-6)
 
 
@@ -271,7 +282,7 @@ def test_pack_sampler_fills_batches_to_the_token_budget() -> None:
     lengths = torch.randint(4, 13, (1003,), generator=torch.Generator().manual_seed(0))
     buckets, world, delta = (8, 12), 2, -1
     samplers = [LengthBucketBatchSampler(lengths, buckets, bs=4, seed=7, rank=r, world_size=world, max_tokens=64,
-                                         pack_delta=delta) for r in range(world)]
+                                         seq_delta=delta) for r in range(world)]
     per_rank = [list(s) for s in samplers]
     assert len(per_rank[0]) == len(per_rank[1]) == len(samplers[0])
     seen = torch.tensor([i for b in per_rank for batch in b for i in batch])
@@ -293,7 +304,7 @@ def test_pack_sampler_warns_when_over_one_percent_are_not_packed(n_long: int, wa
     model._train_ds = SimpleNamespace(lengths=torch.tensor([5] * (100 - n_long) + [8] * n_long))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        model._bucket_sampler()
+        model._batch_sampler()
     text = [str(w.message) for w in caught if "len_pack" in str(w.message)]
     assert text == ([f"dl_conf.len_pack=6 leaves 2.0% of the training events (3.2% of their tokens) unpacked: they "
                      f"train in length-bucket batches as in len_mode group. len_pack 8 packs 99 %."] if warns else [])
@@ -411,7 +422,6 @@ def test_packed_generation_refuses_geom_encoder() -> None:
 
 
 def test_cheapest_groups_minimise_tokens_plus_a_cost_per_solve() -> None:
-    from itertools import combinations
     buckets = torch.tensor([8, 10, 12, 14, 16, 20])
     assert cheapest_groups(torch.tensor([100, 100]), buckets[:2], 0).tolist() == [0, 1]
     assert cheapest_groups(torch.tensor([100, 100]), buckets[:2], 10 ** 6).tolist() == [1]
@@ -444,6 +454,16 @@ def test_generation_buckets_by_length_unless_switched_off(monkeypatch, odeint, n
     model.model.register_forward_pre_hook(lambda mod, args: seen.add(args[0].shape[1]))
     out = model(_ragged_batch(n_out, L=16))
     assert seen == lengths and out[0].shape[:2] == (len(n_out), 16)
+
+
+def test_masks_changed_after_a_solve_are_counted_again() -> None:
+    model, ds = _model(), _ragged_batch()
+    whole = DataStruct(ds.f.full, ds.m.full.clone(), ds.am.full.clone())
+    ds.m.full[:, 4:], ds.am.full[:, 4:] = 0, False
+    base = model.gen_base_wrapper(whole)
+    model.solve(ds, x_init=base)
+    ds.m.full.copy_(whole.m.full), ds.am.full.copy_(whole.am.full)
+    torch.testing.assert_close(model.solve(ds, x_init=base), model.solve(whole, x_init=base))
 
 
 def test_generation_buckets_set_after_construction_take_effect() -> None:
@@ -492,10 +512,10 @@ def test_merge_sparse_fills_every_bucket_in_use(counts, need, to) -> None:
 
 def test_the_pack_bucket_is_never_merged() -> None:
     """``len_buckets: auto`` merges sparse buckets into longer ones, but not the pack bucket: merged into the sparse
-    buckets above it, every short event was batched unpacked (P4, 09.12: 665 events per batch, no pack batch)."""
+    buckets above it, every short event would be batched unpacked."""
     lengths = torch.cat((torch.randint(4, 9, (1000,), generator=torch.Generator().manual_seed(0)),
                          torch.tensor([10, 15])))
-    s = LengthBucketBatchSampler(lengths, (8, 12, 16), bs=4, max_tokens=64, min_batches=16, pack_delta=-1)
+    s = LengthBucketBatchSampler(lengths, (8, 12, 16), bs=4, max_tokens=64, min_batches=16, seq_delta=-1)
     assert (s.bucket_of[:1000] == 0).all() and s.n_batches[0] > 0
     assert s.bucket_of[1000:].tolist() == [2, 2]   # the longer buckets still merge among themselves
 
@@ -519,13 +539,12 @@ def test_auto_buckets_are_fitted_to_the_dataset(spec, counts) -> None:
     cfg["config"]["dl_conf"].update(bs=6, len_buckets=spec, len_mode="group")
     model = LEGOLtng(cfg)
     model._train_ds = SimpleNamespace(lengths=torch.tensor([8] * 200 + [10] * 200 + [16] * 3))
-    assert model._bucket_sampler().counts.tolist() == counts
+    assert model._batch_sampler().counts.tolist() == counts
 
 
 def test_group_sampler_lists_one_batch_at_a_time() -> None:
     """The sampler yields an epoch's batches one at a time: listed up front, an epoch is 16M Python ints for the Ar
     cube."""
-    import inspect
     sampler = LengthBucketBatchSampler(torch.tensor([4] * 8 + [8] * 8), (4, 8), bs=4, seed=0)
     assert inspect.isgenerator(iter(sampler))
     batches = list(sampler)
@@ -587,9 +606,8 @@ def test_pinned_batch_is_contiguous_and_unchanged() -> None:
                                 {"len_buckets": "auto", "len_mode": "split", "len_split": 2}],
                          ids=["group", "off", "split"])
 def test_schedule_spans_the_real_step_count_in_every_mode(dl) -> None:
-    """``configure_optimizers`` rebuilds the schedule over Lightning's step estimate and applies the warmup to the base
-    LR once. Group mode's step count is not ``dataset_size / bs``, and ``run.dataset_size`` is hand-written in every
-    mode (it must be the post-filter count); a schedule shorter than the run would walk the cosine LR back up."""
+    """``configure_optimizers`` builds the schedule over the trainer's step count, which depends on the mode, and
+    applies the warmup to the base LR once. A schedule shorter than the run would walk the cosine LR back up."""
     cfg = _config(dl=dl)
     cfg["config"]["opt_conf"] = _muon_cosine()
     model = LEGOLtng(cfg)

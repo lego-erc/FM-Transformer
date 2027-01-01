@@ -52,7 +52,7 @@ def _run(monkeypatch) -> tuple[_BruteLap, torch.Tensor]:
     model.on_fit_start()
     model.train()
     torch.manual_seed(0)
-    model.gen_base_wrapper(_batch())
+    model._paths(_batch())
     return lap, _batch().f.out_p[..., -1]
 
 

@@ -2,19 +2,20 @@
 epoch, one shard in memory at a time."""
 
 import json
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 
 import lightning as ltng
 import torch
 
-from test_helpers import _tiny_config, packed_prep, write_two_dirs
 from legofmt.data.load.packed import PackedData, load_dataset
 from legofmt.main.modules import LEGOLtng
+from test_helpers import _tiny_config, packed_prep, write_two_dirs
 
 
 def _write_shards(tmp_path, n=2):
-    """Splits ``write_two_dirs``' packed file into ``n`` shards; returns the sharded dir, the whole one, the shards' events."""
+    """Splits ``write_two_dirs``' packed file into ``n`` shards; returns both directories and the shards' events."""
     _, pk, _ = write_two_dirs(tmp_path)
     whole = PackedData.from_dict(torch.load(pk / "data_packed.pt", weights_only=False))
     d = tmp_path / "sharded"
@@ -32,7 +33,8 @@ def test_a_shard_loads_its_events(tmp_path) -> None:
     whole = load_dataset(str(pk), prep=packed_prep())
     for k, idx in enumerate(parts):
         a, b = load_dataset(str(d), prep=packed_prep(), shard=k), whole.select(idx)
-        assert all(torch.allclose(getattr(a, f), getattr(b, f), rtol=0, atol=0, equal_nan=True)   # pad_e0: NaN at full length
+        # equal_nan: pad_e0 is NaN at full length
+        assert all(torch.allclose(getattr(a, f), getattr(b, f), rtol=0, atol=0, equal_nan=True)
                    for f in ("prefix", "tokens", "offsets", "pad_e0"))
 
 
@@ -58,17 +60,27 @@ def test_each_epoch_trains_on_its_shard(tmp_path) -> None:
 
 def test_a_sharded_loader_does_not_keep_its_workers(tmp_path) -> None:
     d, pk, _ = _write_shards(tmp_path)
-    for data, persistent in ((d, False), (pk, True)):   # made anew every epoch: pinned + persistent is unstable (pytorch#91252)
+    for data, persistent in ((d, False), (pk, True)):   # made anew every epoch, where persisting is unstable (#91252)
         model = _tiny_model(data)
-        model.rc.dl_conf["num_workers"] = 2
+        model.rc = replace(model.rc, num_workers=2)
         model.setup()
         assert model._make_loader(model._train_ds, shuffle=True).persistent_workers is persistent
+
+
+def test_the_last_shard_has_left_when_the_next_is_read(tmp_path) -> None:
+    """Lightning holds the old loaders until the new ones are made; they no longer hold the events."""
+    d, _, _ = _write_shards(tmp_path)
+    model   = _tiny_model(d)
+    loaders = model.train_dataloader(), model.val_dataloader()
+    events  = weakref.ref(model._train_ds.ds)
+    model._trainer = SimpleNamespace(current_epoch=1)
+    model.setup()
+    assert loaders and events() is None
 
 
 def test_conditioning_is_standardised_by_the_first_shard_only(tmp_path) -> None:
     d, _, parts = _write_shards(tmp_path)
     model = _tiny_model(d, cond_pool=True)
-    model.rc = replace(model.rc, state_dict=None)   # a fresh field: setup standardises its conditioning
     pool, seen = model.model.vf.cond_pool, []
     standardise = pool.standardise_by
     pool.standardise_by = lambda values: (seen.append(len(values)), standardise(values))   # both shards: one Density

@@ -18,7 +18,8 @@ import torch
 from legofmt.cfm.geom_encoder import GeomEncoder
 from legofmt.config import resolve_legoltng_config
 from legofmt.geometry.material import interaction_length_mm, radiation_length_mm
-from legofmt.main.modules import LEGOLtng, flow_checkpoint   # temporary: until main/checkpoint.py is there
+from legofmt.main.checkpoint import flow_checkpoint
+from legofmt.main.modules import LEGOLtng
 from test_helpers import GEOM, _fake_batch, _tiny_config, _vf_kwargs, _wake_time_gains
 
 W, SI = GEOM["layers"]

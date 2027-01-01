@@ -1,4 +1,4 @@
-"""Offline tests of :class:`legofmt.legacy.reflow.GenerateOutDirect` and ``GenerateIn``, end to end on tiny checkpoints
+"""Offline tests of :class:`legofmt.legacy.direct.GenerateOutDirect` and ``GenerateIn``, end to end on tiny checkpoints
 written to disk (no HF download) and a synthetic ``cond``."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import torch
 
 from test_helpers import _gun_cond, _save_flow_ckpt, _save_mult_ckpt
 from legofmt.data.struct import _F
-from legofmt.legacy.reflow import GenerateOutDirect as GenerateOut, LEGOLtngDirect
+from legofmt.legacy.direct import GenerateOutDirect as GenerateOut, LEGOLtngDirect
 from legofmt.main.generate import GenerateIn, mult_energy_scale
 
 
