@@ -193,6 +193,23 @@ def test_validation_rolls_out_with_the_token() -> None:
     assert m._val_sums[0].tolist() == [0.0, 0.0, 16.0]
 
 
+def test_validation_repeats_and_leaves_the_training_noise() -> None:
+    """The same weights sample the same counts at every check, and validation does not shift the training noise."""
+    m = _model(passthrough_head=True)
+    in_tok, counts, _ = _count_batch(m, n=64)
+    idx = torch.full((64,), 2, dtype=torch.long)
+    before, sums = torch.get_rng_state(), []
+    for _ in range(2):
+        m.on_validation_epoch_start()
+        m.validation_step((in_tok, counts, idx), 0)
+        sums.append(m._val_sums[0].clone())
+        torch.rand(1)
+    assert torch.equal(*sums)
+    torch.set_rng_state(before)
+    m.validation_step((in_tok, counts, idx), 0)
+    assert torch.equal(torch.get_rng_state(), before)
+
+
 def test_deep_head_is_residual_and_configurable() -> None:
     m = _model(passthrough_head=True, passthrough_depth=2, passthrough_dim=32)
     assert isinstance(m.pt_head, ResidualHead)

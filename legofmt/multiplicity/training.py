@@ -62,10 +62,15 @@ class MultTraining(Trainable):
         that holds the compiled training step. It runs in fp32, as in ``GenerateOut``: bf16's rounding of the count
         logits, which reach ~100, moves the mean counts by as much as the errors being tracked.
 
+        A batch gets the same noise at every check, and the training noise stays untouched.
+
         Used for seeing errors in the generated counts that the loss does not show (Lightning).
         """
         in_tok, counts, pdgid_in_idx, *_ = batch   # a ``MultBatch``
-        with torch.compiler.set_stance("force_eager"), torch.autocast(in_tok.device.type, enabled=False):
+        dev = in_tok.device
+        with (torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []),
+              torch.compiler.set_stance("force_eager"), torch.autocast(dev.type, enabled=False)):
+            torch.manual_seed(int(batch_idx) + 2**32 * self.global_rank)
             pt_mask = self.sample_passthrough(in_tok, pdgid_in_idx)
             sampled = self(in_tok, pdgid_in_idx, pt_mask=pt_mask)
         self._val_sums[0] += sampled.sum(0)
