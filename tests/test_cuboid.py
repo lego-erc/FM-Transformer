@@ -15,19 +15,19 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from legofmt.data.write.norm import DataPrep
+from legofmt.config import resolve_legoltng_config
 from legofmt.data.struct import DataStruct, _F, _M
+from legofmt.data.write.norm import DataPrep
+from legofmt.data.write.pack import concat, pack
 from legofmt.geometry.geom_trafos import GeomTrafos
 from legofmt.geometry.material import radiation_length_gcm2
-from legofmt.geometry.raytracing_proj import CubeTrace
+from legofmt.geometry.raytracing_proj import CubeTrace, moved_to_exit_face
 from legofmt.geometry.symmetry_projections import CubeSymmetry, CuboidSymmetry
 from legofmt.legacy.dataset import PaddedData
-from legofmt.data.write.pack import concat, pack
 from legofmt.main.generate import GenerateOut
 from legofmt.main.modules import LEGOLtng
-from legofmt.config import resolve_legoltng_config
 from legofmt.multiplicity.model import MultModel
-from test_helpers import MANIFOLD, _flow_config, _gun_cond, _pt_mult_config, _save_mult_ckpt
+from test_helpers import _flow_config, _gun_cond, _prep_config, _pt_mult_config, _save_flow_ckpt, _save_mult_ckpt
 from test_helpers import _head_batch as _batch, _head_config as _config
 
 SLAB = [10.0, 100.0, 100.0]
@@ -39,6 +39,12 @@ def test_raytrace_exits_the_cuboid() -> None:
     out = CubeTrace(SLAB)(torch.cat((p, x), -1))[..., 3:]
     # straight through the thin axis; and out of the +y side face at x = -3
     assert torch.allclose(out, torch.tensor([[5.0, 30.0, 0.0], [-3.0, 50.0, 0.0]]), atol=1e-4)
+
+
+@pytest.mark.parametrize("y", [50.0, -50.0])
+def test_raytrace_along_an_edge_leaves_at_its_other_end(y: float) -> None:
+    """The momentum has no component along y: neither y face stops the particle, on whichever edge it flies."""
+    assert CubeTrace()(torch.tensor([[1.0, 0.0, 0.0, -50.0, y, 0.0]]))[0, 3:].tolist() == [50.0, y, 0.0]
 
 
 def test_raytrace_cube_box_is_the_old_cube_trace() -> None:
@@ -61,7 +67,7 @@ def test_an_exit_point_across_an_edge_is_mirrored_onto_the_face_the_momentum_lea
     want = u.clone()
     want[0] = F.normalize(torch.tensor([0.97, 1.0, 0.2]), dim=-1)
     want[1] = F.normalize(torch.tensor([-0.97, 1.0, 0.2]), dim=-1)
-    assert torch.allclose(CubeTrace().exit_across_edge(p, u), want, atol=1e-6)
+    assert torch.allclose(moved_to_exit_face(p, u), want, atol=1e-6)
 
 
 def _across_edge(p: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
@@ -75,11 +81,8 @@ def _across_edge(p: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
 
 def test_generate_leaves_no_exit_point_across_an_edge(tmp_path) -> None:
     """An untrained flow puts exit points and momenta at random, so some land across an edge; none is left."""
-    cfg = _flow_config()
     torch.manual_seed(0)
-    m = LEGOLtng({"state_dict": {}, "config": cfg})
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, tmp_path / "flow.pt")
-    gen = GenerateOut(str(tmp_path / "flow.pt"), str(_save_mult_ckpt(tmp_path)), device="cpu")
+    gen = GenerateOut(str(_save_flow_ckpt(tmp_path)), str(_save_mult_ckpt(tmp_path)), device="cpu")
     with torch.no_grad():
         sols, _, attn = gen(_gun_cond(22, batch=512))
     out = _F(sols)
@@ -89,10 +92,7 @@ def test_generate_leaves_no_exit_point_across_an_edge(tmp_path) -> None:
 
 
 def _prep(cuboid_dim=None) -> DataPrep:
-    cfg = {"cutoff_mev": 10.0, "max_energy": 300.0, "manifold": MANIFOLD, "proj_ray": True}
-    if cuboid_dim is not None:
-        cfg["cuboid_dim"] = cuboid_dim
-    return DataPrep(cfg)
+    return DataPrep(_prep_config(max_energy=300.0, proj_ray=True, cuboid_dim=cuboid_dim))
 
 
 def _slab_event() -> tuple[torch.Tensor, torch.Tensor]:
@@ -119,12 +119,8 @@ def test_prep_cube_box_matches_the_default() -> None:
 
 
 def test_generate_preps_the_incoming_like_prep(tmp_path) -> None:
-    cfg = _flow_config()
-    cfg["model_conf"]["cuboid_dim"] = SLAB
     torch.manual_seed(0)
-    m = LEGOLtng({"state_dict": {}, "config": cfg})
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, tmp_path / "flow.pt")
-    gen = GenerateOut(str(tmp_path / "flow.pt"), str(_save_mult_ckpt(tmp_path)), device="cpu")
+    gen = GenerateOut(str(_save_flow_ckpt(tmp_path, cuboid_dim=SLAB)), str(_save_mult_ckpt(tmp_path)), device="cpu")
     cond = torch.tensor([[1.0, 150.0, 0.0, 0.0, -5.0, 30.0, 0.0, 22.0]])
     with torch.no_grad():
         sols, _, _ = gen(cond)
@@ -141,7 +137,7 @@ def test_base_head_chord_is_measured_in_the_cuboid(cuboid_dim, chord) -> None:
     model = LEGOLtng(cfg)
     seen = []
     model.base_head[0].register_forward_pre_hook(lambda _m, a: seen.append(a[0]))
-    model.base_head_params(_batch(torch.full((2,), 0.1), torch.tensor([1, 2])))
+    model.run_base_head(_batch(torch.full((2,), 0.1), torch.tensor([1, 2])))
     assert torch.allclose(seen[0][:, -2], torch.full((2,), chord), atol=1e-6)
 
 
@@ -150,7 +146,7 @@ def test_canon_sym_is_turned_off_for_a_legacy_cuboid() -> None:
     cfg["model_conf"].update(canon_sym=True, cuboid_dim=SLAB)
     with pytest.warns(UserWarning, match="canon_sym turned off"):
         m = LEGOLtng({"state_dict": {}, "config": cfg})
-    assert not m.rc.canon_sym and m.sym is None and m.rc.config["model_conf"]["canon_sym"] is False
+    assert not m.rc.canon_sym and m.frame.sym is None and m.rc.config["model_conf"]["canon_sym"] is False
 
 
 def test_cuboid_dim_comes_from_meta(tmp_path) -> None:
@@ -173,7 +169,7 @@ def test_to_cuboid_maps_stored_directions_back_onto_the_box() -> None:
 
 @pytest.mark.parametrize("pos_scale", [50.0, [5.0, 50.0, 50.0]])
 def test_mult_pos_scale_is_the_box_half_width(pos_scale) -> None:
-    """``mm_conf.pos_scale`` (a scalar, or one value per axis) is the ``d`` of ``to_cuboid``: a stored slab exit
+    """``mm_conf.pos_scale`` (a scalar, or one value per axis) is the ``d`` of ``on_cuboid``: a stored slab exit
     (1, 0.6, 0) enters the input projection at its physical point. It is not a ``state_dict`` key, so old checkpoints
     load as they are."""
     m = MultModel({"state_dict": {}, "config": _pt_mult_config(pos_scale=pos_scale)})
@@ -185,7 +181,7 @@ def test_mult_pos_scale_is_the_box_half_width(pos_scale) -> None:
     assert torch.allclose(m.proj_in(x), m.proj_in_(want), atol=1e-5)
 
 
-# ---- the layout [Density, (Z, A), Size]: a cube's Size is one value, a cuboid's its three edges -------------------
+# ---- the layout [Density, (Z, A), Size]: a cube's Size is one value, a cuboid's its three edges ----------------------
 
 TOKENS = ["Density", ["Z", "A"], "Size"]   # tokens [Density, E_dep, (Z, A), Size, incoming, ...]
 CUBE = [100.0, 100.0, 100.0]
@@ -207,8 +203,7 @@ def _raw(edges: list) -> tuple:
 
 
 def _prep_tokens(**kw) -> DataPrep:
-    return DataPrep({"cutoff_mev": 10.0, "max_energy": 300.0, "manifold": MANIFOLD, "proj_ray": True,
-                     "cond_scalars": TOKENS, **kw})
+    return DataPrep(_prep_config(max_energy=300.0, proj_ray=True, cond_scalars=TOKENS, **kw))
 
 
 SLAB_SORTED = [100.0, 100.0, 10.0]   # the slab's edges longest first: its axes (y, z, x)
@@ -344,11 +339,8 @@ def _gen(tmp_path, cuboid: bool = True, mult: dict | None = None, **model_conf) 
     """Returns a generator of a tiny flow on ``_token_config`` (``model_conf`` keys set) and a multiplicity model of
     the config ``mult`` (None: ``_mult_config``)."""
     torch.manual_seed(0)
-    cfg = _token_config(cuboid)
-    cfg["model_conf"].update(model_conf)
-    m = LEGOLtng({"state_dict": {}, "config": cfg})
-    torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, tmp_path / "flow.pt")
-    return GenerateOut(str(tmp_path / "flow.pt"), str(_save_mult_ckpt(tmp_path, mult)), device="cpu")
+    flow = _save_flow_ckpt(tmp_path, _token_config(cuboid), **model_conf)
+    return GenerateOut(str(flow), str(_save_mult_ckpt(tmp_path, mult)), device="cpu")
 
 
 def _g4(gen: GenerateOut, size: torch.Tensor, **scalars) -> dict:
@@ -402,7 +394,7 @@ def test_a_cube_model_takes_three_equal_edges_only(tmp_path) -> None:
 def test_canon_sym_takes_a_cubes_symmetry_or_a_cuboids() -> None:
     cube   = LEGOLtng({"state_dict": {}, "config": _token_config(False, canon_sym=True)})
     cuboid = LEGOLtng({"state_dict": {}, "config": _token_config(True, canon_sym=True)})
-    assert type(cube.sym) is CubeSymmetry and type(cuboid.sym) is CuboidSymmetry and cuboid.rc.canon_sym
+    assert type(cube.frame.sym) is CubeSymmetry and type(cuboid.frame.sym) is CuboidSymmetry and cuboid.rc.canon_sym
 
 
 def test_the_flow_works_in_a_cuboids_canonical_frame() -> None:
@@ -413,10 +405,10 @@ def test_the_flow_works_in_a_cuboids_canonical_frame() -> None:
     prep = _prep_tokens()
     m = LEGOLtng({"state_dict": {}, "config": _token_config(canon_sym=True)})
     stored = pack(*prep(batch), n_prefix=4)[torch.arange(2)]
-    ds_t, frame = m._enter_frame(stored)
+    ds_t, changes = m.frame.enter(stored)
     assert (ds_t.f.in_pos >= 0).all() and (ds_t.f.in_pos.argmax(-1) == 0).all()
     assert torch.equal(ds_t.f.cond("Size"), torch.tensor([[10.0, 100.0, 100.0], CUBE]))
-    assert torch.equal(m._leave_frame(ds_t.f.full, ds_t, frame), stored.f.full)
+    assert torch.equal(m.frame.leave(ds_t.f.full, changes), stored.f.full)
 
 
 def test_the_multiplicity_model_reads_a_cuboid_in_its_canonical_frame() -> None:
@@ -476,7 +468,7 @@ def test_a_cuboids_size_and_cuboid_dim_conflict() -> None:
         LEGOLtng({"state_dict": {}, "config": _token_config(True, cuboid_dim=SLAB)})
 
 
-# ---- problem 4: a material token of pyg4lego's descriptors, the base head's X0 its own ---------------------------
+# ---- problem 4: a material token of pyg4lego's descriptors, the base head's X0 its own -------------------------------
 
 MATERIAL = ["Density", ["ZoverA", "X0", "LambdaI", "wH"], "Size"]   # tokens [Density, E_dep, material, Size, ...]
 WATER = [0.5551, 36.08, 75.4, 0.112]                                 # Z/A, X0 and lambda_I [g/cm2], w_H

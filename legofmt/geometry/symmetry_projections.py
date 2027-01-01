@@ -33,7 +33,6 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from legofmt.data.struct import cond_dim   # temporary, as canon_symmetry's default
 from legofmt.rng import randint_like
 
 
@@ -136,20 +135,6 @@ class CubeSymmetry(nn.Module):
         negative = pos.gather(-1, axis) < 0
         return (2 * axis + negative).squeeze(-1)
 
-    # temporary: main/modules.py still hands over ``map_index`` and ``g``, not ``Q``
-
-    def pick_map(self, pos):
-        return self.map_index(pos)
-
-    def canonicalize(self, v, face, g=None, inverse=False):
-        return canonicalize(v, self.Q_table.to(v)[face, 0 if g is None else g], inverse)
-
-    def uncanonicalize(self, v, face, g=None):
-        return self.canonicalize(v, face, g, inverse=True)
-
-    def permute_size(self, size, face, g=None, inverse=False):
-        return canonicalize_size(size, self.Q_table.to(size)[face, 0 if g is None else g], inverse)
-
 
 class CuboidSymmetry(CubeSymmetry):
     """Picks for each event of a cuboid the matrix ``Q`` that takes its incoming position onto the +x face.
@@ -177,10 +162,9 @@ class CuboidSymmetry(CubeSymmetry):
         return 8 * swap + mirror
 
 
-def canon_symmetry(cuboid: bool | None = None) -> CubeSymmetry:
+def canon_symmetry(cuboid: bool) -> CubeSymmetry:
     """Picks the symmetry class and constructs it: ``CuboidSymmetry`` for a three-edge ``Size``, else ``CubeSymmetry``.
 
     Used for bringing events into one orientation, whether in a cube or in a cuboid (``Frame``, ``MultModelBase``).
     """
-    if cuboid is None: cuboid = cond_dim("Size") == 3   # temporary: main/modules.py
     return CuboidSymmetry() if cuboid else CubeSymmetry()

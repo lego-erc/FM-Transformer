@@ -428,12 +428,7 @@ def species_values(table: dict, pid: Tensor, like: Tensor) -> tuple[Tensor, Tens
 
 # ---- temporary: old names that files still use until they change too -------------------------------------------------
 
-_M.fwd         = _M.is_forward
 keep_wide_cond = restore_wide_cond
-
-
-def with_dirs(x, tokens, mom=None, pos=None):
-    return replace_channels(x, tokens, mom=mom, pos=pos)
 
 
 def cond_positions() -> tuple[list[int], list[int]]:

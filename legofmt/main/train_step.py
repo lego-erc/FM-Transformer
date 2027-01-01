@@ -39,7 +39,7 @@ from legofmt.numerics import held, masked_mean
 
 from legofmt.cfm.flow_map import ladder_error, ladder_targets, psd_loss, top_rung
 from legofmt.cfm.packing import Packer, upload
-from legofmt.cfm.state import State, no_latent, state_field
+from legofmt.cfm.state import BatchField, State, no_latent
 from legofmt.main.val_metrics import UNSYNCED_PREFIXES
 
 def sd3_time(u, s):
@@ -224,8 +224,7 @@ class TrainStep:
         z_in  = no_latent(path.x_t) if z_t is None else z_t
         s_in  = State(path.x_t.index_put((rows,), s0.x), z_in.index_put((rows,), s0.z))
         am    = ds_t.am.full
-        field = state_field(model, dict(mask=ds_t.m.full, attn_mask=am, types=self.types_embd[:, :am.shape[1]],
-                                        pdgids=pdgid_idx))
+        field = BatchField(model, ds_t.m.full, am, self.types_embd[:, :am.shape[1]], pdgid_idx)
         v = field(s_in, path.t.index_put((rows,), t0), d=torch.zeros_like(path.t).index_put((rows,), d))
 
         velocity_rows = DataStruct(ds_t.f.full, ds_t.m.full.index_fill(0, rows, 0), am)
@@ -282,7 +281,7 @@ class TrainStep:
         m = self._sample_mask(ds_t) if self.rc.inverse_events else ds_t.m.full   # legacy: inverse events
         ds_t = DataStruct(ds_t.f.full, m, ds_t.am.full)
         if self.rc.overflow_delta > 0: ds_t = self._shift_overflow_targets(ds_t)   # legacy: overflow_delta
-        ds_t, _ = self._enter_frame(ds_t, zoom=True, aug=self.rc.sym_aug)
+        ds_t, _ = self.frame.enter(ds_t, zoom=True, aug=self.rc.sym_aug)
         return ds_t
 
     def _sample_t(self, ds_t: DataStruct) -> Tensor:
@@ -306,7 +305,7 @@ class TrainStep:
             return None
         if layers is None:
             raise ValueError("model_conf.edep_ae needs a dataset with per-layer E_dep (E_dep_layers).")
-        z1 = self.edep_ae.encode(self._edep_dp.denorm_edep_layer(layers).to(base.dtype))
+        z1 = self.edep_ae.encode(self.scales.denorm_edep_layer(layers).to(base.dtype))
         return torch.randn_like(z1), z1
 
     def _velocity(self, model, path, ds_t: DataStruct, pdgid_idx: Tensor,

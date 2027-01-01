@@ -14,6 +14,7 @@ import copy
 import pytest
 import torch
 
+from legofmt.cfm.bucketing import group_events
 from legofmt.cfm.edep_ae import EdepLayerAE, build_edep_ae
 from legofmt.data.struct import DataStruct
 from legofmt.main.modules import LEGOLtng
@@ -163,7 +164,8 @@ def test_solve_splits_and_buckets_the_latents_with_their_events() -> None:
     m.solve(ds, x_init=base, step_size=0.5, method="euler")
     whole = m._edep_latents
     torch.manual_seed(4)
-    m.solve(ds, x_init=base, step_size=0.5, method="euler", split_size=1, buckets=[2])
+    groups = group_events(ds.lengths, base.shape[1], base.device, split_size=1, batch_sizes=[2])
+    m.solve(ds, x_init=base, step_size=0.5, method="euler", groups=groups)
     torch.testing.assert_close(m._edep_latents, whole)
 
 
@@ -186,15 +188,6 @@ def test_checkpoint_carries_the_autoencoder_and_the_token(tmp_path) -> None:
         torch.testing.assert_close(m2.edep_ae.state_dict()[k], v)
     torch.testing.assert_close(m2.model.vf.lat_out.weight, m.model.vf.lat_out.weight)
     assert m2.rc.config["model_conf"]["loss_weights"]["lv"].numel() == 5
-
-
-def test_a_checkpoint_without_the_latent_token_is_refused() -> None:
-    """The field loads with ``strict=False``: a checkpoint of the 16-token prototype (no ``lat_in`` / ``lat_out``)
-    would generate, silently, with a zero latent read-out."""
-    m = LEGOLtng(_config())
-    sd = {k: v for k, v in m.model.vf.state_dict().items() if not k.startswith("lat_")}
-    with pytest.raises(ValueError, match="lat_in"):
-        LEGOLtng({"state_dict": sd, "config": m.rc.config})
 
 
 def test_a_path_is_loaded_and_replaced_by_its_spec(tmp_path) -> None:

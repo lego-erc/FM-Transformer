@@ -149,11 +149,6 @@ class CFMTrafo_x(nn.Module):
 
         init_options(self, time_cond, dim_in_out, grad_ckpt)   # legacy
 
-    # temporary: main/modules.py still sets the energy scale by these names
-    energy_lrange = property(lambda self: self.energy.log_range)
-    energy_margin = property(lambda self: self.energy.margin)
-    energy_zoom   = property(lambda self: self.energy.zoom, lambda self, zoom: setattr(self.energy, "zoom", zoom))
-
     # ---- the velocity ------------------------------------------------------------------------------------------------
 
     def forward(

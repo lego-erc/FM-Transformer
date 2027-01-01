@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import torch
 
+from legofmt.cfm.flow import Flow
 from legofmt.data.load.packed import load_dataset
 from legofmt.data.struct import DataStruct, _F
 from legofmt.data.write.norm import DataPrep
 from legofmt.data.write.pack import pack
 from legofmt.legacy.norm import norm_out_energy_log
-from legofmt.legacy.reflow import LEGOLtngDirect
+from legofmt.main.modules import LEGOLtng
 from legofmt.multiplicity.count_flow import build_mult_model
 from legofmt.multiplicity.training import MultModelLtng
 
@@ -102,6 +103,24 @@ def _tiny_config(model_args: dict | None = None, **model_conf) -> dict:
     return cfg
 
 
+def _step_cond_config(**model_conf) -> dict:
+    """Returns the config of a flow-map field (``step_cond``) with the flow-map term: factor 1, steps 1 to 1/8."""
+    return _tiny_config({"step_cond": True}, **{"psd_fac": 1.0, "psd_short_n_steps": 8, **model_conf})
+
+
+def _fit(model, train: bool = True):
+    """Returns the model as Lightning hands it to a step: after ``on_fit_start``, in train or eval mode."""
+    model.on_fit_start()
+    return model.train(train)
+
+
+def _twins(cfg: dict, train: bool) -> tuple:
+    """Returns a plain tiny flow and one built from ``cfg``, both with the same weights."""
+    plain, other = LEGOLtng(_tiny_config()), LEGOLtng(cfg)
+    other.model.load_state_dict(plain.model.state_dict())
+    return _fit(plain, train), _fit(other, train)
+
+
 def _fake_batch(B: int = 2, L: int = 5, edep_generated: bool = False) -> DataStruct:
     """Returns a synthetic batch in the padded layout.
 
@@ -145,12 +164,13 @@ def _flow_config() -> dict:
     return cfg
 
 
-def _save_flow_ckpt(tmp_path: Path, cls=LEGOLtngDirect, name: str = "flow.pt", **model_conf) -> Path:
-    """Writes the checkpoint of a tiny flow (``_flow_config``) and returns its path; ``model_conf`` keys are set."""
-    cfg = _flow_config()
+def _save_flow_ckpt(tmp_path: Path, cfg: dict | None = None, cls=Flow, **model_conf) -> Path:
+    """Writes the checkpoint of an untrained flow with the config ``cfg`` (None: ``_flow_config``) and returns its path;
+    ``model_conf`` keys are set. ``cls`` is the flow's class."""
+    cfg = cfg or _flow_config()
     cfg["model_conf"].update(model_conf)
     m = cls({"state_dict": {}, "config": cfg})
-    path = tmp_path / name
+    path = tmp_path / "flow.pt"
     torch.save({"state_dict": m.model.vf.state_dict(), "config": cfg}, path)
     return path
 
@@ -310,10 +330,8 @@ def prepped_padded(cond=("Density",), layers=False, n=6, k=4) -> tuple:
         per_event[name] = torch.full((n,), 3.0 + i)
     if layers:
         per_event["E_dep_layers"] = torch.rand(n, 3, generator=g) * 30.0
-    cfg = {"cutoff_mev": 10.0, "manifold": MANIFOLD, "proj_ray": False,
-           "cond_scalars": list(cond), "energy_kin": True}
     d = load_dataset(data={"per_particle": {"Incoming": inc, "Outgoing": out}, "per_event": per_event},
-                    prep=DataPrep(cfg), cutoff_mev=10.0, min_particles=0).data
+                     prep=DataPrep(_prep_config(cond_scalars=list(cond))), cutoff_mev=10.0).data
     n_prefix = len(cond) + 1
     assert (d.am.full[:, n_prefix + 1:].sum(1) == 0).any(), "no zero-outgoing event survived prep"
     return (d.f.full, d.m.full, d.am.full) + ((d.edep_layers,) if layers else ())
@@ -324,12 +342,11 @@ PACKED_COND = ("Density", "Z", "A", "Size")
 
 def packed_prep(**kw) -> DataPrep:
     """Returns the ``DataPrep`` the packed-dataset tests load the files of ``write_two_dirs`` with."""
-    return DataPrep({"cutoff_mev": 10.0, "manifold": MANIFOLD, "proj_ray": False, "cond_scalars": list(PACKED_COND),
-                     "energy_kin": True, "max_energy": 300.0, **kw})
+    return DataPrep(_prep_config(cond_scalars=list(PACKED_COND), max_energy=300.0, **kw))
 
 
 def as_older_file(t: tuple, cutoff: float = 10.0) -> tuple:
-    """Returns padded tensors as a dataset file from before stores them: the outgoing energy on the legacy log scale.
+    """Returns padded tensors as an older dataset file stores them: the outgoing energy on the legacy log scale.
 
     The padding takes the scale too, as the legacy ``prep`` gave it.
     """
@@ -343,8 +360,7 @@ def write_two_dirs(tmp_path: Path, cond=PACKED_COND, layers=True) -> tuple[Path,
     """Writes the same ``prepped_padded`` events to three dataset directories and returns their paths.
 
     ``pad/`` holds only ``data_prepped.pt``, ``pk/`` only ``data_packed.pt`` and ``both/`` both files; each has a
-    ``meta.json``. They are files from before (``as_older_file``), so the padded and the packed file hold the
-    same tensors.
+    ``meta.json``. They are older files (``as_older_file``), so the padded and the packed file hold the same tensors.
     """
     t = as_older_file(prepped_padded(cond, layers))
     packed = pack(*t[:3], n_prefix=len(cond) + 1, edep_layers=t[3] if layers else None, out_energy_mev=False)

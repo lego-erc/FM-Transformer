@@ -290,15 +290,7 @@ def pretrain_moment_head(flow, batches, steps: int) -> float:
 # ---- temporary: old names that files still use until they change too -------------------------------------------------
 
 class LegacyBaseDist:
-    """What ``LEGOLtng`` and its training step, its solvers and ``scripts/train.py`` still expect of the base."""
-
-    frame = property(lambda self: self)   # for ``frame.zoomed``: ``cfm/frame.py`` is not there yet
-
-    def zoomed(self, ds_t):
-        fwd, am = ds_t.m.is_forward, ds_t.am.full
-        if self.rc.dir_zoom:    ds_t = ds_t.replace(f=self._zoom_dirs(ds_t.f.full, am, fwd, pdgids=ds_t.f.pdgids))
-        if self.rc.energy_zoom: ds_t = ds_t.replace(f=self._zoom_energy(ds_t.f.full, am, fwd))
-        return ds_t
+    """What ``LEGOLtng``, its training step and ``scripts/train.py`` still expect of the base."""
 
     def gen_base_wrapper(self, ds_t, all_forward=False, rng=None):   # in training with the OT coupling
         ds_t = DataStruct.of(ds_t)

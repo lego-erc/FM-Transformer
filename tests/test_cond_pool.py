@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from legofmt.cfm.packing import Packer   # temporary: until PackedRows is there
+from legofmt.cfm.packing import PackedRows
 from legofmt.config import resolve_legoltng_config
 from legofmt.main.modules import LEGOLtng
 from test_helpers import _head_batch, _head_config
@@ -81,8 +81,8 @@ def test_packed_velocity_matches_the_padded_one() -> None:
     kw = dict(mask=ds.m.full, attn_mask=ds.am.full, types=model.types_embd[:, :L],
               pdgids=model.convert_pdgids(ds.f.pdgids))
     assert model.model.vf.seq_delta == 2 - N_PREFIX
-    packed = Packer(model.model, (ds.lengths + model.model.vf.seq_delta).numpy(), L, torch.device("cpu"))(
-        ds.f.model_in, t, **kw)
+    packed = PackedRows(ds.lengths + model.model.vf.seq_delta, L, torch.device("cpu")).run(
+        model.model, ds.f.model_in, t, **kw)
     real = ds.am.full.unsqueeze(-1)
     torch.testing.assert_close(packed * real, model.model(ds.f.model_in, t, **kw) * real, rtol=1e-5, atol=1e-6)
 

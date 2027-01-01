@@ -1,26 +1,13 @@
-"""``LEGOLtng``: the Riemannian flow-matching LightningModule.
-
-The model is one class put together from mixins, one file each:
+"""``LEGOLtng``: a ``Flow`` that trains, as a LightningModule.
 
 ```
+Flow                           cfm/flow.py           the model: the field, the base, the frame, the solvers
 TrainStep                      main/train_step.py    the loss and the training step
-BaseDist                       base/interface.py     the base (the distribution of x_0) and the base head
-Solvers                        cfm/solvers.py        ODE solving, the likelihood, forward
 Legacy*, ScheduleFreeSwitch    legacy/               superseded paths, each reached by one dispatch line
 ```
 
-This file builds the parts, and holds the Lightning hooks and the token maps the mixins share:
-
-```
-convert_pdgids                 raw pdgid -> vocabulary index
-species_idx                    the same, for tokens that may already hold indices
-_enter_frame, _leave_frame     into and out of the frame the flow works in: the canonical frame of the cube or
-                               cuboid (_canon_dirs) and the zoomed polar angle (_zoom_dirs)
-```
-
-``flow_checkpoint`` turns the module's weights (its own, or a Lightning checkpoint's) into the flow's checkpoint.
-
-The config is checked where it is resolved (``legofmt/config.py``).
+This file holds the learned loss weights, the data, the optimizer and the Lightning hooks. ``flow_checkpoint`` turns
+the module's weights (its own, or a Lightning checkpoint's) into the flow's checkpoint, which ``Flow`` loads.
 """
 
 import copy
@@ -36,18 +23,12 @@ from torch.utils.data import DataLoader
 import lightning as ltng
 
 from legofmt.base.ot_coupling import require_lap
-from legofmt.base.interface import BaseDist, build_base_head
-from legofmt.base.gen_base import GenerateBase
 from legofmt.compat import split_no_decay_group
 from legofmt.legacy.base_nn import LegacyBaseDist
-from legofmt.legacy.edep_token import LegacyEdepToken
 from legofmt.legacy.optimizers import ScheduleFreeSwitch, opt_is_schedulefree
 from legofmt.legacy.train_step import LegacyTrainStep
 
-from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
-from legofmt.cfm.edep_ae import build_edep_ae
-from legofmt.cfm.project_model import ProjectModel
-from legofmt.cfm.solvers import Solvers
+from legofmt.cfm.flow import Flow
 
 from legofmt.main.train_step import TrainStep
 
@@ -55,56 +36,29 @@ from legofmt.data.load.packed import load_dataset, without
 from legofmt.data.load.loader import (
     AUTO_MIN_BATCHES, LengthBucketBatchSampler, event_lengths, loader_seed, make_loader, smallest_bucket, split_val,
 )
-from legofmt.data.struct import DataStruct, _F, vocab_index, with_dirs
-from legofmt.data.write.norm import DataPrep, EnergyZoom
+from legofmt.data.write.norm import DataPrep
 
 from legofmt.cfm.path_sampler import ProductPathSampler
-from legofmt.geometry.geom_trafos import AngleZoom, zoom_polar
-from legofmt.geometry.raytracing_proj import CubeTrace
-from legofmt.geometry.symmetry_projections import canon_symmetry
 
-from legofmt.config import resolve_legoltng_config
 from legofmt.optimizers import build_optimizer
 
 from legofmt.main.val_metrics import ShowerValMetrics
-from legofmt.rng import SYM_FLOW, randint_like
 
 
-class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, BaseDist, Solvers, ScheduleFreeSwitch,
-               ltng.LightningModule):
-    """The flow: the field, its base, the training step and the solvers.
+class LEGOLtng(TrainStep, LegacyTrainStep, LegacyBaseDist, ScheduleFreeSwitch, Flow, ltng.LightningModule):
+    """Trains the flow: a ``Flow`` with a run's data, loss, optimizer, validation and checkpoints, for Lightning.
 
     Args:
         full_config: ``{"config": ..., "state_dict": ...}`` as a checkpoint stores it, or the config alone.
     """
 
     def __init__(self, full_config: dict) -> None:
-        super().__init__()
-        self.rc = rc = resolve_legoltng_config(full_config)
-
-        # token types: one per prefix token, one for the incoming token, one shared by every outgoing slot
-        types_embd = torch.arange(rc.max_seq_l, dtype=torch.int64).clamp(max=rc.n_prefix + 1).unsqueeze(0)
-        self.register_buffer("pdgids_template", rc.pdgids_template)
-        self.register_buffer("types_embd", types_embd)
-        self.register_buffer("cuboid_unit", CubeTrace(rc.config["model_conf"].get("cuboid_dim")).cuboid_dim,
-                             persistent=False)
-
-        # the parts; reordering them changes the initial weights a seed gives
-        self.model       = self._build_model(rc)
-        self.gen_base    = GenerateBase(rc.config)
-        self.sym         = canon_symmetry() if rc.canon_sym else None
+        super().__init__(full_config)
+        rc = self.rc
         self.val_metrics = ShowerValMetrics()
         self._val_batches, self._val_cursor = None, 0   # val_conf.val_data: its batches, rotated after every check
         self._resumed_at = (0, 0)                       # the epoch a resumed run starts in, its batches already seen
         self.ps          = ProductPathSampler(rc.manifold)
-        # the frozen per-layer E_dep autoencoder: its K latents are one token of the field (model_args.lat_dim);
-        # solve leaves the generated latents in _edep_latents
-        self.edep_ae       = build_edep_ae(rc.edep_ae) if rc.edep_ae else None
-        self._edep_dp      = DataPrep(rc.config) if rc.edep_ae else None   # E_dep and its layers: scales -> MeV
-        self._edep_latents = None
-        head = build_base_head(rc, self.gen_base)
-        if head is not None:
-            self.base_head = head
 
         # learned loss weights: one log-variance per loss cell (train_step.loss_cells), one for the flow-map term
         if rc.learned_loss_weights:
@@ -113,160 +67,11 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             if rc.psd_fac > 0:
                 self.lv_flow = nn.Parameter(torch.zeros(1))
 
-        self._opt_params = self._trained_params(head)
+        self._opt_params = self._trained_params(getattr(self, "base_head", None))
         self.opt, self._lr_sched = build_optimizer(self._opt_params, self._opt_conf(rc.opt_conf))
         self._opt_is_sf = opt_is_schedulefree(self.opt)  # read by lego_eval
 
-        if rc.state_dict is not None:
-            self.model.vf.load_state_dict(rc.state_dict, strict=False)
         self._init_reflow()   # legacy: the reflow teacher
-
-    def _build_model(self, rc) -> nn.Module:
-        """Constructs the field between its two projections (``ProjectModel``); ``LEGOLtngDirect`` overrides this.
-
-        With ``model_args.energy_feats`` it sets the field's energy scale: ``ln(max_energy / cutoff)``, and per pair of
-        species indices ``margin(pid_in, pid_out) / cutoff`` (index 0, the padding, keeps 0), and the energy zoom the
-        field undoes before it reads the energy (``energy_zoom``).
-        """
-        vf = CFMTrafo_x(**rc.model_args)
-        if vf.energy is not None:
-            dp, pid = DataPrep(rc.config), rc.pdgids_template.double()
-            vf.energy_lrange.fill_(dp.pen.log_range)
-            vf.energy_margin[1:, 1:] = (dp.out_margin_mev(pid[:, None], pid[None, :]) / dp.pen.cutoff).float()
-            vf.energy_zoom = EnergyZoom(rc.energy_zoom, rc.energy_zoom_mag, rc.zoom_fn) if rc.energy_zoom else None
-        return ProjectModel(vf, rc.manifold, energy_border=rc.energy_border)
-
-    # ---- token maps the mixins share ------------------------------------------------------------------------------
-
-    @torch.no_grad()
-    def convert_pdgids(self, pdgids: Tensor) -> Tensor:
-        """Maps raw pdgids to vocabulary indices: 1-based positions in ``pdgids_template``, 0 for unknown or padding.
-
-        NaN, 0 and every pdgid that is not in ``pdgids_template`` map to 0.
-        """
-        pos, known = vocab_index(self.pdgids_template.to(pdgids.device), pdgids.contiguous())
-        unknown = (pdgids == 0) | ~known   # NaN is never known
-        return torch.where(unknown, 0, pos + 1)
-
-    def species_idx(self, pdgids: Tensor) -> Tensor:
-        """Returns the tokens' vocabulary indices.
-
-        ``convert_pdgids`` of raw pdgids, or ``pdgids`` itself where the tokens already hold indices
-        (``rc.pdgid_is_idx``, which ``GenerateOut`` sets for its batches).
-        """
-        return pdgids.long() if self.rc.pdgid_is_idx else self.convert_pdgids(pdgids)
-
-    def _enter_frame(self, ds_t: DataStruct, zoom: bool = False, aug: bool = False, rng=None,
-                     stream: int = SYM_FLOW) -> tuple[DataStruct, tuple]:
-        """Returns the batch in the frame the flow works in, and the frame, for ``_leave_frame``.
-
-        ```
-        canon_sym     every forward event in the canonical frame of its cube or cuboid (``_canon_dirs``); aug: a
-                      random symmetry g of the canonical face on top
-        dir_zoom      the outgoing polar angles zoomed about the incoming direction (only with zoom)
-        energy_zoom   the outgoing energies zoomed at their E_in end (only with zoom)
-        ```
-
-        Args:
-            ds_t:   the batch.
-            zoom:   zoom the outgoing directions and energies too. Training zooms its targets; generation does not,
-                because the flow generates them zoomed.
-            aug:    sample ``g`` (``sym_aug``).
-            rng:    keys ``g`` on the event (``legofmt.rng.EventRNG``), or None.
-            stream: the draw site's id (``legofmt.rng``), which a keyed ``g`` uses.
-
-        Returns:
-            ``(ds_t, (face, g, fwd))``: the batch in the frame (without its ``edep_layers`` once it is rotated or
-            zoomed); (B,), ``pick_map`` of each event's incoming position (None without ``canon_sym``); (B,), each
-            event's ``g`` in 0..7 (None without ``aug``); (B,), the forward events.
-        """
-        fwd = ds_t.m.fwd
-        face = g = None
-        if self.sym is not None:
-            face = self.sym.pick_map(ds_t.f.in_pos)
-            g    = randint_like(8, face, rng, stream) if aug else None
-            ds_t = DataStruct(self._canon_dirs(ds_t.f.full, face, fwd, g=g), ds_t.m.full, ds_t.am.full)
-        if zoom and self.rc.dir_zoom:
-            ds_t = DataStruct(self._zoom_dirs(ds_t.f.full, ds_t.am.full, ds_t.m.fwd, pdgids=ds_t.f.pdgids),
-                              ds_t.m.full, ds_t.am.full)
-        if zoom and self.rc.energy_zoom:
-            ds_t = DataStruct(self._zoom_energy(ds_t.f.full, ds_t.am.full, ds_t.m.fwd), ds_t.m.full, ds_t.am.full)
-        return ds_t, (face, g, fwd)
-
-    def _leave_frame(self, x: Tensor, ds_t: DataStruct, frame: tuple) -> Tensor:
-        """Returns the tokens ``x`` (B, L, 7 or 8) out of the flow's frame: ``energy_zoom`` and ``dir_zoom`` undone,
-        then ``canon_sym``.
-
-        ``ds_t`` and ``frame`` as ``_enter_frame`` returned them.
-        """
-        face, g, fwd = frame
-        if self.rc.energy_zoom:
-            x = self._zoom_energy(x, ds_t.am.full, fwd, inverse=True)
-        if self.rc.dir_zoom:
-            x = self._zoom_dirs(x, ds_t.am.full, fwd, inverse=True, pdgids=ds_t.f.pdgids)
-        return x if face is None else self._canon_dirs(x, face, fwd, inverse=True, g=g)
-
-    def _canon_dirs(self, x: Tensor, face: Tensor, fwd: Tensor, inverse: bool = False,
-                    g: Tensor | None = None) -> Tensor:
-        """Rotates the momentum and position directions onto the canonical cube face (``canon_sym``), or back.
-
-        Only the incoming and outgoing tokens of forward events are rotated. A cuboid's Size token has its three
-        numbers swapped like the axes (``CuboidSymmetry``).
-
-        Args:
-            x:       (B, L, 7 or 8), the tokens, with or without the pdgid channel.
-            face:    (B,), ``pick_map`` of each event's incoming position.
-            fwd:     (B,), the forward events.
-            inverse: rotate back from the canonical frame.
-            g:       (B,), each event's symmetry of the canonical face, in 0..7 (``sym_aug``), or None.
-
-        Returns:
-            The rotated tokens.
-        """
-        rot = self.sym.uncanonicalize if inverse else self.sym.canonicalize
-        mom, pos = rot(torch.stack((_F(x).mom, _F(x).pos), dim=-2), face, g).unbind(-2)
-        particles = torch.arange(x.shape[-2], device=x.device) >= self.rc.n_prefix
-        x = with_dirs(x, particles & fwd.unsqueeze(1), mom, pos)
-        if self.sym.cuboid:
-            size = _F(x).cond("Size")
-            size.copy_(torch.where(fwd.unsqueeze(1), self.sym.permute_size(size, face, g, inverse), size))
-        return x
-
-    def _zoom_energy(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False) -> Tensor:
-        """Zooms each outgoing energy ``u`` at its E_in end, ``u = 0`` (``energy_zoom``), or back.
-
-        ``norm.EnergyZoom`` with ``u_s = energy_zoom``, ``m = energy_zoom_mag`` and ``fn = zoom_fn``: its ``fwd``, or its
-        ``inv`` back.
-        Only the real outgoing tokens of forward events change; the arguments are ``_zoom_dirs``'s.
-        """
-        zoom     = EnergyZoom(self.rc.energy_zoom, self.rc.energy_zoom_mag, self.rc.zoom_fn)
-        u        = (zoom.inv if inverse else zoom.fwd)(x[..., :1])
-        outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix) & fwd.unsqueeze(1)
-        return torch.where(outgoing.unsqueeze(-1), torch.cat((u, x[..., 1:]), dim=-1), x)
-
-    def _zoom_dirs(self, x: Tensor, am: Tensor, fwd: Tensor, inverse: bool = False,
-                   pdgids: Tensor | None = None) -> Tensor:
-        """Zooms each outgoing momentum's polar angle about the incoming direction (``dir_zoom``), or back.
-
-        Only the real outgoing tokens of forward events change; with ``dir_zoom_nucleons_max`` only in events with
-        at most that many outgoing nucleons.
-
-        Args:
-            x:       (B, L, 7 or 8), the tokens, with or without the pdgid channel.
-            am:      (B, L), the real tokens (the attention mask).
-            fwd:     (B,), the forward events.
-            inverse: zoom back.
-            pdgids:  (B, L, 1), the tokens' species, for the nucleon count (``dir_zoom_nucleons_max``).
-
-        Returns:
-            The zoomed tokens.
-        """
-        zoom     = AngleZoom(self.rc.dir_zoom, self.rc.dir_zoom_mix, self.rc.dir_zoom_mag, self.rc.zoom_fn)
-        zoomed   = zoom_polar(_F(x).mom, _F(x).in_p[..., 1:4], zoom.inv if inverse else zoom.fwd)
-        outgoing = am & (torch.arange(x.shape[-2], device=x.device) > self.rc.n_prefix)
-        if self.rc.dir_zoom_nucleons_max is not None:
-            fwd = fwd & (self._n_nucleons(pdgids, outgoing) <= self.rc.dir_zoom_nucleons_max)
-        return with_dirs(x, outgoing & fwd.unsqueeze(1), mom=zoomed)
 
     # ---- Lightning: data --------------------------------------------------------------------------------------------
 
@@ -410,13 +215,6 @@ class LEGOLtng(TrainStep, LegacyTrainStep, LegacyEdepToken, LegacyBaseDist, Base
             if self.rc.psd_fac > 0:
                 params += [self.lv_flow]
         return params
-
-    def _n_nucleons(self, pdgids: Tensor, tokens: Tensor) -> Tensor:
-        """Returns each event's number of protons and neutrons among ``tokens`` (B, L); ``pdgids`` (B, L, 1)."""
-        nucleons = torch.tensor([2112.0, 2212.0], device=pdgids.device)
-        if self.rc.pdgid_is_idx:
-            nucleons = self.convert_pdgids(nucleons).to(pdgids.dtype)
-        return (tokens & torch.isin(pdgids[..., 0], nucleons)).sum(-1)
 
     def _bucket_sampler(self) -> LengthBucketBatchSampler:
         """Returns the sampler that batches the training events of one length bucket together, per DDP rank.

@@ -20,7 +20,6 @@ from torch import Tensor
 sys.path.append(str(Path(__file__).parent))   # for _config: python adds a script's folder itself, runpy does not
 from _config import data_dir, read_config
 from legofmt.cfm.edep_ae import LOG_OFFSET, EdepLayerAE
-from legofmt.data.scales import EnergyScales   # temporary, as the two lines marked below
 from legofmt.main.modules import LEGOLtng
 
 DEVICE = "cuda"
@@ -56,9 +55,7 @@ def training_deposits(config: dict) -> Tensor:
     config = copy.deepcopy(config)
     config["dl_conf"]["lds_args"]["data"] = data_dir(config)
     del config["model_conf"]["edep_ae"]   # it does not exist yet
-    (config["opt_conf"].get("scheduler") or {}).setdefault("total_steps", 1)   # temporary: a flow builds its optimizer
     lego = LEGOLtng(config)
-    lego.scales = EnergyScales(lego.rc.config["model_conf"], lego.rc.cutoff_mev)   # temporary: a flow has none yet
     lego.setup("fit")                     # without a trainer the base head is not fitted
     deposits = lego.scales.denorm_edep_layer(lego._train_ds.edep_layers.float())
     return deposits[deposits.sum(1) > 0]

@@ -6,7 +6,7 @@ step      d = 1/n, one rung per event, uniform over n = psd_long_n_steps, 2 psd_
           from the shortest step up (``top_rung``)
 teacher   s_end from s0 = s_{t0}, without gradient:
             shortest d (the anchor)   the instantaneous velocity v(.; 0), which the velocity loss trains, solved over
-                                      [t0, t0 + d] in psd_steps steps of the solvers.py method psd_method
+                                      [t0, t0 + d] in psd_steps steps of the ode.py method psd_method
                                       (default rk4 in 2; euler in 2 is the half steps at d = 0)
             every larger d            two half steps of the map
                                         s_mid = exp_{s0}(d/2 v(s0, t0; d/2))
@@ -34,8 +34,8 @@ import torch
 from torch import Tensor
 
 from legofmt.cfm.packing import Packer, upload
-from legofmt.cfm.solvers import _STEPPED
-from legofmt.cfm.state import LatentManifold, State, moved, no_latent, state_field
+from legofmt.cfm.ode import STEPS
+from legofmt.cfm.state import BatchField, State, StateManifold, no_latent, update_generated
 from legofmt.numerics import held
 
 
@@ -113,10 +113,10 @@ def _rung_targets(lego, model, ds_t, pdgid_idx: Tensor, base: Tensor, z) -> tupl
             if r_cpu.numel():
                 r = upload(r_cpu, base.device)
                 sub = model.on(r_cpu) if isinstance(model, Packer) else lego.model
-                field, man, gen = _ladder_inputs(lego, ds_t[r], pdgid_idx[r], sub, clone=True)
+                field, man, gen = _ladder_inputs(lego, ds_t[r], pdgid_idx[r], sub)
                 e = teacher(lego, field, man, gen, State(s0.x[r], s0.z[r]), t0[r], d[r])
                 s_end = State(s_end.x.index_copy(0, r, e.x), s_end.z.index_copy(0, r, e.z))
-        tgt    = LatentManifold(lego.model.manifold).logmap(s0, s_end) / _per_event(d)
+        tgt    = StateManifold(lego.model.manifold).logmap(s0, s_end) / d
     return s0, t0, d, tgt
 
 
@@ -126,32 +126,32 @@ def _anchor_end(lego, field, man, gen: Tensor, s0: State, t0: Tensor, d: Tensor)
     The anchor is one rung, one ``d``: the solver's steps run on a clock ``tau`` from 0 to ``d`` that all its events
     share, and each event's ``t0`` is added inside the field.
     """
-    n, step = lego.rc.psd_steps, _STEPPED[lego.rc.psd_method]
+    n, step = lego.rc.psd_steps, STEPS[lego.rc.psd_method]
     h, zero = d[0, 0] / n, torch.zeros_like(t0)
     velocity = lambda s, tau, **_: field(s, t0 + tau, d=zero)
     s = s0
     for i in range(n):
-        s = moved(gen, s, step(velocity, man, s, h * i, h * (i + 1)))
+        s = update_generated(s, step(velocity, man, s, h * i, h * (i + 1)), gen)
     return s
 
 
 def _half_steps_end(lego, field, man, gen: Tensor, s0: State, t0: Tensor, d: Tensor) -> State:
     """Returns a larger rung's ``s_end``: two half steps of the map at d/2 (module docstring)."""
     half  = d / 2
-    s_mid = moved(gen, s0, man.expmap(s0, _per_event(half) * field(s0, t0, d=half)))
-    return moved(gen, s_mid, man.expmap(s_mid, _per_event(half) * field(s_mid, t0 + half, d=half)))
+    s_mid = update_generated(s0, man.expmap(s0, half * field(s0, t0, d=half)), gen)
+    return update_generated(s_mid, man.expmap(s_mid, half * field(s_mid, t0 + half, d=half)), gen)
 
 
 # ---- plumbing ------------------------------------------------------------------------------------------------------
 
-def _ladder_inputs(lego, ds_t, pdgid_idx: Tensor, model, clone: bool = False):
+def _ladder_inputs(lego, ds_t, pdgid_idx: Tensor, model):
     """Returns ``(field, man, gen)``: the field and the manifold's maps on a ``State``, the generated tokens (B, L, 1).
 
-    The field is ``model`` with the batch's keyword inputs (``state_field``; ``clone`` as there).
+    The field is ``model`` with the batch's masks, token types and species (``BatchField``).
     """
     mask = ds_t.m.full
-    ckw  = dict(mask=mask, attn_mask=ds_t.am.full, types=lego.types_embd[:, :mask.shape[1]], pdgids=pdgid_idx)
-    return state_field(model, ckw, clone=clone), LatentManifold(lego.model.manifold), (mask == 1).unsqueeze(-1)
+    field = BatchField(model, mask, ds_t.am.full, lego.types_embd[:, :mask.shape[1]], pdgid_idx)
+    return field, StateManifold(lego.model.manifold), field.gen
 
 
 def top_rung(lego) -> int:
@@ -194,11 +194,6 @@ def _on_path(lego, base: Tensor, ds_t, z, t0: Tensor) -> State:
     x_t = lego.ps.sample(base, ds_t.f.model_in.float(), t0.squeeze(-1)).x_t
     z_t = no_latent(t0) if z is None else z[0] + t0 * (z[1] - z[0])
     return State(x_t, z_t)
-
-
-def _per_event(c: Tensor) -> State:
-    """Returns one scalar per event ``c`` (B, 1) as a ``State``: (B, 1, 1) for the tokens, (B, 1) for the latent."""
-    return State(c.unsqueeze(-1), c)
 
 
 def _mean_squared_error(pred: State, tgt: State, cells: Tensor, latent: bool) -> Tensor:

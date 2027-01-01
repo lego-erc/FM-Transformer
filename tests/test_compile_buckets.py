@@ -1,8 +1,8 @@
-"""``odeint_conf.compile_buckets``: every chunk of a solve is padded to one of a
+"""``odeint_conf.compile_buckets``: every group of a solve is filled up to one of a
 few batch sizes, so a compiled field only ever sees that many shapes.
 
 A composition chain hands the flow a different number of events every round.
-Without the buckets inductor recompiles every round, until dynamo's cache limit
+Without the sizes inductor recompiles every round, until dynamo's cache limit
 drops the field to eager (~135 s per leg for ~5 s of generation).
 """
 
@@ -11,58 +11,64 @@ from __future__ import annotations
 import pytest
 import torch
 
-from legofmt.cfm.solvers import Solvers
+from legofmt.cfm.bucketing import group_events, merge_groups
+from legofmt.cfm.state import State
+from legofmt.main.modules import LEGOLtng
+from test_helpers import _fake_batch, _tiny_config
+
+L, CPU = 3, torch.device("cpu")
 
 
-def _solvers() -> Solvers:
-    return Solvers.__new__(Solvers)
+def _solved(n: int, solve, split_size=None, sizes=None) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+    """Solves ``n`` events of ``L`` tokens in groups; returns their start, their end and each group's batch size."""
+    x      = torch.randn(n, L, 2)
+    groups = group_events(torch.full((n,), L), L, CPU, split_size=split_size, batch_sizes=sizes)
+    solved = [State(solve(x[g.events]), torch.zeros(len(g.events), 0)) for g in groups]
+    return x, merge_groups(solved, groups, L).x, [len(g.events) for g in groups]
 
 
-def _recording(fn):
-    seen = []
-
-    def wrapped(*tensors):
-        seen.append(tuple(t.shape[0] for t in tensors))
-        return fn(*tensors)
-
-    return wrapped, seen
-
-
-@pytest.mark.parametrize("n, split_size, buckets, shapes", [
-    (5, None, None, [5]),          # no buckets: the chunk as it is
-    (5, None, [8, 16], [8]),       # a partial chunk is padded to the smallest fitting bucket
-    (8, None, [8, 16], [8]),       # an exact bucket size is not padded
-    (20, 16, [8, 16], [16, 8]),    # split, then bucket: exactly the bucket shapes
-    (20, 16, [8], [16, 8]),        # a chunk larger than every bucket is left alone
-], ids=["no_buckets", "partial_padded", "exact_not_padded", "split_then_bucket", "larger_than_buckets"])
-def test_chunks_run_at_their_bucket_and_come_back_unpadded(n, split_size, buckets, shapes) -> None:
-    x, m = torch.randn(n, 3, 2), torch.ones(n, 3)
-    fn, seen = _recording(lambda x, m: x * 2)
-    out = _solvers().chunked(fn, x, m, split_size=split_size, buckets=buckets)
-    assert seen == [(k, k) for k in shapes]
+@pytest.mark.parametrize("n, split_size, sizes, shapes", [
+    (5, None, None, [5]),          # no sizes: the group as it is
+    (5, None, [8, 16], [8]),       # a partial group is filled up to the smallest fitting size
+    (8, None, [8, 16], [8]),       # an exact size is not filled up
+    (20, 16, [8, 16], [16, 8]),    # split, then filled up: exactly the given sizes
+    (20, 16, [8], [16, 8]),        # a group larger than every size is left alone
+], ids=["no_sizes", "partial_filled", "exact_not_filled", "split_then_filled", "larger_than_sizes"])
+def test_groups_run_at_their_size_and_come_back_without_the_copies(n, split_size, sizes, shapes) -> None:
+    x, out, seen = _solved(n, lambda x: x * 2, split_size, sizes)
+    assert seen == shapes
     assert torch.equal(out, x * 2)
 
 
-def test_padding_tiles_the_chunks_own_rows() -> None:
-    """The padding repeats the chunk's own rows: valid events, not zeros."""
-    s = _solvers()
-    x = torch.arange(3.0).view(3, 1, 1)
-    captured = []
-    s.chunked(lambda x: captured.append(x) or x, x, buckets=[8])
-    assert captured[0].squeeze().tolist() == [0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0]
+def test_a_group_is_filled_up_with_its_own_events() -> None:
+    """The copies are valid events, not zeros."""
+    (group,) = group_events(torch.full((3,), L), L, CPU, batch_sizes=[8])
+    assert group.events.tolist() == [0, 1, 2, 0, 1, 2, 0, 1] and group.n_real == 3
 
 
-def test_stacked_intermediates_are_sliced_on_the_batch_axis() -> None:
-    """``cat_dim=-3`` is the batch axis of a stack of intermediates (T, B, L, C)."""
-    s = _solvers()
-    x = torch.randn(5, 3, 2)
-    out = s.chunked(lambda x: torch.stack([x, x * 2]), x, cat_dim=-3, buckets=[8])
-    assert out.shape == (2, 5, 3, 2)
-    assert torch.equal(out[1], x * 2)
+def test_states_over_time_are_cut_on_the_batch_axis() -> None:
+    """With every grid point the solutions are (T, B, L, C): the copies go from the batch axis."""
+    n, x   = 5, torch.randn(5, L, 2)
+    groups = group_events(torch.full((n,), L), L, CPU, batch_sizes=[8])
+    solved = [State(torch.stack([x[g.events], x[g.events] * 2]), torch.zeros(2, len(g.events), 0)) for g in groups]
+    out    = merge_groups(solved, groups, L)
+    assert out.x.shape == (2, n, L, 2) and out.z.shape == (2, n, 0)
+    assert torch.equal(out.x[1], x * 2)
+
+
+@pytest.mark.parametrize("buckets", [None, "auto", [8]])
+def test_the_groups_are_on_the_cpu_under_another_default_device(buckets) -> None:
+    """A caller may set a default device (``torch.set_default_device``); the lengths, and what indexes them, stay on
+    the CPU."""
+    n = torch.tensor([3, 9, 5, 12, 4])
+    with torch.device("meta"):
+        groups = group_events(n, 16, CPU, buckets, split_size=2, batch_sizes=[4])
+    assert torch.cat([g.events[:g.n_real] for g in groups]).sort().values.tolist() == [0, 1, 2, 3, 4]
 
 
 def test_forward_reads_compile_buckets_from_odeint_conf() -> None:
-    import inspect
-
-    src = inspect.getsource(Solvers._solve_as_configured)   # _forward's step that reads odeint_conf
-    assert 'cfg.get("compile_buckets")' in src
+    model, seen = LEGOLtng(_tiny_config()), set()
+    model.rc.odeint_conf.update(method="euler", step_size=0.5, compile_buckets=[8])
+    model.model.register_forward_pre_hook(lambda mod, args: seen.add(len(args[0])))
+    out = model(_fake_batch(B=5))
+    assert seen == {8} and len(out[0]) == 5

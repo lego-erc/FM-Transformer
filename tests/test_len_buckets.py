@@ -13,7 +13,8 @@ import pytest
 import torch
 from torch.utils.data import DistributedSampler
 
-from legofmt.cfm.packing import Packer, ffd
+from legofmt.cfm.bucketing import cheapest_groups
+from legofmt.cfm.packing import PackedRows, first_fit_decreasing
 from legofmt.data.load.loader import LengthBucketBatchSampler, merge_sparse
 from legofmt.data.struct import DataStruct
 from legofmt.main.modules import LEGOLtng
@@ -206,16 +207,16 @@ def test_packed_velocity_matches_the_padded_one(model_args: dict) -> None:
     ds = _ragged_batch(PACK_OUT)
     x, t, kw = _pack_inputs(model, ds)
     padded = model.model(x, t, **kw)
-    packer = Packer(model.model, ds.am.full.sum(1).numpy(), L_MAX, torch.device("cpu"))
-    packed = packer(x, t, **kw)
+    rows   = PackedRows(ds.lengths, L_MAX, torch.device("cpu"))
+    packed = rows.run(model.model, x, t, **kw)
     real = ds.am.full.unsqueeze(-1)
-    assert packer.R == 16 and int((packer.at < 16 * L_MAX).sum()) == len(ds)   # 5 rows, padded to 16
+    assert rows.R == 16 and int((rows.first_slot < 16 * L_MAX).sum()) == len(ds)   # 5 rows, padded to 16
     torch.testing.assert_close(packed * real, padded * real, rtol=1e-5, atol=1e-6)
 
 
 def test_ffd_places_every_event_inside_one_row_without_overlap() -> None:
     n = torch.randint(1, 17, (500,), generator=torch.Generator().manual_seed(0)).numpy()
-    row, start, R = ffd(n, 16)
+    row, start, R = first_fit_decreasing(n, 16)
     assert (start >= 0).all() and (start + n <= 16).all() and row.max() == R - 1
     used = torch.zeros(R, 16, dtype=torch.int64)
     for r, s, k in zip(row, start, n):
@@ -384,8 +385,7 @@ def test_bucketed_generation_matches_unbucketed(timesteps: bool) -> None:
 def test_packed_generation_matches_unbucketed(monkeypatch, ode, len_pack, solves) -> None:
     """``odeint_conf.len_mode: pack`` solves the events of at most ``len_pack`` tokens in packed rows, in pieces of at
     most ``GEN_SLOTS`` slots, the longer ones by bucket; the generated events are those of the unbucketed solve."""
-    import legofmt.cfm.solvers as solvers
-    monkeypatch.setattr(solvers, "GEN_SLOTS", 24)      # the short events fill 5 rows: 2 pieces
+    monkeypatch.setattr("legofmt.cfm.bucketing.GEN_SLOTS", 24)      # the short events fill 5 rows: 2 pieces
     ode = {"method": "euler", "step_size": 0.25, **ode}
     plain = _model(_config(odeint=dict(ode), step_cond=True))
     packed = _model(_config(odeint=dict(ode, len_mode="pack", len_pack=len_pack), step_cond=True))
@@ -412,7 +412,6 @@ def test_packed_generation_refuses_geom_encoder() -> None:
 
 def test_cheapest_groups_minimise_tokens_plus_a_cost_per_solve() -> None:
     from itertools import combinations
-    from legofmt.cfm.solvers import cheapest_groups
     buckets = torch.tensor([8, 10, 12, 14, 16, 20])
     assert cheapest_groups(torch.tensor([100, 100]), buckets[:2], 0).tolist() == [0, 1]
     assert cheapest_groups(torch.tensor([100, 100]), buckets[:2], 10 ** 6).tolist() == [1]
@@ -437,8 +436,7 @@ def test_cheapest_groups_minimise_tokens_plus_a_cost_per_solve() -> None:
 def test_generation_buckets_by_length_unless_switched_off(monkeypatch, odeint, n_out, lengths) -> None:
     """Without ``odeint_conf.len_buckets`` generation uses ``auto``: unbucketed, 85 % of the tokens the field runs are
     padding."""
-    import legofmt.cfm.solvers as solvers
-    monkeypatch.setattr(solvers, "SOLVE_COST", 32, raising=False)
+    monkeypatch.setattr("legofmt.cfm.bucketing.SOLVE_COST", 32)
     cfg = _tiny_config({"max_seq_l": 16, "ntypes": 16, "step_cond": False})
     cfg["config"]["odeint_conf"] = {"method": "euler", "step_size": 0.25, **odeint}
     model = _model(cfg)

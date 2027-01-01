@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from legofmt.data.struct import EDEP_TOKEN
 from legofmt.main.modules import LEGOLtng
 from test_helpers import _fake_batch, _tiny_config
 
@@ -38,3 +39,26 @@ def test_rk4_intermediates_follow_the_time_grid() -> None:
     ds = _fake_batch()
     xs = m.solve(ds, method="rk4", step_size=0.25, return_intermediates=True)
     assert xs.shape[0] == 5  # x_0 and one state per step, as for euler / midpoint
+
+
+@pytest.mark.parametrize("step_size", [None, 0.25])
+def test_an_adaptive_method_picks_its_own_steps(step_size: float | None) -> None:
+    """flow_matching's ``dopri5`` (legacy) asks for ``step_size=None``, and ignores a number."""
+    torch.manual_seed(0)
+    m, ds = LEGOLtng(_tiny_config()), _fake_batch()
+    x0 = m.gen_base_wrapper(ds)
+    out = m.solve(ds, x_init=x0, method="dopri5", step_size=step_size)
+    torch.testing.assert_close(out, m.solve(ds, x_init=x0, method="rk4", step_size=0.05), atol=1e-3, rtol=0)
+
+
+@pytest.mark.parametrize("slope", [0.0, 1.0])
+def test_the_likelihood_of_a_field_at_rest_is_the_bases(slope: float) -> None:
+    """With zero velocity the data is its own x_0 and the divergence is 0: log p(x_1) = log p_0(x_1). ``slope``: the
+    velocity is 0 at the E_dep token's filler too, but not next to it. The filler is not data: this changes nothing."""
+    torch.manual_seed(0)
+    m, ds = LEGOLtng(_tiny_config()), _fake_batch()
+    filler = torch.zeros_like(ds.f.model_in)
+    filler[:, EDEP_TOKEN, 1:] = slope
+    m.model.forward = lambda x, *_, **__: filler * (x - ds.f.model_in)
+    log_p0 = lambda x: x[..., 0].sum(1)
+    torch.testing.assert_close(m.log_likelihood(ds, log_p0=log_p0, step_size=0.25), log_p0(ds.f.model_in))

@@ -14,11 +14,10 @@ import math
 import pytest
 import torch
 
-from legofmt.data.struct import DataStruct
-from legofmt.geometry.geom_trafos import AngleZoom, zoom_polar
-from legofmt.main.modules import LEGOLtng
 from legofmt.config import resolve_legoltng_config
-
+from legofmt.data.struct import DataStruct
+from legofmt.geometry.zoom import build_zoom, zoom_polar
+from legofmt.main.modules import LEGOLtng
 from test_helpers import _fake_batch, _tiny_config
 
 THETA_S = 2e-3
@@ -36,13 +35,13 @@ def _pairs(n: int = 4096) -> tuple[torch.Tensor, torch.Tensor]:
 
 def test_zoom_round_trips() -> None:
     u, v = _pairs()
-    back = zoom_polar(zoom_polar(v, u, AngleZoom(THETA_S).fwd), u, AngleZoom(THETA_S).inv)
+    back = zoom_polar(zoom_polar(v, u, build_zoom(THETA_S).fwd), u, build_zoom(THETA_S).inv)
     assert (back - v).abs().max() < 1e-9
 
 
 def test_zoom_maps_the_polar_angle_and_keeps_the_azimuth() -> None:
     u, v = _pairs()
-    z = zoom_polar(v, u, AngleZoom(THETA_S).fwd)
+    z = zoom_polar(v, u, build_zoom(THETA_S).fwd)
     theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
     theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
     expect = math.pi * torch.log1p(theta / THETA_S) / math.log1p(math.pi / THETA_S)
@@ -50,7 +49,7 @@ def test_zoom_maps_the_polar_angle_and_keeps_the_azimuth() -> None:
     plane = torch.linalg.cross(u, v)
     assert (plane * z).sum(-1).abs().max() < 1e-9                                  # in the (u, v) plane
     assert ((torch.linalg.cross(u, z) * plane).sum(-1) >= -1e-12).all()            # on v's side of u
-    assert torch.allclose(zoom_polar(u, u, AngleZoom(THETA_S).fwd), u)                 # the incoming direction is fixed
+    assert torch.allclose(zoom_polar(u, u, build_zoom(THETA_S).fwd), u)            # the incoming direction is fixed
 
 
 MAG = 20.0
@@ -58,14 +57,14 @@ MAG = 20.0
 
 def test_local_zoom_round_trips() -> None:
     u, v = _pairs()
-    back = zoom_polar(zoom_polar(v, u, AngleZoom(THETA_S, mag=MAG).fwd), u, AngleZoom(THETA_S, mag=MAG).inv)
+    back = zoom_polar(zoom_polar(v, u, build_zoom(THETA_S, mag=MAG).fwd), u, build_zoom(THETA_S, mag=MAG).inv)
     assert (back - v).abs().max() < 1e-9
 
 
 def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> None:
     """theta' = c (theta + (m - 1) theta_s atan(theta / theta_s)): slope c m at 0, c far from the core, pi kept."""
     u, v = _pairs()
-    z = zoom_polar(v, u, AngleZoom(THETA_S, mag=MAG).fwd)
+    z = zoom_polar(v, u, build_zoom(THETA_S, mag=MAG).fwd)
     theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
     theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
     c = math.pi / (math.pi + (MAG - 1) * THETA_S * math.atan(math.pi / THETA_S))
@@ -75,7 +74,7 @@ def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> 
     wide = theta > 0.3
     assert ((theta_z[wide] - theta[wide]).abs() < (MAG - 1) * THETA_S * math.pi / 2).all()   # at most the core's shift
     pole = torch.tensor([[0.0, 0.0, -1.0]], dtype=torch.float64)
-    assert torch.allclose(zoom_polar(pole * -1, pole, AngleZoom(THETA_S, mag=MAG).fwd), pole * -1)  # theta = pi stays
+    assert torch.allclose(zoom_polar(pole * -1, pole, build_zoom(THETA_S, mag=MAG).fwd), pole * -1)  # theta = pi stays
 
 
 @pytest.mark.parametrize("theta_s", [1e-5, 3e-3, 0.1, 0.5])
@@ -84,7 +83,7 @@ def test_local_zoom_magnifies_the_core_and_leaves_wide_angles_almost_alone() -> 
 def test_the_zoom_inverse_is_converged(theta_s, kw) -> None:
     """The inverse reaches rounding over the zooms a config can ask for, not only at the recipe's; a zoomed angle past
     0 or pi, which a flow state can have, maps to that end."""
-    zoom  = AngleZoom(theta_s, **kw)
+    zoom  = build_zoom(theta_s, **kw)
     theta = torch.cat((torch.logspace(-10, 0, 2001, dtype=torch.float64),
                        torch.linspace(0, math.pi, 20001, dtype=torch.float64)))
     assert ((zoom.inv(zoom.fwd(theta)) - theta).abs() <= 1e-13 + 1e-12 * theta).all()
@@ -97,11 +96,12 @@ def test_the_sinh_zoom_is_close_to_the_atan_zoom(mag) -> None:
     """Both zooms magnify alike to 10 % at every angle, by c m at 0, and keep pi; in fp32 too, where the sinh of a wide
     angle would overflow."""
     theta  = torch.logspace(-7, math.log10(math.pi), 2001, dtype=torch.float64).requires_grad_()
-    slopes = [torch.autograd.grad(AngleZoom(3e-3, mag=mag, fn=fn).fwd(theta).sum(), theta)[0] for fn in ("atan", "sinh")]
+    slopes = [torch.autograd.grad(build_zoom(3e-3, mag=mag, fn=fn).fwd(theta).sum(), theta)[0]
+              for fn in ("atan", "sinh")]
     assert (slopes[1] / slopes[0] - 1).abs().max() < 0.1
     c = math.pi / (math.pi + (mag - 1) * 3e-3 * math.atan(math.pi / 3e-3))
     assert slopes[1][0].item() == pytest.approx(c * mag, rel=3e-3)
-    zoom, x = AngleZoom(3e-3, mag=mag, fn="sinh"), theta.detach().float()
+    zoom, x = build_zoom(3e-3, mag=mag, fn="sinh"), theta.detach().float()
     assert zoom.fwd(x).dtype == torch.float32 and zoom.fwd(x)[-1].item() == pytest.approx(math.pi, abs=1e-6)
     assert (zoom.inv(zoom.fwd(x)) - x).abs().max() < 1e-6
 
@@ -121,6 +121,8 @@ def test_config_resolves_the_local_zoom_key() -> None:
         resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=1.0))
     with pytest.raises(ValueError, match="dir_zoom_mag"):
         resolve_legoltng_config(_tiny_config(dir_zoom=THETA_S, dir_zoom_mag=MAG, dir_zoom_mix=0.5))
+    with pytest.raises(ValueError, match="dir_zoom_mag"):   # it would train without a zoom
+        resolve_legoltng_config(_tiny_config(dir_zoom_mag=MAG))
 
 
 def _model(**gate) -> LEGOLtng:
@@ -151,13 +153,11 @@ def test_config_resolves_the_dir_zoom_keys() -> None:
 
 def test_only_outgoing_tokens_of_forward_events_are_zoomed() -> None:
     model = _model()
-    ds = _fake_batch()
-    x, am = ds.f.full, ds.am.full
-    fwd = torch.ones(len(ds), dtype=torch.bool)
-    fwd[0] = False
-    z = model._zoom_dirs(x, am, fwd)
-    n = model.rc.n_prefix
-    out_tokens = am.clone()
+    ds, n = _fake_batch(), model.rc.n_prefix
+    ds.m.full[0, n] = 1                                       # event 0 generates its incoming particle
+    x = ds.f.full
+    z = model.frame.zoomed(ds).f.full
+    out_tokens = ds.am.full.clone()
     out_tokens[:, :n + 1] = False
     out_tokens[0] = False
     assert torch.equal(z[~out_tokens], x[~out_tokens])
@@ -172,7 +172,7 @@ def test_events_with_more_nucleons_than_the_gate_are_not_zoomed() -> None:
     model = _model(**GATED)
     ds = _nucleon_batch(model)
     x, n = ds.f.full, model.rc.n_prefix
-    z = model._zoom_dirs(x, ds.am.full, torch.ones(len(ds), dtype=torch.bool), pdgids=ds.f.pdgids)
+    z = model.frame.zoomed(ds).f.full
     assert torch.equal(z[0], x[0])
     assert not torch.allclose(z[1, n + 1:, 1:4], x[1, n + 1:, 1:4])
 
@@ -185,7 +185,7 @@ def test_training_step_learns_the_zoomed_targets(gate) -> None:
     orig = model.gen_base_wrapper
     model.gen_base_wrapper = lambda ds_t, *a, **k: seen.append(ds_t.f.full.clone()) or orig(ds_t, *a, **k)
     ds = _nucleon_batch(model) if gate else _fake_batch()
-    expect = model._zoom_dirs(ds.f.full, ds.am.full, ds.m.full[:, model.rc.n_prefix] == 0, pdgids=ds.f.pdgids)
+    expect = model.frame.zoomed(ds).f.full
     model._step(ds, 0)
     keep = ds.am.full
     assert torch.allclose(seen[0][..., 1:4][keep], expect[..., 1:4][keep])
@@ -196,10 +196,8 @@ def test_forward_undoes_the_zoom_on_the_generated_sample(gate) -> None:
     """The solver works in zoomed coordinates; ``forward`` hands back physical directions."""
     model = _model(**gate).eval()
     ds = _nucleon_batch(model) if gate else _fake_batch()
-    target = ds.f.model_in.clone()
-    fwd = ds.m.full[:, model.rc.n_prefix] == 0
-    zoomed = model._zoom_dirs(target, ds.am.full, fwd, pdgids=ds.f.pdgids)
-    model._solve_by_length = lambda *a, **k: zoomed.clone()
+    target, zoomed = ds.f.model_in.clone(), model.frame.zoomed(ds).f.model_in
+    model._solve = lambda *a, **k: zoomed.clone()
     sols, _, _ = model(ds)
     keep = ds.am.full
     assert torch.allclose(sols[..., 1:4][keep], target[..., 1:4][keep], atol=1e-5)
@@ -211,11 +209,23 @@ def test_blended_zoom_round_trips_and_keeps_the_backward_hemisphere_wide(mix) ->
     The pure log puts the whole backward hemisphere into the last 9% of theta' (theta_s 2e-3), where the flow's error
     is magnified ~4x in physical angle: backward particles of nuclear interactions were generated 2-4x too often."""
     u, v = _pairs()
-    z = zoom_polar(v, u, AngleZoom(THETA_S, mix).fwd)
+    z = zoom_polar(v, u, build_zoom(THETA_S, mix).fwd)
     theta = torch.atan2(torch.linalg.cross(u, v).norm(dim=-1), (u * v).sum(-1))
     theta_z = torch.atan2(torch.linalg.cross(u, z).norm(dim=-1), (u * z).sum(-1))
     expect = mix * theta + (1 - mix) * math.pi * torch.log1p(theta / THETA_S) / math.log1p(math.pi / THETA_S)
     assert torch.allclose(theta_z, expect, atol=1e-9)
-    assert (zoom_polar(z, u, AngleZoom(THETA_S, mix).inv) - v).abs().max() < 1e-9
+    assert (zoom_polar(z, u, build_zoom(THETA_S, mix).inv) - v).abs().max() < 1e-9
     back = mix * math.pi / 2 + (1 - mix) * math.pi * math.log1p(math.pi / 2 / THETA_S) / math.log1p(math.pi / THETA_S)
     assert math.pi - back > 0.09 * math.pi + mix * 0.4
+
+
+def test_filtering_the_outgoing_species_leaves_the_incoming_particle() -> None:
+    """``filter_pdgid`` without the incoming photon's: it stays, and the zoom, about its direction, is undone."""
+    model, ds = _model().eval(), _fake_batch()
+    zoomed    = model.frame.zoomed(ds).f.model_in
+    model._solve = lambda *a, **k: zoomed.clone()
+    shown = model(ds)[0]
+    model.rc.odeint_conf["filter_pdgid"] = [211]
+    only_pions = model(ds)[0]
+    n = model.rc.n_prefix
+    torch.testing.assert_close(only_pions[:, n:], shown[:, n:], rtol=0, atol=0)

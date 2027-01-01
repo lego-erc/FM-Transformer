@@ -1,37 +1,40 @@
-"""Solver methods superseded by the hand-unrolled manifold steps (:mod:`legofmt.cfm.solvers`), kept so older configs
-still run unchanged: every ``method`` other than ``euler`` / ``midpoint`` / ``rk4`` (e.g. ``dopri5``) is integrated by
-flow_matching's Euclidean ``ODESolver``, over the bare time grid ``[0, 1]``.
+"""Solver methods that ``cfm/ode.py`` does not have, kept so older configs still run unchanged: every ``method``
+other than ``euler`` / ``midpoint`` / ``rk4`` (e.g. ``dopri5``) is integrated by flow_matching's Euclidean
+``ODESolver``, which makes its own steps over [0, 1], or between the times of an explicit ``time_grid``.
 """
 
 from flow_matching.solver import ODESolver
 from torch import Tensor
 
+from legofmt.cfm.state import BatchField, State
 
-def odesolver_sample(model, x_init: Tensor, time_grid: Tensor, step_size: float, method: str,
-                     return_intermediates: bool, z: list, **extras) -> Tensor:
-    """Integrates ``x_init`` along ``time_grid`` with flow_matching's ``ODESolver``.
 
-    ``Solvers._solve_in_chunks`` hands every method that is not one of its own here.
+def odesolver_sample(field: BatchField, s0: State, time_grid: Tensor, step_size: float, method: str,
+                     return_intermediates: bool) -> State:
+    """Integrates ``s0`` along ``time_grid`` with a method that ``ode.integrate`` does not have, e.g. an adaptive one.
+
+    A wrapper around flow_matching's ``ODESolver``, which moves plain tokens: unpacks the ``State`` and packs it again.
+
+    Used for old configs that generate with such a solver (``Solvers._integrate``).
 
     Args:
-        model:                the field (``ProjectModel``).
-        x_init:               (B, L, 7), the start.
+        field:                the field on the batch.
+        s0:                   the start.
         time_grid:            the time grid: ``[0, 1]``, or an explicit one.
         step_size:            the step of a fixed-step method.
         method:               a torchdiffeq method.
         return_intermediates: return the state at every grid point.
-        z:                    the ``model_conf.edep_ae`` latent, in a list; it has to be empty.
-        extras:               the field's keyword inputs.
 
     Returns:
-        The final state (B, L, 7), or every grid point's (T, B, L, 7).
+        The final state, or every grid point's, stacked.
 
     Raises:
-        NotImplementedError: there is a latent.
+        NotImplementedError: there is a latent (``model_conf.edep_ae``).
     """
-    if z:
+    if s0.z.shape[-1]:
         raise NotImplementedError(f"method {method!r} does not integrate the model_conf.edep_ae latent.")
-    return ODESolver(velocity_model=model).sample(
-        x_init=x_init, time_grid=time_grid, step_size=step_size, method=method,
-        return_intermediates=return_intermediates, **extras,
+    x = ODESolver(velocity_model=field.velocity).sample(
+        x_init=s0.x, time_grid=time_grid, step_size=step_size, method=method,
+        return_intermediates=return_intermediates,
     )
+    return State(x, x.new_zeros(*x.shape[:-2], 0))

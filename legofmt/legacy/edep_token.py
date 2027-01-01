@@ -78,9 +78,3 @@ def whiten_edep_options(f: Tensor, generated: Tensor, mu: Tensor, sig: Tensor, e
                           for a in (mu, torch.log(unit))], -1)
         token.copy_(torch.where(generated.unsqueeze(-1), torch.ones_like(token) if inverse else code, token))
     return f
-
-
-# ---- temporary: old names that files still use until they change too -------------------------------------------------
-
-class LegacyEdepToken:
-    """Empty: ``LEGOLtng`` still names it among its bases."""

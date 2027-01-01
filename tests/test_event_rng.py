@@ -165,9 +165,8 @@ def test_keyed_base_pairs_slots_by_species_and_rank(generator: GenerateOut) -> N
     draws = {}
     for name, counts in (("base", torch.tensor([[1, 2]])), ("extra", torch.tensor([[2, 2]]))):
         ds = DataStruct(*generator.build_batch(cm, pt, counts))
-        ds_t, _ = generator.model._prep_solve(ds)
-        x0 = generator.model.gen_base_wrapper(ds_t, rng=EventRNG(torch.tensor([7])))
-        draws[name] = (x0, ds_t.f.out_p[0, :, -1])
+        x0 = generator.model.gen_base_wrapper(ds, rng=EventRNG(torch.tensor([7])))
+        draws[name] = (x0, ds.f.out_p[0, :, -1])
     (b, pid_b), (e, pid_e) = draws["base"], draws["extra"]
     n0 = generator.n_prefix + 1
     pions_b, pions_e = n0 + (pid_b == pid_b[1]).nonzero()[:, 0], n0 + (pid_e == pid_b[1]).nonzero()[:, 0]
@@ -232,12 +231,12 @@ def test_keyed_latents_follow_their_events_through_length_buckets() -> None:
     ds = _latent_batch()
     ds = DataStruct(ds.f.full, ds.m.full, ds.am.full.clone())
     ds.am.full[0, -1] = False                       # two lengths: the bucketed solve reorders the rows
-    base = m.gen_base_wrapper(ds)
-    keys = torch.tensor([10, 20])
-    m._solve_by_length(ds, base, rng=EventRNG(keys), step_size=0.5, method="euler")
+    rng = EventRNG(torch.tensor([10, 20]))
+    m.rc.odeint_conf.update(step_size=0.5, method="euler", len_buckets=None)
+    m(ds, rng=rng)
     plain = m._edep_latents
     m.rc.odeint_conf["len_buckets"] = [4]
-    m._solve_by_length(ds, base, rng=EventRNG(keys), step_size=0.5, method="euler")
+    m(ds, rng=rng)
     torch.testing.assert_close(m._edep_latents, plain)
 
 

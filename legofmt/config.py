@@ -350,10 +350,6 @@ def _build_flow(config: dict, state_dict: dict | None) -> ResolvedLEGOConfig:
     model_args = model_conf["model_args"]
     set_layout(*layout_of(model_conf))
 
-    # temporary: main/modules.py still loads the weights with strict=False
-    if model_conf.get("edep_ae") and state_dict and "lat_in.weight" not in state_dict:
-        raise ValueError("model_conf.edep_ae checkpoint without the latent token (lat_in)")
-
     options = _option_values(ResolvedLEGOConfig, dl_conf | model_conf)
     if options["ot_coupling"] is True:
         options["ot_coupling"] = "exact"

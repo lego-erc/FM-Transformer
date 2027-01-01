@@ -138,8 +138,6 @@ class ProjectModel(nn.Module):
         x_seen = torch.where(attn_mask.unsqueeze(-1), x_p, x)
         return x_p, restore_wide_cond(x_seen, x)
 
-    _prep_x = _on_manifold   # temporary: legacy/reflow.py still uses the old name
-
     def _times(self, t: Tensor, d: Tensor | None, mask: Tensor, attn_mask: Tensor) -> tuple[Tensor, Tensor | None]:
         """Returns the time and the step size as the network takes them, (B or 1, 1) each.
 

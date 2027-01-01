@@ -7,7 +7,7 @@ match the einsum reference to float32 rounding (outputs and parameter gradients)
 import torch
 
 from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
-from legofmt.main.modules import LEGOLtng as Flow   # temporary: until cfm/flow.py is there
+from legofmt.cfm.flow import Flow
 from test_helpers import _tiny_config
 
 

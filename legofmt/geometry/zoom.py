@@ -36,8 +36,7 @@ class LogZoom:
 
     def __init__(self, theta_s: float, mix: float = 0.0):
         self.theta_s, self.mix = theta_s, mix
-        # temporary, here and below: no .item(), as norm.py and modules.py still build zooms in compiled code
-        self.k = torch.log1p(_float64(torch.pi / theta_s)) / torch.pi
+        self.k = (torch.log1p(_float64(torch.pi / theta_s)) / torch.pi).item()
 
     def fwd(self, theta):
         return self.mix * theta + (1 - self.mix) * torch.log1p(theta / self.theta_s) / self.k
@@ -64,7 +63,7 @@ class AtanZoom:
     def __init__(self, theta_s: float, m: float):
         self.theta_s, self.m = theta_s, m
         at_pi  = torch.pi + (m - 1) * theta_s * torch.atan(_float64(torch.pi / theta_s))   # what c scales to pi
-        self.c = torch.pi / at_pi   # temporary: no .item()
+        self.c = (torch.pi / at_pi).item()
 
     def fwd(self, theta):
         return self.c * (theta + (self.m - 1) * self.theta_s * torch.atan(theta / self.theta_s))
@@ -91,7 +90,7 @@ class SinhZoom:
     def __init__(self, theta_s: float, m: float):
         width = _ATAN_FIT * theta_s * (m - 1) / torch.log(_float64(m))
         h_pi  = _asinh_sinh(torch.pi / width, m)   # h_m(pi / width)
-        self.m, self.width, self.h_pi = m, width, h_pi   # temporary: no .item()
+        self.m, self.width, self.h_pi = m, width.item(), h_pi.item()
 
     def fwd(self, theta):
         return torch.pi * _asinh_sinh(theta / self.width, self.m) / self.h_pi

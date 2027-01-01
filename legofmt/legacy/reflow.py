@@ -21,6 +21,7 @@ from legofmt.cfm.cfm_trafo_x import CFMTrafo_x
 from legofmt.data.struct import DataStruct
 from legofmt.main.generate import GenerateOut
 from legofmt.cfm.project_model import ProjectModel
+from legofmt.cfm.state import BatchField, State
 from legofmt.main.modules import LEGOLtng
 
 
@@ -49,20 +50,21 @@ def _build_reflow_teacher(reflow_path: str | None) -> nn.Module | None:
 
 
 class ProjectModelDirect(ProjectModel):
-    """The ``ProjectModel`` of the one-step model: it returns ``x + field(x)``, projected onto the manifold.
+    """A wrapper around the field of the one-step model: returns ``x + field(x)``, projected onto the manifold.
 
-    The field takes no time and predicts a residual in place of a velocity. Only the generated tokens are projected;
-    a conditioning token, whose filler ``projx`` cannot take, is returned as it is.
+    The field takes no time and predicts a residual in place of a velocity. Only the generated tokens are projected; the
+    others keep the values that the field has seen (``_on_manifold``).
     """
 
     def forward(self, x: Tensor, mask: Tensor, attn_mask: Tensor, types: Tensor,
                 pdgids: Tensor | None = None) -> Tensor:
-        _, x_att = self._prep_x(x, attn_mask)
-        out_raw  = x_att + self.vf(x_att, mask, attn_mask, types, pdgids)
+        """Overrides ``ProjectModel.forward``."""
+        _, x_seen = self._on_manifold(x, attn_mask)
+        out_raw  = x_seen + self.vf(x_seen, mask, attn_mask, types, pdgids)
         gen = (mask == 1).unsqueeze(-1)
         ref = torch.zeros_like(out_raw)
         ref[..., [1, 4]] = 1.0
-        safe = torch.where(gen, out_raw, ref)  # on conditioning tokens a filler that projx can take
+        safe = torch.where(gen, out_raw, ref)  # on the other tokens any vector that projx can take: dropped below
         return torch.where(gen, self.manifold.projx(safe), out_raw)
 
 
@@ -94,17 +96,20 @@ class LEGOLtngDirect(LEGOLtng):
             self.log_dict(logs, on_step=True, on_epoch=False, logger=True, sync_dist=False)
         return loss
 
-    def _solve(self, ds_t: "DataStruct | tuple[Tensor, Tensor, Tensor]", x_init: Tensor | None = None,
-               split_size: int | None = None, **_kw) -> Tensor:
-        """Solves with one forward of the field; the solver arguments in ``_kw`` are not read.
+    def _whiten_edep_with_prior(self, f: Tensor, *_args, **_kwargs) -> Tensor:
+        """Returns ``f`` as it is: the network predicts the deposit itself, even where ``x_0`` is in units of the prior.
 
-        The inherited ``solve`` (under ``torch.no_grad``) and ``_solve_by_length`` both call this.
+        Overrides ``BaseDist._whiten_edep_with_prior``.
         """
-        ds_t, pdgids_idx = self._prep_solve(ds_t)
-        if x_init is None:
-            x_init = self.gen_base_wrapper(ds_t)
-        fwd = lambda x, m, a, pi: self.model(x, mask=m, attn_mask=a, types=self.types_embd, pdgids=pi)
-        return self.chunked(fwd, x_init, ds_t.m.full, ds_t.am.full, pdgids_idx, split_size=split_size)
+        return f
+
+    def _integrate(self, field: BatchField, s0: State, *_solver_args) -> State:
+        """Solves with one forward of the field; the solver's arguments are not read.
+
+        Overrides ``Solvers._integrate``.
+        """
+        x1 = self.model(s0.x, mask=field.mask, attn_mask=field.attn_mask, types=field.types, pdgids=field.species)
+        return State(x1, s0.z)
 
 
 class GenerateOutDirect(GenerateOut):

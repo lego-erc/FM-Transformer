@@ -10,15 +10,14 @@ import torch
 
 from test_helpers import _gun_cond, _save_flow_ckpt, _save_mult_ckpt
 from legofmt.data.struct import _F
-from legofmt.legacy.reflow import GenerateOutDirect as GenerateOut
+from legofmt.legacy.reflow import GenerateOutDirect as GenerateOut, LEGOLtngDirect
 from legofmt.main.generate import GenerateIn, mult_energy_scale
-from legofmt.main.modules import LEGOLtng as LEGOLtngVelocity
 
 
 @pytest.fixture(scope="module")
 def generator(tmp_path_factory: pytest.TempPathFactory) -> GenerateOut:
     tmp = tmp_path_factory.mktemp("direct_ckpts")
-    return GenerateOut(str(_save_flow_ckpt(tmp)), str(_save_mult_ckpt(tmp)), device="cpu")
+    return GenerateOut(str(_save_flow_ckpt(tmp, cls=LEGOLtngDirect)), str(_save_mult_ckpt(tmp)), device="cpu")
 
 
 def test_instantiation(generator: GenerateOut) -> None:
@@ -141,7 +140,7 @@ def test_generate_in_smoke(tmp_path_factory: pytest.TempPathFactory) -> None:
     """``GenerateIn`` infers the incoming particle from a batch with raw PDG ids, on tiny offline checkpoints."""
     tmp = tmp_path_factory.mktemp("in_ckpts")
     gen_in = GenerateIn(
-        str(_save_flow_ckpt(tmp, LEGOLtngVelocity)), str(_save_mult_ckpt(tmp)), device="cpu",
+        str(_save_flow_ckpt(tmp)), str(_save_mult_ckpt(tmp)), device="cpu",
     )
     in_p = gen_in(_fake_shower())
     assert in_p.shape == (2, 1, 8)

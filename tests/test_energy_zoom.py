@@ -14,7 +14,6 @@ import torch
 
 from legofmt.config import resolve_legoltng_config
 from legofmt.main.modules import LEGOLtng
-
 from test_helpers import _fake_batch, _tiny_config
 
 ZOOM = {"energy_zoom": 3e-3, "energy_zoom_mag": 10.0}
@@ -27,11 +26,10 @@ def _model(**conf) -> LEGOLtng:
 
 
 def _batch():
-    """A batch with outgoing energies near the E_in end and across [0, 1]; event 0 inverse, event 1 forward."""
+    """A batch with outgoing energies near the E_in end and across [0, 1]."""
     ds = _fake_batch(B=2, L=5, edep_generated=True)
     ds.f.full[:, 3:, 0] = torch.tensor([2e-3, 0.3])
-    fwd = torch.tensor([False, True])
-    return ds, fwd
+    return ds
 
 
 def test_config_takes_both_keys_together() -> None:
@@ -45,38 +43,37 @@ def test_config_takes_both_keys_together() -> None:
 
 def test_only_outgoing_energies_of_forward_events_change_and_round_trip() -> None:
     m = _model()
-    ds, fwd = _batch()
-    x, am, n = ds.f.full, ds.am.full, m.rc.n_prefix
-    z = m._zoom_energy(x, am, fwd)
-    out = am.clone()
+    ds, n = _batch(), m.rc.n_prefix
+    ds.m.full[0, n] = 1                                                              # event 0 is an inverse one
+    x, z = ds.f.full, m.frame.zoomed(ds).f.full
+    out = ds.am.full.clone()
     out[:, :n + 1] = False
-    out[~fwd] = False
+    out[0] = False
     assert torch.equal(z[~out], x[~out]) and torch.equal(z[..., 1:], x[..., 1:])
     assert (z[out][:, 0] > x[out][:, 0]).all()                                       # magnified at the E_in end
-    torch.testing.assert_close(m._zoom_energy(z, am, fwd, inverse=True), x, rtol=0, atol=1e-6)
+    torch.testing.assert_close(m.frame.leave(z, m.frame.enter(ds)[1]), x, rtol=0, atol=1e-6)
 
 
 @pytest.mark.parametrize("zoom_fn", ["atan", "sinh"])
 def test_the_field_reads_the_unzoomed_energy(zoom_fn) -> None:
     """The field's energy branch sees the same ln E for a zoomed generated token as the plain branch for the token."""
     m = _model(zoom_fn=zoom_fn)
-    vf = m.model.vf
-    torch.nn.init.normal_(vf.energy.weight)
-    ds, fwd = _batch()
+    energy = m.model.vf.energy
+    torch.nn.init.normal_(energy.weight)
+    ds = _batch()
     gen, pid = ds.m.full == 1, m.convert_pdgids(ds.f.pdgids)
-    zoomed = m._zoom_energy(ds.f.full, ds.am.full, torch.ones_like(fwd))[..., :7]
-    ref = vf.energy(ds.f.model_in, pid, gen & False)                          # no generated token: no unzoom
-    torch.testing.assert_close(vf.energy(zoomed, pid, gen), ref, rtol=0, atol=1e-4)
+    zoomed = m.frame.zoomed(ds).f.model_in
+    ref = energy(ds.f.model_in, pid, gen & False)                                    # no generated token: no unzoom
+    torch.testing.assert_close(energy(zoomed, pid, gen), ref, rtol=0, atol=1e-4)
 
 
 def test_zoom_fn_sets_the_energy_and_the_direction_zoom() -> None:
-    atan, sinh = (_model(dir_zoom=3e-3, dir_zoom_mag=10.0, zoom_fn=fn) for fn in ("atan", "sinh"))
-    ds, fwd = _batch()
-    x, am = ds.f.full, ds.am.full
-    for zoom in ("_zoom_energy", "_zoom_dirs"):
-        z = getattr(sinh, zoom)(x, am, fwd)
-        assert not torch.allclose(z, getattr(atan, zoom)(x, am, fwd), rtol=0, atol=1e-5)
-        torch.testing.assert_close(getattr(sinh, zoom)(z, am, fwd, inverse=True), x, rtol=0, atol=1e-5)
+    atan, sinh = (_model(dir_zoom=3e-3, dir_zoom_mag=10.0, zoom_fn=fn).frame for fn in ("atan", "sinh"))
+    ds = _batch()
+    z, z_atan = sinh.zoomed(ds).f, atan.zoomed(ds).f
+    assert not torch.allclose(z.energy, z_atan.energy, rtol=0, atol=1e-5)
+    assert not torch.allclose(z.mom, z_atan.mom, rtol=0, atol=1e-5)
+    torch.testing.assert_close(sinh.leave(z.full, sinh.enter(ds)[1]), ds.f.full, rtol=0, atol=1e-5)
 
 
 def test_training_step_learns_the_zoomed_targets() -> None:
@@ -86,7 +83,7 @@ def test_training_step_learns_the_zoomed_targets() -> None:
     model.gen_base_wrapper = lambda ds_t, *a, **k: seen.append(ds_t.f.full.clone()) or orig(ds_t, *a, **k)
     ds = _fake_batch(B=2, L=5, edep_generated=True)
     n = model.rc.n_prefix
-    expect = model._zoom_energy(ds.f.full, ds.am.full, ds.m.full[:, n] == 0)
+    expect = model.frame.zoomed(ds).f.full
     model._step(ds, 0)
     keep = ds.am.full[:, n + 1:]
     assert torch.allclose(seen[0][:, n + 1:, 0][keep], expect[:, n + 1:, 0][keep])
@@ -96,10 +93,8 @@ def test_training_step_learns_the_zoomed_targets() -> None:
 def test_forward_undoes_the_zoom_on_the_generated_sample() -> None:
     model = _model().eval()
     ds = _fake_batch(B=2, L=5, edep_generated=True)
-    target = ds.f.model_in.clone()
-    n = model.rc.n_prefix
-    zoomed = model._zoom_energy(target, ds.am.full, ds.m.full[:, n] == 0)
-    model._solve_by_length = lambda *a, **k: zoomed.clone()
+    target, zoomed, n = ds.f.model_in.clone(), model.frame.zoomed(ds).f.model_in, model.rc.n_prefix
+    model._solve = lambda *a, **k: zoomed.clone()
     sols, _, _ = model(ds)
     keep = ds.am.full[:, n + 1:]
     assert torch.allclose(sols[:, n + 1:, 0][keep], target[:, n + 1:, 0][keep], atol=1e-5)

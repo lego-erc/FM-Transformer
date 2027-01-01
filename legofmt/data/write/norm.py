@@ -17,8 +17,6 @@ position   direction of x / edges             incoming: x moved on to where its 
 ``energy_kin: false`` and ``proj_ray: false`` (lines marked ``# legacy``).
 """
 
-from typing import NamedTuple
-
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -27,7 +25,7 @@ from legofmt.compat import dataset_already_normalised
 from legofmt.data.scales import EnergyScales
 from legofmt.data.struct import (EDEP_TOKEN, _F, _M, cond_scalars, layout_of, n_prefix, prefix_tokens, set_layout,
                                  size_is_cuboid)
-from legofmt.geometry.geom_trafos import AngleZoom, longest_first, on_cuboid, permute_axes
+from legofmt.geometry.geom_trafos import longest_first, on_cuboid, permute_axes
 from legofmt.geometry.product_manifold import build_manifold
 from legofmt.geometry.raytracing_proj import CubeTrace
 
@@ -168,7 +166,7 @@ class DataPrep(EnergyScales):
 
     @torch.no_grad()
     def norm_e(self, batch: tuple, inplace: bool = False, out_energy_mev: bool = True,
-               pid_in: Tensor | None = None, out_mev: bool | None = None) -> tuple:
+               pid_in: Tensor | None = None) -> tuple:
         """Converts every energy from MeV to its model scale (``data/scales.py``); the padding keeps its values.
 
         A legacy dataset (``out_energy_mev`` false) that already stores the incoming energy and E_dep on the model scale
@@ -191,7 +189,6 @@ class DataPrep(EnergyScales):
         Raises:
             ValueError: ``out_margin`` on an older dataset (``out_energy_mev`` false).
         """
-        if out_mev is not None: out_energy_mev = out_mev   # temporary: its old name
         f, m, am, *rest = batch   # rest: [edep_layers], or nothing
         if not out_energy_mev:   # legacy: an older file
             if self.out_margin:
@@ -364,24 +361,3 @@ def _largest_of_each(excess: Tensor, group: Tensor, n: int) -> list[float]:
 
 DataPrep.ppa   = property(lambda self: self.cube_trace)
 DataPrep.sized = DataPrep.fit_size_to_layout
-
-
-class EnergyZoom(NamedTuple):
-    """The zoom of the outgoing energy ``u`` at its E_in end, ``u = 0`` (``model_conf.energy_zoom``).
-
-    ```
-    fwd   u' = zoom(pi u) / pi            zoom: ``AngleZoom``'s local zoom ``fn`` with theta_s = pi u_s and m = mag
-    inv   u  = zoom^-1(pi u') / pi
-    ```
-    """
-    u_s: float
-    mag: float
-    fn:  str = "atan"
-
-    def fwd(self, u):
-        u_s, mag, fn = self
-        return AngleZoom(torch.pi * u_s, 0.0, mag, fn).fwd(torch.pi * u) / torch.pi
-
-    def inv(self, u):
-        u_s, mag, fn = self
-        return AngleZoom(torch.pi * u_s, 0.0, mag, fn).inv(torch.pi * u) / torch.pi

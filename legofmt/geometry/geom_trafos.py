@@ -20,7 +20,6 @@ import torch
 import torch.nn.functional as F
 
 from legofmt.geometry.raytracing_proj import exit_time
-from legofmt.geometry.zoom import build_zoom as AngleZoom, zoom_polar  # noqa: F401  temporary: norm.py, modules.py
 from legofmt.numerics import detach_at_pole_if_grad, safe_acos, safe_atan2
 
 _MAX_CHORD = 3.5   # cuboid_chord: above a cube's diagonal, in units of the longest half-edge

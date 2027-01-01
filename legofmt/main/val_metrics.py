@@ -396,10 +396,10 @@ class ShowerValMetrics:
         Enters and leaves the flow's frame as ``Solvers._forward`` does.
         """
         cfg = lego.rc.odeint_conf
-        ds_t, frame = lego._enter_frame(ds_t)
+        ds_t, frame = lego.frame.enter(ds_t)
         out = lego.solve(ds_t, x_init=lego.gen_base_wrapper(ds_t), step_size=cfg.get("step_size", 0.04),
                          method=cfg.get("method", "midpoint"))
-        return lego._leave_frame(out, ds_t, frame)
+        return lego.frame.leave(out, frame)
 
 
 # ---- plumbing --------------------------------------------------------------------------------------------------------
@@ -457,8 +457,8 @@ def _layers_mev(lego, ds_t, gen_edep):
 
     The edep_ae samples the generated ones from the latents the last ``solve`` left and the generated total E_dep.
     """
-    dp   = lego._edep_dp
-    e_in = dp.pen.from_scalar(ds_t.f.in_mom, ds_t.f.in_energy).norm(dim=-1)
+    dp   = lego.scales
+    e_in = dp.in_energy_mev(ds_t.f)
     edep = dp.denorm_edep_margin(gen_edep.float(), e_in.float(), _pdgids(lego, ds_t.f.in_pid))
     fake = lego.edep_ae.sample(lego._edep_latents, edep)
     return dp.denorm_edep_layer(ds_t.edep_layers.float()), fake

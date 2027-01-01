@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from test_helpers import _fake_batch, _tiny_config, _vf_kwargs
+from legofmt.cfm.bucketing import group_events
 from legofmt.data.struct import DataStruct, _F
 from legofmt.legacy.reflow import LEGOLtngDirect as LEGOLtng
 from legofmt.main.modules import LEGOLtng as LEGOLtngVelocity
@@ -101,7 +102,8 @@ def test_solve_chunked_matches_full() -> None:
     base = model.gen_base_wrapper(ds)
     full = model.solve(ds, x_init=base)
     for split in (12, 6, 5):
-        chunked = model.solve(ds, x_init=base, split_size=split)
+        groups  = group_events(ds.lengths, base.shape[1], base.device, split_size=split)
+        chunked = model.solve(ds, x_init=base, groups=groups)
         assert torch.allclose(full, chunked, equal_nan=True), f"split_size={split} diverges"
 
 
@@ -254,30 +256,34 @@ def _anchor_targets(**model_conf):
 def test_anchor_euler_in_two_steps_is_the_half_step_teacher() -> None:
     """``psd_method: euler`` in 2 steps is the ladder's anchor before the key existed: two half steps of
     the instantaneous velocity."""
-    from legofmt.cfm.flow_map import _ladder_inputs, _per_event
-    from legofmt.cfm.state import moved
+    from legofmt.cfm.flow_map import _ladder_inputs
+    from legofmt.cfm.state import update_generated
 
     model, ds, pid, (s0, t0, d, tgt) = _anchor_targets(psd_method="euler")
     assert torch.all(d == 2.0 ** -3)
     field, man, gen = _ladder_inputs(model, ds, pid, model.model)
     with torch.no_grad():
-        half, zero = _per_event(d / 2), torch.zeros_like(d)
-        s_mid = moved(gen, s0, man.expmap(s0, half * field(s0, t0, d=zero)))
-        s_end = moved(gen, s_mid, man.expmap(s_mid, half * field(s_mid, t0 + d / 2, d=zero)))
-    torch.testing.assert_close(tgt.x, man.logmap(s0, s_end).x / _per_event(d).x)
+        half, zero = d / 2, torch.zeros_like(d)
+        s_mid = update_generated(s0, man.expmap(s0, half * field(s0, t0, d=zero)), gen)
+        s_end = update_generated(s_mid, man.expmap(s_mid, half * field(s_mid, t0 + half, d=zero)), gen)
+    torch.testing.assert_close(tgt.x, (man.logmap(s0, s_end) / d).x)
 
 
 def test_anchor_rk4_is_the_samplers_rk4() -> None:
     """The anchor runs its events on one clock and adds each event's ``t0`` inside the field; that is the sampler's
-    rk4 (``Solvers._steps``) from each event's own ``t0``. The default anchor is rk4 in 2 steps."""
+    rk4 (``ode.integrate``) from each event's own ``t0``. The default anchor is rk4 in 2 steps."""
+    from legofmt.cfm.flow_map import _ladder_inputs
+    from legofmt.cfm.ode import integrate
+
     model, ds, pid, (s0, t0, d, tgt) = _anchor_targets()
     assert (model.rc.psd_method, model.rc.psd_steps) == ("rk4", 2)
     h = 2.0 ** -3
     for t in t0.unique():
         r = (t0.squeeze(-1) == t).nonzero().squeeze(-1)
+        field, man, gen = _ladder_inputs(model, ds[r], pid[r], model.model)
         with torch.no_grad():
-            x1 = model._steps("rk4", s0.x[r], torch.stack([t, t + h / 2, t + h]), **_vf_kwargs(model, ds[r]))
-        torch.testing.assert_close(tgt.x[r], model.model.manifold.logmap(s0.x[r], x1) / h)
+            s1 = integrate(field, man, s0.at(r), torch.stack([t, t + h / 2, t + h]), "rk4", gen)
+        torch.testing.assert_close(tgt.x[r], man.logmap(s0.at(r), s1).x / h)
 
 
 def test_psd_long_n_steps_drops_the_long_rungs() -> None:

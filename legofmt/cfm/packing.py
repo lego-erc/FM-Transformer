@@ -1,24 +1,33 @@
-"""Packed rows (``dl_conf.len_mode: pack``): several events share one row of the encoder's sequence.
+"""Packed rows (``len_mode: pack``): several events share one row of the encoder's sequence.
 
 ```
-batch    random events of at most len_pack tokens, until their sequence tokens fill PACK_FILL of
-         len_max_tokens // len_pack rows of len_pack slots (``LengthBucketBatchSampler`` with ``pack_delta``);
-         longer events are batched by length bucket, as in len_mode group, and placed in rows of their bucket's
-         length (about one per row): the flow-map teacher's random subsets of a batch (``flow_map._rung_targets``)
-         then come in padded shapes too, where unpadded each new size compiled a new graph (~15 s, 08.12.2026)
-place    first-fit decreasing of the events' sequence lengths into the rows (``ffd``), on the CPU from the lengths the
-         transfer hook keeps there (~1.4 ms for 2900 events)
-field    each event's tokens are copied into its slots, embedded there, the encoder runs on the rows with attention
-         only within an event, the velocities are copied back (``CFMTrafo_x._packed``)
-shapes   rows and events are padded up to multiples of about PAD_SLOTS / L and PAD_TOKENS / L (L 64: 16 and 256): a few
-         compiled graphs per L, little padding at any
-generate odeint_conf.len_mode pack: a batch's events of at most len_pack tokens, in pieces of at most
-         ``solvers.GEN_SLOTS`` slots (``Solvers._solve_by_length``); the longer ones by length bucket
+row 0    | event 5, 40 tokens      | event 2, 24 |
+row 1    | event 0, 33 tokens  | event 7, 30  |..|       rows of L = 64 slots; .: an empty slot
+row 2    | event 3 | event 1 | event 6 |.........|
+
+place     an event takes consecutive slots of one row (``first_fit_decreasing``)
+network   every token is copied to its slot and embedded there, the encoder runs on the rows with attention only within
+          an event, and the velocities are copied back (``CFMTrafo_x._packed``)
+shapes    a compiled field sees a few shapes per L: the rows are padded up to a multiple of PAD_SLOTS / L (at least 2,
+          at most 16), the events to a multiple of PAD_TOKENS / L (at least 8, at most 256); for L = 64: 16 and 256
 ```
 
-A sequence token is a token the encoder runs on: with ``cond_pool`` the conditioning scalars are one pooled token
-(``CFMTrafo_x.seq_delta``). Rows of 64 measured fastest (Ar, H100, 08.12.2026): rows of 48 and 80 ran 6 % and 11 %
-fewer real tokens per second, rows of 128 on P3 35 % fewer.
+Which events share rows:
+
+```
+training      (dl_conf) a batch of random events of at most len_pack tokens, whose tokens fill the share ``PACK_FILL``
+              of len_max_tokens // len_pack rows (data/load/loader.py). The longer events are batched by length bucket.
+              They are placed in rows too, of their bucket's length, about one per row, so that the flow-map teacher's
+              random subsets of a batch (``flow_map.map_targets``) come in a few padded shapes
+generation    (odeint_conf) those events of a batch that have at most len_pack tokens (``bucketing.group_events``)
+```
+
+An event has two lengths. ``len_pack`` is compared with its number of tokens in the batch; the rows are filled by its
+number of tokens in the encoder's sequence, where with ``cond_pool`` the conditioning scalars are one token
+(``CFMTrafo_x.seq_delta``). Of the row lengths tried, 64 slots ran the most tokens per second.
+
+This is how the encoder runs the events. A ``PackedData``, a dataset stored without its padding, is something else
+(``data/load/packed.py``).
 """
 
 from typing import NamedTuple
@@ -27,93 +36,105 @@ import numpy as np
 import torch
 from torch import Tensor
 
-PAD_SLOTS, PAD_TOKENS = 2048, 16384   # a placement is padded up to multiples of about this many slots / event tokens
-PACK_FILL = 0.97                      # a pack batch's tokens fill at most this share of its rows' slots
+from legofmt.cfm.state import upload
+from legofmt.numerics import ceil_div
+
+PAD_SLOTS, PAD_TOKENS = 2048, 16384   # divided by L: the multiples that rows and events are padded up to
 
 
-def ffd(n: np.ndarray, L: int) -> tuple[np.ndarray, np.ndarray, int]:
-    """Places events of ``n`` (B,) tokens into rows of ``L`` slots, first-fit decreasing.
+def first_fit_decreasing(lengths: np.ndarray, L: int) -> tuple[np.ndarray, np.ndarray, int]:
+    """Places events of ``lengths`` (B,) tokens into rows of ``L`` slots, first-fit decreasing.
 
-    The events of one length are placed together: each open row takes as many as fit, from the first row on, and the
-    rest open new rows. In numpy: torch's per-op overhead makes the ~60 small steps 3x slower (VOCABULARY.md).
+    The events of one length are placed together, the longest first: each row, from the first on, takes as many as still
+    fit. In numpy: torch's per-op overhead makes the many small steps 3x slower.
+
+    Used for packing events tightly, as every empty slot costs computing time (``PackedRows``, ``_packed_groups``).
 
     Returns:
-        ``(row, start, R)``: each event's row and first slot in it, and the number of rows.
+        ``(row, start, n_rows)``: each event's row and first slot in it, and the number of rows.
     """
-    order = np.argsort(-n, kind="stable")
-    s, B = n[order], len(n)
-    row, start, cap, R = np.empty(B, np.int64), np.empty(B, np.int64), np.zeros(B, np.int64), 0
-    edges = np.flatnonzero(np.diff(s)) + 1
-    for f0, f1 in zip(np.r_[0, edges], np.r_[edges, B]):        # the events of one length, longest first
-        l, c = int(s[f0]), int(f1 - f0)
-        fits = cap[:R] // l
-        take = np.clip(c - (np.cumsum(fits) - fits), 0, fits)   # how many of them each open row takes
-        placed = int(take.sum())
-        if placed:
-            bins = np.repeat(np.arange(R), take)
-            k = np.arange(placed) - np.repeat(np.cumsum(take) - take, take)
-            row[f0:f0 + placed], start[f0:f0 + placed] = bins, L - cap[bins] + k * l
-            cap[:R] -= take * l
-        rest = c - placed
-        if rest:                                                # the others open new rows
-            q, k = L // l, np.arange(rest)
-            nb = -(-rest // q)
-            row[f0 + placed:f1], start[f0 + placed:f1] = R + k // q, (k % q) * l
-            cap[R:R + nb] = L - np.bincount(k // q, minlength=nb) * l
-            R += nb
-    r, st = np.empty(B, np.int64), np.empty(B, np.int64)
-    r[order], st[order] = row, start
-    return r, st, R
+    longest_first = np.argsort(-lengths, kind="stable")
+    new_length_at = np.flatnonzero(np.diff(lengths[longest_first])) + 1
+
+    B      = len(lengths)
+    row    = np.empty(B, np.int64)
+    start  = np.empty(B, np.int64)
+    free   = np.full(B, L, np.int64)   # each row's empty slots; an event per row at worst
+    n_rows = 0                         # the rows in use
+    for events in np.split(longest_first, new_length_at):   # the events of one length
+        length, count = int(lengths[events[0]]), len(events)
+        n_open = n_rows + ceil_div(count, L // length)      # the rows in use, and enough new ones
+
+        # e.g. 5 events of 20 tokens, and one row in use that has 30 of its 64 slots free:
+        #   free [30, 64, 64]   fits [1, 3, 3]   left [5, 4, 1]   takes [1, 3, 1]
+        #   own_row [0, 1, 1, 1, 2]   nth [0, 0, 1, 2, 0]   used [34, 0, 0, 0, 0]
+        # per row
+        fits  = free[:n_open] // length                     # how many of the events it has room for,
+        left  = count - _sum_before(fits)                   # how many the rows before it leave over,
+        takes = np.clip(left, 0, fits)                      # how many it takes
+
+        # per event
+        own_row = np.repeat(np.arange(n_open), takes)
+        nth     = np.arange(count) - _sum_before(takes)[own_row]   # its number among those its row takes
+        used    = L - free[own_row]                                # the row's slots taken by longer events
+        row[events]   = own_row
+        start[events] = used + nth * length
+
+        free[:n_open] -= takes * length
+        n_rows = max(n_rows, int(own_row[-1]) + 1)
+    return row, start, n_rows
 
 
-def upload(t: Tensor, device: torch.device) -> Tensor:
-    """Copies the CPU tensor ``t`` to ``device`` without making the CPU wait for the GPU (pinned, non-blocking).
-
-    A plain ``.to(device)`` waits for every kernel queued before it: one such wait per training step cost packed
-    training 30 % of its steps per second (08.12.2026).
-    """
-    return t.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else t.to(device)
-
-
-class Packer:
-    """The field on a batch's events placed in rows: called as ``ProjectModel`` is, on (B, L) per-event tensors.
+class PackedRows:
+    """The layout of a batch (``state.BatchField``) whose events share rows of ``L`` slots.
 
     ```
-    at       (Bp,): each event's first slot, row * L + start; R L for the Bp - B padding events (copies of the last)
-    R        the rows and Bp the events, padded up (``PAD_SLOTS``, ``PAD_TOKENS``)
+    R              the number of rows, rounded up (module docstring)
+    padded_events  (B',), the batch's events, then the last one again until B' is a round number too
+    first_slot     (B',), each event's first slot, row * L + start; the extra slot R L (``Slots``) for the repeated ones
     ```
 
     Args:
-        model:   the field (``ProjectModel``, compiled or not).
-        n:       (B,) numpy, the events' sequence tokens.
+        lengths: (B,), the events' lengths in the encoder's sequence, on the CPU.
         L:       the row length, the batch's length.
         device:  the batch's device.
     """
 
-    def __init__(self, model, n: np.ndarray, L: int, device: torch.device) -> None:
-        row, start, R = ffd(n, L)
-        b = len(n)
-        # at least 2 rows: the encoder tells the slot form of the condition by its single row (``event_cond.py``)
-        rows, events = min(16, max(2, PAD_SLOTS // L)), min(256, max(8, PAD_TOKENS // L))
-        Bp = -(-b // events) * events
-        self.model, self.n, self.L, self.device = model, n, L, device
-        self.R = -(-R // rows) * rows
-        at = np.full(Bp, self.R * L, np.int64)
-        at[:b] = row * L + start
-        self.at = upload(torch.from_numpy(at), device)
-        self.fill = torch.arange(Bp, device=device).clamp(max=b - 1)
+    def __init__(self, lengths: Tensor, L: int, device: torch.device) -> None:
+        self.lengths, self.L, self.device = lengths, L, device
+        B = len(lengths)
+        row, start, n_rows = first_fit_decreasing(lengths.numpy(), L)
+        # at least 2 rows: the encoder knows the condition's slot form by its batch size of 1 (``event_cond.py``)
+        rows_multiple   = min(16, max(2, PAD_SLOTS // L))
+        events_multiple = min(256, max(8, PAD_TOKENS // L))
+        self.R   = _round_up(n_rows, to=rows_multiple)
+        n_events = _round_up(B, to=events_multiple)
 
-    def on(self, idx: Tensor) -> "Packer":
-        """Returns the field on the events ``idx`` (CPU indices) of this batch, placed anew."""
-        return Packer(self.model, self.n[idx.numpy()], self.L, self.device)
+        extra_slot         = self.R * L
+        first_slot         = np.full(n_events, extra_slot)
+        first_slot[:B]     = row * L + start
+        self.first_slot    = upload(torch.from_numpy(first_slot), device)
+        self.padded_events = torch.arange(n_events, device=device).clamp(max=B - 1)
 
-    def __call__(self, x: Tensor, t: Tensor, mask: Tensor, attn_mask: Tensor, types: Tensor, pdgids: Tensor | None = None,
-                 d: Tensor | None = None) -> Tensor:
-        b = len(self.n)
-        pad = lambda q: q.index_select(0, self.fill) if torch.is_tensor(q) and q.dim() and len(q) == b else q
-        v = self.model(pad(x), pad(t), mask=pad(mask), attn_mask=pad(attn_mask), types=types, pdgids=pad(pdgids),
-                       d=pad(d), pack=(self.at, self.R))
-        return v[:b]
+    def subset(self, events: Tensor) -> "PackedRows":
+        """Returns the layout of the batch's ``events`` (indices on the CPU), placed anew.
+
+        Used for not computing on empty slots when only some of a batch's events are needed (``BatchField.subset``).
+        """
+        return PackedRows(self.lengths[events], self.L, self.device)
+
+    def run(self, model, x: Tensor, t: Tensor, mask: Tensor, attn_mask: Tensor, types: Tensor, pdgids: Tensor,
+            d: Tensor | None = None) -> Tensor:
+        """Runs ``model`` (``ProjectModel``) on the packed rows; the arguments and the velocity are the batch's.
+
+        Used for faster training and generation when many events are short (``BatchField.__call__``).
+        """
+        def pad(a):
+            is_per_event = a is not None and a.dim() > 0   # False: one time for the whole batch, or no step size
+            return a.index_select(0, self.padded_events) if is_per_event else a
+        v = model(pad(x), pad(t), mask=pad(mask), attn_mask=pad(attn_mask), types=types, pdgids=pad(pdgids), d=pad(d),
+                  pack=(self.first_slot, self.R))
+        return v[:len(self.lengths)]
 
 
 class Slots(NamedTuple):
@@ -168,3 +189,33 @@ def token_slots(in_sequence: Tensor, first_slot: Tensor, R: int) -> Slots:
     nth        = in_sequence.cumsum(1) - 1     # a token's number in its event's sequence
     slot       = torch.where(has_place, first_slot.unsqueeze(1) + nth, extra_slot)
     return Slots(slot.flatten(), R, L)
+
+
+# ---- plumbing --------------------------------------------------------------------------------------------------------
+
+def _sum_before(n: np.ndarray) -> np.ndarray:
+    """Returns, for each element of ``n``, the sum of those before it. Part of ``first_fit_decreasing``."""
+    return np.cumsum(n) - n
+
+
+def _round_up(n: int, to: int) -> int:
+    """Rounds ``n`` up to a multiple of ``to``.
+
+    Part of ``PackedRows.__init__``: batches then come in only a few shapes, which saves compile time.
+    """
+    return ceil_div(n, to) * to
+
+
+# ---- temporary: old names that files still use until they change too -------------------------------------------------
+
+class Packer:
+    """What ``main/train_step.py`` and ``cfm/flow_map.py`` still call: the field on packed rows."""
+
+    def __init__(self, model, lengths, L, device):
+        self.model, self.rows = model, PackedRows(torch.as_tensor(lengths), L, device)
+
+    def on(self, events):
+        return Packer(self.model, self.rows.lengths[events], self.rows.L, self.rows.device)
+
+    def __call__(self, x, t, **batch):
+        return self.rows.run(self.model, x, t, **batch)
